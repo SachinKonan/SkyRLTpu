@@ -55,7 +55,7 @@ def child_environment(config, root, args, gcs):
     url = f'http://127.0.0.1:{config.ports.inference}'
     env.update(RAY_AUTH_MODE='token', RAY_AUTH_TOKEN=os.environ['RAY_AUTH_TOKEN'])
     env.update(HF_HOME=str(args.hf_home), HF_HUB_OFFLINE='1', RAY_ADDRESS=gcs,
-               TTD_FROZEN_BASE_URL=url, SKYRL_BORROWING_BASE_MODEL='1',
+               TTD_FROZEN_BASE_URL=url,
                # No systemd grading pool on this host: every grade goes to a farm.
                SKYRL_GRADING_LOCAL_SLOTS='0', SKYRL_GRADING_LOCAL_HOSTS='0',
                PYTHONPATH=f'{args.package}:{args.source}:{args.source / "tpu"}:{args.source / "third_party/discover"}')
@@ -63,6 +63,12 @@ def child_environment(config, root, args, gcs):
         # Last on the path: `tpu` is a namespace package, so only tpu.simpletes (and the vendored
         # SimpleTES next to it) come from this tree; tpu.science/tpu.swarm stay the run's package.
         env['PYTHONPATH'] += f':{args.simpletes_root}'
+    if args.adapter_tar:
+        # Saved adapter (npz_to_peft.py): the client uploads it to the ingress, which commits it and
+        # borrows farms with it; phases are adapter phases, not base-model ones.
+        env['TTD_FROZEN_ADAPTER_TAR'] = str(args.adapter_tar)
+    else:
+        env['SKYRL_BORROWING_BASE_MODEL'] = '1'
     env.pop('TINKER_BASE_URL', None)
     # workload_environment drops ambient TTD_* settings; eager steps are a per-run choice of the
     # launcher (client-only, outside the bootstrap contract), so pass it through explicitly.
@@ -248,6 +254,10 @@ class Run:
         client = self.run / 'client'
         if (client / 'bootstrap/complete.json').exists() or not self.config.bootstrap_max_drafts:
             return
+        if any((client / 'tinker_log' / self.config.run_id).glob('puct_sampler_step_*.json')):
+            # A forked run (e.g. a step-k tree for a frozen-adapter arm) starts from its copied tree.
+            self.report('bootstrap_skipped_forked_tree')
+            return
         self.execute('bootstrap', [str(self.args.python), '-m', 'tpu.swarm.ray_train.seed_bootstrap',
                                    '--config-json', json.dumps(self.config.to_dict()),
                                    '--snapshot', str(self.args.snapshot), '--head', '127.0.0.1'],
@@ -361,6 +371,8 @@ def main():
     parser.add_argument('--hf-home', type=Path, required=True)
     parser.add_argument('--snapshot', type=Path, required=True, help='Tokenizer snapshot of the served model')
     parser.add_argument('--num-epochs', type=int, help='Total client steps (overrides the profile NUM_EPOCHS)')
+    parser.add_argument('--adapter-tar', type=Path,
+                        help='Frozen saved adapter (HF-PEFT tar from npz_to_peft.py) instead of the base model')
     parser.add_argument('--farm-target', type=int,
                         help='Farms leased at once (overrides external_pool_target_leases for the local ingress only)')
     parser.add_argument('--farm-group-cap', type=int,
