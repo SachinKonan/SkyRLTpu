@@ -67,6 +67,7 @@ def child_environment(config, root, args, gcs):
         # Saved adapter (npz_to_peft.py): the client uploads it to the ingress, which commits it and
         # borrows farms with it; phases are adapter phases, not base-model ones.
         env['TTD_FROZEN_ADAPTER_TAR'] = str(args.adapter_tar)
+        env.pop('SKYRL_BORROWING_BASE_MODEL', None)  # a profile value would force base-model phases
     else:
         env['SKYRL_BORROWING_BASE_MODEL'] = '1'
     env.pop('TINKER_BASE_URL', None)
@@ -252,11 +253,20 @@ class Run:
 
     def bootstrap(self):
         client = self.run / 'client'
-        if (client / 'bootstrap/complete.json').exists() or not self.config.bootstrap_max_drafts:
+        log = client / 'tinker_log' / self.config.run_id
+        if any(log.glob('puct_sampler_step_*.json')):
+            # A forked run (e.g. a step-k tree for a frozen-adapter arm) starts from its copied tree:
+            # global_step.json = k and a non-empty puct_sampler_step_k.json, or the launch is refused
+            # (a missing snapshot would crash resume; an empty one would silently re-seed the tree).
+            step = int(json.loads((log / 'global_step.json').read_text())['global_step'])
+            tree = json.loads((log / f'puct_sampler_step_{step:06d}.json').read_text())
+            if not tree.get('states'):
+                raise RuntimeError(f'forked tree for step {step} has no states')
+            self.report('bootstrap_skipped_forked_tree', step=step, states=len(tree['states']))
             return
-        if any((client / 'tinker_log' / self.config.run_id).glob('puct_sampler_step_*.json')):
-            # A forked run (e.g. a step-k tree for a frozen-adapter arm) starts from its copied tree.
-            self.report('bootstrap_skipped_forked_tree')
+        if self.args.adapter_tar:
+            raise RuntimeError('--adapter-tar needs a forked tree; the seed bootstrap samples the base model')
+        if (client / 'bootstrap/complete.json').exists() or not self.config.bootstrap_max_drafts:
             return
         self.execute('bootstrap', [str(self.args.python), '-m', 'tpu.swarm.ray_train.seed_bootstrap',
                                    '--config-json', json.dumps(self.config.to_dict()),

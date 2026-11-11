@@ -58,6 +58,8 @@ def path_to_hf(keystr):
 
 def collapse_kv(arr, native, logical, head_dim):
     """lora_init.RepeatedKVHeads.collapse_numpy."""
+    if min(native, logical, head_dim) <= 0 or logical % native:
+        raise ValueError(f"logical K/V heads {logical} must be a positive multiple of native heads {native}")
     if arr.shape[-1] != logical * head_dim:
         raise ValueError(f"unexpected repeated K/V LoRA B shape {arr.shape}")
     grouped = arr.reshape(*arr.shape[:-1], native, logical // native, head_dim)
@@ -69,17 +71,23 @@ def collapse_kv(arr, native, logical, head_dim):
 
 def peft_tensors(flat, composite, kv):
     """tunix_backend._peft_tensors_maxtext."""
-    entries, inner_ids = [], set()
+    entries, inner_ids, unmapped = [], set(), []
     for key, leaf in flat.items():
         parsed = path_to_hf(key)
         if parsed is None:
+            if "lora" in key:
+                unmapped.append(key)  # the trainer would log and skip it: refuse a partial adapter
             continue
         block, proj, is_a, inner = parsed
+        if leaf.dtype.kind != "f":
+            raise ValueError(f"{key}: unsupported dtype {leaf.dtype} (legacy raw checkpoint?)")
         arr = np.asarray(leaf, dtype=np.float32)
         if arr.ndim != 3:
-            continue
-        if kv is not None and proj in ("k_proj", "v_proj") and not is_a:
+            raise ValueError(f"{key}: expected a (in, layers, out) stacked LoRA leaf, got {arr.shape}")
+        if proj in ("k_proj", "v_proj") and not is_a:
             native, logical, head_dim = kv
+            if arr.shape[-1] % head_dim:
+                raise ValueError(f"{key}: K/V LoRA B width {arr.shape[-1]} is not a multiple of head_dim {head_dim}")
             logical = logical or arr.shape[-1] // head_dim  # MaxText's repeated head count, from the shape
             if logical != native:
                 arr = collapse_kv(arr, native, logical, head_dim)
@@ -88,14 +96,41 @@ def peft_tensors(flat, composite, kv):
         base = ("model.language_model.layers" if composite or re.search(r"\['layer_[0-9]+'\]", key)
                 else "model.layers")
         entries.append((base, block, proj, is_a, inner, arr))
+    if unmapped:
+        raise ValueError(f"{len(unmapped)} LoRA leaves have no HF mapping, e.g. {unmapped[:3]}")
     pattern = max(inner_ids) + 1 if inner_ids else 1
+    if inner_ids and inner_ids != set(range(pattern)):
+        raise ValueError(f"grouped scan positions {sorted(inner_ids)} are not 0..{pattern - 1}")
     out = {}
     for base, block, proj, is_a, inner, arr in entries:
         for j in range(arr.shape[1]):
             layer = j if inner is None else j * pattern + inner
             name = f"base_model.model.{base}.{layer}.{block}.{proj}"
-            out[f"{name}.{'lora_A' if is_a else 'lora_B'}.weight"] = np.ascontiguousarray(arr[:, j, :].T)
+            key = f"{name}.{'lora_A' if is_a else 'lora_B'}.weight"
+            if key in out:
+                raise ValueError(f"two LoRA leaves map to {key}")
+            out[key] = np.ascontiguousarray(arr[:, j, :].T)
+    a = {k.removesuffix(".lora_A.weight") for k in out if k.endswith(".lora_A.weight")}
+    b = {k.removesuffix(".lora_B.weight") for k in out if k.endswith(".lora_B.weight")}
+    if a != b:
+        raise ValueError(f"unpaired LoRA A/B modules, e.g. {sorted(a ^ b)[:3]}")
+    for m in a:
+        if out[m + ".lora_A.weight"].shape[0] != out[m + ".lora_B.weight"].shape[1]:
+            raise ValueError(f"{m}: LoRA rank differs between A and B")
     return out
+
+
+def layer_coverage(tensors, num_layers):
+    """Layers per projection: every projection must cover the same layer set within 0..num_layers-1."""
+    by_proj = {}
+    for k in tensors:
+        parts = k.split(".")
+        i = next(n for n, p in enumerate(parts) if p.isdigit())
+        by_proj.setdefault(parts[i + 2], set()).add(int(parts[i]))
+    for proj, layers in by_proj.items():
+        if max(layers) >= num_layers:
+            raise ValueError(f"{proj}: layer index {max(layers)} beyond the model's {num_layers} layers")
+    return {p: len(v) for p, v in sorted(by_proj.items())}
 
 
 def load_sampler(src):
@@ -137,9 +172,16 @@ def build(src, base_model, composite=False, kv=None):
         st.save_file(tensors, str(Path(tmp) / "adapter_model.safetensors"))
         (Path(tmp) / "adapter_config.json").write_text(json.dumps(config, indent=2))
         buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:") as tar:
+
+        def normalized(info):
+            # Deterministic archive: identical tensors -> identical bytes -> identical SHA-256 (the frozen
+            # client refuses a different digest on relaunch).
+            info.mtime, info.uid, info.gid, info.uname, info.gname, info.mode = 0, 0, 0, "", "", 0o644
+            return info
+
+        with tarfile.open(fileobj=buf, mode="w:", format=tarfile.USTAR_FORMAT) as tar:
             for f in sorted(Path(tmp).iterdir()):
-                tar.add(f, arcname=f.name)
+                tar.add(f, arcname=f.name, filter=normalized)
     return buf.getvalue(), tensors
 
 
@@ -167,21 +209,26 @@ def main():
     p.add_argument("--base-model", required=True)
     p.add_argument("--composite", action="store_true", help="gemma4-style composite HF names")
     p.add_argument("--kv", help="NATIVE_HEADS:LOGICAL_HEADS:HEAD_DIM when MaxText repeats K/V heads")
-    p.add_argument("--hf-config", help="HF config.json: K/V heads and head_dim (repeated-head collapse)")
-    p.add_argument("--compare", help="pushed adapter tar to check against")
+    p.add_argument("--hf-config", required=True,
+                   help="HF config.json of the base model: K/V heads, head_dim, layer count")
+    p.add_argument("--compare", help="pushed adapter tar to check against (exit 1 on any tensor mismatch)")
     a = p.parse_args()
-    kv = tuple(int(x) for x in a.kv.split(":")) if a.kv else None
-    if kv is None and a.hf_config:
-        cfg = json.loads(Path(a.hf_config).read_text())
-        cfg = cfg.get("text_config", cfg)
-        kv = (cfg["num_key_value_heads"], 0, cfg["head_dim"])
+    cfg = json.loads(Path(a.hf_config).read_text())
+    cfg = cfg.get("text_config", cfg)
+    kv = tuple(int(x) for x in a.kv.split(":")) if a.kv else (cfg["num_key_value_heads"], 0, cfg["head_dim"])
     data, tensors = build(a.src, a.base_model, a.composite, kv)
-    Path(a.out).write_bytes(data)
-    report = dict(out=a.out, bytes=len(data), tensors=len(tensors))
+    report = dict(out=a.out, bytes=len(data), tensors=len(tensors),
+                  layers_per_projection=layer_coverage(tensors, cfg["num_hidden_layers"]))
+    ok = True
     if a.compare:
         report["compare"] = compare(tensors, a.compare)
-        report["byte_identical"] = Path(a.compare).read_bytes() == data
+        c = report["compare"]
+        ok = not (c["n_missing"] or c["n_extra"] or c["n_diff"])
+    report["ok"] = ok
     print(json.dumps(report, indent=1))
+    if not ok:
+        raise SystemExit("converted adapter does not match the pushed one; not written")
+    Path(a.out).write_bytes(data)
 
 
 if __name__ == "__main__":
