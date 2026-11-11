@@ -168,6 +168,7 @@ class MultiRunBorrower:
         # supervisor through POST /skyrl/v1/borrowing/services {"yield": [...]}; normal trainers never
         # receive it, so their behaviour is unchanged.
         self.yielding = {}
+        self.yield_supervised_at = None  # last supervisor update; None = not a low-priority run
         # Fair acquisition: each run starts its candidate walk at a different farm and
         # retries with jitter, so runs released together do not race for the same farm.
         self.rng = random.Random(self.owner)
@@ -215,7 +216,8 @@ class MultiRunBorrower:
         return [m for m in self.members.values() if m.lease and m._eligible(m.lease)]
 
     def eligible_pools(self):
-        return [(m.url, m.lease.max_requests) for m in self.eligible_members()]
+        # The scheduler routes groups by this list: a farm being handed back gets no new groups.
+        return [(m.url, m.lease.max_requests) for m in self.eligible_members() if m.url not in self.yielding]
 
     def farm_leases(self):
         """Per-farm lease view for the grading transport (tokens included)."""
@@ -288,9 +290,12 @@ class MultiRunBorrower:
             del self.members[url]
         self.wake.set()
 
+    YIELD_SUPERVISOR_TIMEOUT = 90.0
+
     def yield_farms(self, urls, grace_seconds):
         """Mark farms another run needs; an empty list withdraws every earlier yield."""
         now, urls = time.monotonic(), set(urls or [])
+        self.yield_supervised_at = now
         for url in list(self.yielding):
             if url not in urls:
                 del self.yielding[url]
@@ -298,30 +303,44 @@ class MultiRunBorrower:
             self.yielding.setdefault(url, now + max(0.0, float(grace_seconds)))
         self.wake.set()
 
+    async def _yield_one(self, member, deadline):
+        lease = member.lease
+        if lease is None:
+            return
+        busy = lease.active
+        if busy and time.monotonic() < deadline:
+            return  # let in-flight groups finish until the grace runs out
+        if not busy:
+            await member.release_idle('yielded to another run')
+            self._event('member_yielded', service=member.url, cancelled_groups=0)
+            return
+        # The farm's release cancels this lease's generations (they requeue here), waits for them to drain
+        # and only then frees the farm: a clean hand-back, no expiry or quarantine. Not acknowledged ->
+        # keep the lease (heartbeats continue) and retry on the next reconcile tick.
+        try:
+            response = await self.http.post(lease.path + '/release_lease', headers=lease.headers,
+                                            json={'lease_id': lease.lease_id}, timeout=60)
+            response.raise_for_status()
+            if response.json().get('released') is not True:
+                raise BorrowingProtocolError('release not acknowledged')
+        except Exception as exc:
+            self._event('member_yield_release_failed', service=member.url, reason=type(exc).__name__)
+            return
+        member._lose(lease, 'yielded to another run')
+        await member.end()
+        member.lease = None
+        self._event('member_yielded', service=member.url, cancelled_groups=busy)
+
     async def _yield_held(self):
-        for member in list(self.held()):
-            deadline = self.yielding.get(member.url)
-            lease = member.lease
-            if deadline is None or lease is None:
-                continue
-            busy = lease.active
-            if busy and time.monotonic() < deadline:
-                continue  # let in-flight groups finish until the grace runs out
-            if busy:
-                # The farm's release cancels this lease's generations, waits for them to drain and
-                # only then frees the farm: a clean hand-back, no expiry or quarantine.
-                try:
-                    response = await self.http.post(lease.path + '/release_lease', headers=lease.headers,
-                                                    json={'lease_id': lease.lease_id},
-                                                    timeout=self.settings.external_pool_rpc_timeout + 120)
-                    response.raise_for_status()
-                except Exception as exc:
-                    self._event('member_yield_release_failed', service=member.url, reason=type(exc).__name__)
-                member._lose(lease, 'yielded to another run')
-                await member.end()
-            else:
-                await member.release_idle('yielded to another run')
-            self._event('member_yielded', service=member.url, cancelled_groups=busy)
+        if (self.yield_supervised_at is not None
+                and time.monotonic() - self.yield_supervised_at > self.YIELD_SUPERVISOR_TIMEOUT):
+            # Dead-man switch: the supervisor that decides what we may hold went quiet. Hand everything back.
+            now = time.monotonic()
+            for member in self.held():
+                self.yielding.setdefault(member.url, now)
+            self._event('yield_supervisor_lost', held=[m.url for m in self.held()])
+        jobs = [self._yield_one(m, self.yielding[m.url]) for m in list(self.held()) if m.url in self.yielding]
+        await asyncio.gather(*jobs, return_exceptions=True)
 
     def touch(self, phase):
         return any([m.touch(phase) for m in self.members.values()]) or phase == self.phase
@@ -511,6 +530,8 @@ class MultiRunBorrower:
     def _choose(self, farm):
         if farm is not None:
             member = self.members.get(farm)
+            if farm in self.yielding:
+                return None
             return member if member and member.lease and member._eligible(member.lease) else None
         eligible = [m for m in self.eligible_members() if m.url not in self.yielding]
         return min(eligible, key=lambda m: m.lease.active / max(1, m.lease.max_requests)) if eligible else None
