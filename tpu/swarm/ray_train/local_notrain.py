@@ -202,6 +202,16 @@ class Run:
                     last_report = time.monotonic()
                     leases = httpx.get(self.url + '/status', timeout=10).json().get('leases', [])
                     self.report('remote_leases', count=len(leases), leases=leases)
+            except httpx.HTTPStatusError as exc:
+                self.report('reservation_heartbeat_failed', reason=type(exc).__name__,
+                            status=exc.response.status_code)
+                if exc.response.status_code == 409:
+                    # A restarted ingress replica has a new instance id and no committed adapter or
+                    # borrowing phase; nothing here can resume it. Stop runner and client together so
+                    # the unit relaunches both (the client re-uploads its adapter on start).
+                    self.report('ingress_instance_lost')
+                    self.stop()
+                    return
             except (httpx.HTTPError, ValueError) as exc:
                 self.report('reservation_heartbeat_failed', reason=type(exc).__name__)
 
