@@ -948,6 +948,14 @@ class Ingress:
             self.borrower.update_urls(body.get('model'), body.get('urls'))
         except (ValueError, BorrowingProtocolError) as exc:
             raise HTTPException(400, str(exc))
+        if 'yield' in body:
+            # Low-priority runs only (local_notrain --yield-to-trainers): farms other runs need now.
+            if not hasattr(self.borrower, 'yield_farms'):
+                raise HTTPException(400, 'yielding needs the multi-farm borrower')
+            urls = body.get('yield') or []
+            if not isinstance(urls, list) or not all(isinstance(u, str) for u in urls):
+                raise HTTPException(400, 'yield must be a list of farm urls')
+            self.borrower.yield_farms(urls, body.get('yield_grace_seconds', 120))
         return await self.borrowing_services(body.get('group'))
 
     @app.post('/skyrl/v1/borrowing/heartbeat')

@@ -50,6 +50,78 @@ def candidates(registry, config, limit):
     return sorted(set(own)) + sorted(set(free) - set(own))[:max(0, limit - len(set(own)))]
 
 
+def _model_caps(ready, borrowings):
+    """discovery.model_caps_from (copied: discovery.py imports SkyPilot): per-model fair-share cap."""
+    import collections
+    active, idle = collections.Counter(), collections.Counter()
+    for model, b in borrowings:
+        b = b or {}
+        if b.get('held') or b.get('preparing'):
+            active[model] += 1
+        elif b.get('phase'):
+            idle[model] += 1
+    caps = {}
+    for model, n in active.items():
+        reserve = 1 if idle[model] and ready.get(model, 0) > n else 0
+        if n >= 2 or reserve:
+            caps[model] = max(1, -(-(ready.get(model, 0) - reserve) // n))
+    return caps
+
+
+def yield_plan(registry, config, held, limit, reserve_per_idle=1):
+    """What a low-priority run may hold given every trainer's state in the discovery registry.
+
+    Trainers always come first. A trainer of this model that is generating (holds farms or is acquiring)
+    below its share (min(target, discovery's per-model fair-share cap)) is hungry: hand back every farm
+    and take none. Otherwise keep one ready farm unused for each idle trainer of the model (it may start
+    a phase any moment) and use at most what is left of the free ready farms, up to `limit`.
+    Returns dict(offer=[urls to offer], yield=[held urls to give back], why=..., hungry=[run ids]).
+    """
+    farms = [f for f in registry.get('farms', []) if f.get('ok') and f.get('health', 'healthy') == 'healthy']
+    model_of = {}
+    for f in farms:
+        for key in ('url', 'internal_url'):
+            if f.get(key):
+                model_of[f[key]] = (f.get('models') or [None])[0]
+    mine = [f for f in farms if config.model in (f.get('models') or [])
+            and (f.get('capabilities') or {}).get('contract', {}).get('max_model_length',
+                                                                      config.client_context_window)
+            >= config.client_context_window]
+    ready = {}
+    for f in farms:
+        m = (f.get('models') or [None])[0]
+        ready[m] = ready.get(m, 0) + 1
+    trainers = []
+    for group in (registry.get('trainers') or {}).values():
+        for t in group or []:
+            if t.get('run_id') == config.run_id:
+                continue
+            b = t.get('borrowing') or {}
+            urls = list(b.get('held') or []) + list(b.get('candidates') or []) + list(t.get('urls') or [])
+            model = next((model_of[u] for u in urls if model_of.get(u)), None)
+            trainers.append((t.get('run_id'), model, b))
+    caps = _model_caps(ready, [(m, b) for _, m, b in trainers])
+    hungry, idle = [], 0
+    for run, model, b in trainers:
+        if model != config.model:
+            continue
+        generating = bool(b.get('held') or b.get('preparing'))
+        share = min(int(b.get('target') or 1), caps.get(model, int(b.get('target') or 1)))
+        if generating and len(b.get('held') or []) < share:
+            hungry.append(run)
+        elif not generating:
+            idle += 1
+    held = [u for u in held if u]
+    if hungry:
+        return dict(offer=[], yield_=held, why='trainer below its share', hungry=hungry, idle=idle)
+    free = [f.get('url') for f in mine if f.get('state') in ('unleased', 'expired') and f.get('url') not in held]
+    allowance = max(0, min(limit, len(free) + len(held) - reserve_per_idle * idle))
+    keep = held[:allowance]
+    offer = keep + free[:max(0, allowance - len(keep))]
+    return dict(offer=offer, yield_=held[allowance:], why='spare farms', hungry=[], idle=idle,
+                free=len(free), allowance=allowance)
+
+
 def child_environment(config, root, args, gcs):
     env = client_environment(config, root, '127.0.0.1')
     url = f'http://127.0.0.1:{config.ports.inference}'
@@ -153,7 +225,41 @@ class Run:
             time.sleep(2)
         raise TimeoutError('local ingress did not become ready')
 
+    def push_farms_yielding(self):
+        """Low-priority supervision (--yield-to-trainers): every 15 s read the discovery registry (every
+        trainer's borrowing state + every farm's lease state), offer only spare farms, and give back held
+        farms the moment a trainer of this model is generating below its share."""
+        last = None
+        while not self.stopping.is_set():
+            try:
+                registry = json.loads(Path(self.args.registry).read_text())
+                age = time.time() - float(registry.get('updated') or registry.get('time') or 0)
+                mine = httpx.get(self.url + '/skyrl/v1/borrowing/services', timeout=10).json()
+                held = list((mine.get('borrowing') or {}).get('held') or [])
+                if age > self.args.registry_max_age:
+                    # Blind: no new farms, hand back what we hold (a stale view cannot see a waiting trainer).
+                    plan = dict(offer=[], yield_=held, why=f'registry stale ({age:.0f} s)', hungry=[])
+                else:
+                    plan = yield_plan(registry, self.config, held, self.args.farm_target or
+                                      self.config.inference.external_pool_target_leases)
+                body = dict(model=self.config.model, run_id=self.config.run_id, instance=self.instance,
+                            urls=plan['offer'] or held or [], group=self.config.inference.external_pool_discovery_group,
+                            yield_grace_seconds=self.args.yield_grace)
+                body['yield'] = plan['yield_']
+                httpx.post(self.url + '/skyrl/v1/borrowing/services', json=body, timeout=10).raise_for_status()
+                view = (tuple(plan['offer']), tuple(plan['yield_']), plan['why'])
+                if view != last:
+                    self.report('yield_plan', offer=plan['offer'], yielding=plan['yield_'], why=plan['why'],
+                                hungry=plan.get('hungry'), idle_trainers=plan.get('idle'), held=held,
+                                free=plan.get('free'), allowance=plan.get('allowance'), registry_age=round(age))
+                    last = view
+            except (OSError, ValueError, httpx.HTTPError) as exc:
+                self.report('yield_plan_failed', reason=f'{type(exc).__name__}: {exc}'[:300])
+            self.stopping.wait(15)
+
     def push_farms(self):
+        if self.args.yield_to_trainers:
+            return self.push_farms_yielding()
         last = None
         while not self.stopping.is_set():
             try:
@@ -393,6 +499,13 @@ def main():
     parser.add_argument('--num-epochs', type=int, help='Total client steps (overrides the profile NUM_EPOCHS)')
     parser.add_argument('--adapter-tar', type=Path,
                         help='Frozen saved adapter (HF-PEFT tar from npz_to_peft.py) instead of the base model')
+    parser.add_argument('--yield-to-trainers', action='store_true',
+                        help='Low priority: use only spare farms of this model and hand them back to any trainer '
+                             'generating below its share (reads trainer state from the discovery registry)')
+    parser.add_argument('--yield-grace', type=float, default=120.0,
+                        help='Seconds a farm to hand back may finish in-flight groups before they are cancelled')
+    parser.add_argument('--registry-max-age', type=float, default=300.0,
+                        help='With --yield-to-trainers: a registry older than this counts as blind (hand back all)')
     parser.add_argument('--farm-target', type=int,
                         help='Farms leased at once (overrides external_pool_target_leases for the local ingress only)')
     parser.add_argument('--farm-group-cap', type=int,

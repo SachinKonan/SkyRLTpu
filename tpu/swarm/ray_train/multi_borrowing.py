@@ -162,6 +162,12 @@ class MultiRunBorrower:
         self.journal = None
         self.path_check = None
         self.reclaim_task = None
+        # Low-priority (yielding) runs: farm url -> monotonic deadline. A yielded farm gets no new
+        # groups and is not re-acquired; it is released once idle, or released with its in-flight
+        # groups cancelled at the deadline (they reroute to other farms or wait). Set by the
+        # supervisor through POST /skyrl/v1/borrowing/services {"yield": [...]}; normal trainers never
+        # receive it, so their behaviour is unchanged.
+        self.yielding = {}
         # Fair acquisition: each run starts its candidate walk at a different farm and
         # retries with jitter, so runs released together do not race for the same farm.
         self.rng = random.Random(self.owner)
@@ -282,6 +288,41 @@ class MultiRunBorrower:
             del self.members[url]
         self.wake.set()
 
+    def yield_farms(self, urls, grace_seconds):
+        """Mark farms another run needs; an empty list withdraws every earlier yield."""
+        now, urls = time.monotonic(), set(urls or [])
+        for url in list(self.yielding):
+            if url not in urls:
+                del self.yielding[url]
+        for url in urls:
+            self.yielding.setdefault(url, now + max(0.0, float(grace_seconds)))
+        self.wake.set()
+
+    async def _yield_held(self):
+        for member in list(self.held()):
+            deadline = self.yielding.get(member.url)
+            lease = member.lease
+            if deadline is None or lease is None:
+                continue
+            busy = lease.active
+            if busy and time.monotonic() < deadline:
+                continue  # let in-flight groups finish until the grace runs out
+            if busy:
+                # The farm's release cancels this lease's generations, waits for them to drain and
+                # only then frees the farm: a clean hand-back, no expiry or quarantine.
+                try:
+                    response = await self.http.post(lease.path + '/release_lease', headers=lease.headers,
+                                                    json={'lease_id': lease.lease_id},
+                                                    timeout=self.settings.external_pool_rpc_timeout + 120)
+                    response.raise_for_status()
+                except Exception as exc:
+                    self._event('member_yield_release_failed', service=member.url, reason=type(exc).__name__)
+                member._lose(lease, 'yielded to another run')
+                await member.end()
+            else:
+                await member.release_idle('yielded to another run')
+            self._event('member_yielded', service=member.url, cancelled_groups=busy)
+
     def touch(self, phase):
         return any([m.touch(phase) for m in self.members.values()]) or phase == self.phase
 
@@ -374,8 +415,9 @@ class MultiRunBorrower:
             return
         for member in self.held():
             member.touch_run()
-            if self.phase is not None and member.phase == self.phase:
+            if self.phase is not None and member.phase == self.phase and member.url not in self.yielding:
                 member.retry_preparation()
+        await self._yield_held()
         await self._release_surplus()
         order = list(self.order)
         if order:
@@ -386,7 +428,7 @@ class MultiRunBorrower:
                 break
             member = self.members.get(url)
             if (member is None or member in self.held() or member.preparing is not None
-                    or member.closed or time.monotonic() < member.uncertain_until):
+                    or member.closed or time.monotonic() < member.uncertain_until or url in self.yielding):
                 continue
             self.acquiring = url
             try:
@@ -470,7 +512,7 @@ class MultiRunBorrower:
         if farm is not None:
             member = self.members.get(farm)
             return member if member and member.lease and member._eligible(member.lease) else None
-        eligible = self.eligible_members()
+        eligible = [m for m in self.eligible_members() if m.url not in self.yielding]
         return min(eligible, key=lambda m: m.lease.active / max(1, m.lease.max_requests)) if eligible else None
 
     async def reclaim(self):
