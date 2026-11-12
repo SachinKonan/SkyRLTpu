@@ -85,12 +85,18 @@ def peft_tensors(flat, composite, kv):
         if arr.ndim != 3:
             raise ValueError(f"{key}: expected a (in, layers, out) stacked LoRA leaf, got {arr.shape}")
         if proj in ("k_proj", "v_proj") and not is_a:
+            # MaxText repeats K/V heads only when its head count exceeds the HF one (Muse: 8 vs 2); the trainer
+            # then collapses every K/V B (RepeatedKVHeads). A B no wider than native*head_dim is left as is: that
+            # covers models without repetition (Qwen3.5) and layer types with other head dims (Gemma-4 global
+            # layers: 2048 = 4 x 512 next to sliding 4096 = 16 x 256), which the trainer exports unchanged.
             native, logical, head_dim = kv
-            if arr.shape[-1] % head_dim:
-                raise ValueError(f"{key}: K/V LoRA B width {arr.shape[-1]} is not a multiple of head_dim {head_dim}")
-            logical = logical or arr.shape[-1] // head_dim  # MaxText's repeated head count, from the shape
-            if logical != native:
+            width = arr.shape[-1]
+            if logical:
                 arr = collapse_kv(arr, native, logical, head_dim)
+            elif width > native * head_dim:
+                if width % (native * head_dim):
+                    raise ValueError(f"{key}: K/V LoRA B width {width} is not a multiple of {native} x {head_dim}")
+                arr = collapse_kv(arr, native, width // head_dim, head_dim)
         if inner is not None:
             inner_ids.add(inner)
         base = ("model.language_model.layers" if composite or re.search(r"\['layer_[0-9]+'\]", key)
