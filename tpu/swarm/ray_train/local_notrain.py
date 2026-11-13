@@ -247,6 +247,12 @@ class Run:
         try:
             while not self.stopping.is_set():
                 try:
+                    # Re-read every tick: trainers launched after this run started would otherwise count as
+                    # idle trainers of every model and starve the run. A bad read keeps the previous map.
+                    try:
+                        trainer_models = json.loads(Path(self.args.trainer_models).read_text())
+                    except (OSError, ValueError):
+                        pass
                     registry = json.loads(Path(self.args.registry).read_text())
                     age = time.time() - float(registry.get('updated') or registry.get('time') or 0)
                     mine = httpx.get(self.url + '/skyrl/v1/borrowing/services', timeout=10).json()
