@@ -246,6 +246,8 @@ def test_controlled_seed_is_fixed_per_run_and_distinct_per_engine(tmp_path):
     seed = lambda slot: inference_command(config, tmp_path, tmp_path, tmp_path, tmp_path, slot=slot)
     assert [c[c.index('--seed') + 1] for c in (seed(0), seed(1), seed(0))] == ['7001', '7002', '7001']
     assert all(seed(s).count('--seed') == 1 for s in (0, 1))
+    hosts = [inference_command(config, tmp_path, tmp_path, tmp_path, tmp_path, slot=0, host_index=h) for h in range(4)]
+    assert [c[c.index('--seed') + 1] for c in hosts] == ['7001', '7011', '7021', '7031']
 
 
 def test_every_engine_launch_draws_its_own_sampling_seed(tmp_path):

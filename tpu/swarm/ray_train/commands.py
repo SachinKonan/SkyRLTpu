@@ -256,7 +256,7 @@ def inference_environment(config, root, run, head=None, group=None, slot=0):
     return env
 
 
-def inference_command(config, root, source, snapshot, run, group=None, slot=0):
+def inference_command(config, root, source, snapshot, run, group=None, slot=0, host_index=0):
     v = config.inference
     # v0.32 engines always start through its launcher, which picks the thinking-budget server itself.
     server = ("tpu/vllm_tpu_server_v032.py" if v.serving_runtime == "v0.32"
@@ -284,8 +284,9 @@ def inference_command(config, root, source, snapshot, run, group=None, slot=0):
                     "--skyrl-ray-placement-hosts", ",".join(group)]
     command += list(v.extra_args)
     if v.seed and not any(arg == '--seed' or arg.startswith('--seed=') for arg in command):
-        # Controlled seed (config.Inference.seed): per run, distinct per engine slot.
-        command += ["--seed", str(v.seed * 1000 + slot + 1)]
+        # Controlled seed (config.Inference.seed): per run, distinct per engine (host index x 10 + slot; a
+        # single-host farm is host 0, so its engines get seed*1000 + slot + 1).
+        command += ["--seed", str(v.seed * 1000 + host_index * 10 + slot + 1)]
     if not any(arg == '--seed' or arg.startswith('--seed=') for arg in command):
         # tpu-inference samples from one engine-global key seeded by vLLM's
         # seed (default 0). Engines that start together then draw identical

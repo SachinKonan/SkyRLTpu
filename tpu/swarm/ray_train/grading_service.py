@@ -213,6 +213,8 @@ class GradingService:
             timeout = spec.get('eval_timeout_seconds')
             if type(timeout) is not int or not 1 <= timeout <= 7200:
                 raise ValueError('eval_timeout_seconds must be an integer in [1,7200]')
+            if self.settings.math_max_timeout_s:
+                timeout = min(timeout, self.settings.math_max_timeout_s)
             admission = spec.get('admission_timeout_s', timeout)
             if type(admission) is not int or admission < 1:
                 raise ValueError('admission_timeout_s must be a positive integer')

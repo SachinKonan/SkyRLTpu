@@ -112,6 +112,9 @@ class Grading:
     long_poll_seconds: int = 20
     farm_refresh_seconds: int = 10
     stdout_limit_bytes: int = 16384
+    # >0: this farm clamps every math grade's kill limit (eval_timeout_seconds) to at most this many seconds. Lets one
+    # run use a longer limit on slower hosts (its own client spec) while its grades on other farms keep the standard one.
+    math_max_timeout_s: int = 0
     # Host CPUs kept for engines/trainer/ingress/Ray; every other core forms
     # the shared grading pool (tpu.science.core_pool). 0 selects the default.
     service_cpus: int = 0
@@ -241,7 +244,8 @@ class Inference:
     limit_mm_per_prompt: str = '{"image":0,"video":0}'
     extra_args: list[str] = field(default_factory=list)
     # Controlled sampling seed. 0 (default) = a fresh random --seed per engine launch. N > 0 = engine slot s on
-    # this host starts with --seed N * 1000 + s + 1: a fixed starting key per run, distinct per engine (a shared
+    # this host starts with --seed N * 1000 + 10 * h + s + 1 (h = host index among the inference hosts, 0 for a
+    # single-host farm): a fixed starting key per run, distinct per engine (a shared
     # seed would give identical concurrent requests identical samples). Not bit-reproducible: tpu-inference
     # splits the key per decode step, so which numbers a request draws still depends on batching and timing.
     seed: int = 0
@@ -626,6 +630,8 @@ class Config:
                 raise ValueError(f'grading.{key} must be a positive integer')
         if type(g.poll_seconds) not in (int, float) or g.poll_seconds <= 0:
             raise ValueError('grading.poll_seconds must be positive')
+        if type(g.math_max_timeout_s) is not int or g.math_max_timeout_s < 0:
+            raise ValueError('grading.math_max_timeout_s must be a nonnegative integer')
         if type(g.farm_transport) is not bool or type(g.local_systemd) is not bool:
             raise ValueError('grading flags must be boolean')
         if g.farm_transport and (not self.borrows_inference or self.inference_only):

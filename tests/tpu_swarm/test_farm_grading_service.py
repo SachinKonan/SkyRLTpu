@@ -290,3 +290,20 @@ def test_infrastructure_zero_becomes_failed_request(tmp_path, monkeypatch):
             assert service.counters['infra_failures']==1
             assert service.counters['candidate_failures']==0
     asyncio.run(run())
+
+
+def test_math_max_timeout_clamps_the_kill_limit(tmp_path, monkeypatch):
+    from tpu.swarm.ray_train.grading_service import GradingService
+
+    async def run():
+        cfg = Config.load(FARM).to_dict()
+        cfg['root'] = str(tmp_path)
+        cfg['cache']['reserve_gib'] = 256
+        cfg['grading'] = {'families': {'math': {'slots_per_host': 4}}, 'math_max_timeout_s': 1105}
+        service = GradingService(Config.from_dict(cfg), ['10.0.0.1'], warmup=False)
+        try:
+            assert service.validate(body(eval_timeout_seconds=1305))['eval_timeout_seconds'] == 1105
+            assert service.validate(body(eval_timeout_seconds=600))['eval_timeout_seconds'] == 600
+        finally:
+            await service.close()
+    asyncio.run(run())

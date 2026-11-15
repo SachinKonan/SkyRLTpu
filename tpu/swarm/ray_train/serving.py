@@ -129,7 +129,11 @@ class Engine:
         self.http = httpx.AsyncClient(timeout=self.config.inference.request_timeout)
         self.head = f"http://{head}:{self.config.ports.inference}"
         self.url = f"http://127.0.0.1:{self.config.ports.engine + slot}"
-        command = inference_command(self.config, self.root, self.source, Path(info["snapshot"]), self.engine_run, group=self.group, slot=slot)
+        # Host index for the controlled engine seed: this host's position among the run's inference hosts.
+        inference_ips = sorted(ip for ip, item in prepared.items() if item.get("role") == "inference")
+        host_index = inference_ips.index(self.ip) if self.ip in inference_ips else 0
+        command = inference_command(self.config, self.root, self.source, Path(info["snapshot"]), self.engine_run, group=self.group, slot=slot,
+                                    host_index=host_index)
         environment = inference_environment(self.config, self.root, self.engine_run, head=head, group=self.group, slot=slot)
         from .launch_contract import write_launch_contract
         write_launch_contract(self.run / f"launch-inference-{slot}.json", command, environment,
