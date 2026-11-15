@@ -2,8 +2,9 @@
 
 Per v5p-16: host 0 trains one LoRA (all 4 chips, FSDP4), host 1 is that run's own inference farm (2 x TP2 engines),
 leased by no other run (discovery group rebut-seedctl-s<seed>). The run seed sets the LoRA init (TTD_M0_LORA_SEED with
-TTD_EXPLICIT_LORA_SEED=1) and the engines' sampling seed (inference.seed -> --seed seed*1000+slot+1). Grading stays on
-the two hosts of the run's own v5p-16 (open grading off: no della, gradefarm or other farms), 64 two-CPU slots each.
+TTD_EXPLICIT_LORA_SEED=1) and the engines' sampling seed (inference.seed -> --seed seed*1000+slot+1). Grading is pooled
+over the six v5p-16 hosts (user 2026-11-15): 64 two-CPU local slots on the trainer host, plus open grading over the
+three seedctl farm hosts (registry_sync.sh filters each seedctl trainer's registry to rebut-seedctl-* farms only).
 Training packs 4 rollouts per [4, L] tile (token_budget 4 x 28672) instead of 1 rollout + 3 padding rows; tile shapes
 are unchanged, so memory is unchanged.
 
@@ -24,7 +25,6 @@ HOSTS = {
 STEPS = 25
 TOKEN_BUDGET = 4 * 28672
 SLOTS = 64
-OPEN_GRADING_KEYS = ('SKYRL_OPEN_GRADING', 'SKYRL_GRADING_REGISTRY', 'SKYRL_OPEN_GRADING_K')
 
 
 def run_id(seed):
@@ -44,9 +44,8 @@ def trainer(seed):
     i.update(external_pool_discovery_group=f'rebut-seedctl-s{seed}', external_pool_engines=2,
              external_pool_requests_per_engine=2)
     env = p['client_env']
-    for key in OPEN_GRADING_KEYS:
-        env.pop(key, None)
-    env.update(SKYRL_RUN_ID=rid, NUM_EPOCHS=str(STEPS), TTD_EXPLICIT_LORA_SEED='1', TTD_M0_LORA_SEED=str(seed),
+    env.update(SKYRL_OPEN_GRADING='1', SKYRL_GRADING_REGISTRY='/home/gcpuser/.cache/skyrl/rebut-farms.json',
+               SKYRL_OPEN_GRADING_K='3', SKYRL_RUN_ID=rid, NUM_EPOCHS=str(STEPS), TTD_EXPLICIT_LORA_SEED='1', TTD_M0_LORA_SEED=str(seed),
                TTD_SICK_MARKER=f'/home/gcpuser/.cache/{rid}/runs/{rid}/ENGINE-SICK')
     return p
 
