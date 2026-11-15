@@ -22,6 +22,9 @@ HOSTS = {
     2: ('de70', '10.202.15.204', '10.202.15.203', 'tpuswarm-v5p16-east5a-de70-7bfcb694-head-1mxa9mje-tpu'),
     3: ('45mv', '10.202.0.45', '10.202.0.49', 'tpuswarm-v5p16-east5a-45mv-7bfcb694-head-8kmepgbn-tpu'),
 }
+# Waves 2-4 (user 2026-11-15: 9 seeds x 10 steps): seeds 4/6/8 reuse 5nmb, 5/7/9 reuse de70 as wave-1 runs finish.
+for _s, _v in ((4, 1), (5, 2), (6, 1), (7, 2), (8, 1), (9, 2)):
+    HOSTS[_s] = HOSTS[_v]
 STEPS = 25
 TOKEN_BUDGET = 4 * 28672
 SLOTS = 64
@@ -64,12 +67,13 @@ def farm(seed):
     return p
 
 
-def main():
-    for seed in HOSTS:
+def main(seeds=None):
+    for seed in seeds or HOSTS:
         for name, profile in ((run_id(seed), trainer(seed)), (run_id(seed) + '-farm', farm(seed))):
             (P / f'{name}.json').write_text(json.dumps(profile, indent=2) + '\n')
             print('wrote', name)
 
 
 if __name__ == '__main__':
-    main()
+    import sys
+    main([int(a) for a in sys.argv[1:]] or None)
