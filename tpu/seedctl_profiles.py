@@ -44,8 +44,10 @@ def trainer(seed):
     p['cache']['inference_compile'] = f'{B}/rebut/{rid}/unused-inference-compile'
     p['grading']['families']['math']['slots_per_host'] = SLOTS
     i = p['inference']
+    # Own farm, one run: no per-engine request cap and the whole step (16 groups) in flight at once, so the engines
+    # stay full while slow samples finish (2/engine left them at ~5 running samples; user 2026-11-15).
     i.update(external_pool_discovery_group=f'rebut-seedctl-s{seed}', external_pool_engines=2,
-             external_pool_requests_per_engine=2)
+             external_pool_requests_per_engine=0, external_pool_max_concurrent_requests=16)
     env = p['client_env']
     env.update(SKYRL_OPEN_GRADING='1', SKYRL_GRADING_REGISTRY='/home/gcpuser/.cache/skyrl/rebut-farms.json',
                SKYRL_OPEN_GRADING_K='3', SKYRL_RUN_ID=rid, NUM_EPOCHS=str(STEPS), TTD_EXPLICIT_LORA_SEED='1', TTD_M0_LORA_SEED=str(seed),
@@ -58,7 +60,7 @@ def farm(seed):
     _, _, h1, node = HOSTS[seed]
     rid = run_id(seed) + '-farm'
     p.update(run_id=rid, root=f'~/.cache/{rid}', assigned_host_ips=[h1], physical_node=node)
-    p['inference'].update(tp=2, max_sequences=64, memory_utilization=0.85, seed=seed)
+    p['inference'].update(tp=2, max_sequences=64, memory_utilization=0.9, seed=seed)  # 0.9: ~41 samples/engine (0.85: 38)
     p['grading']['families']['math']['slots_per_host'] = SLOTS
     c = p['cache']
     c['inference_compile'] = f'{B}/rebut/qwen35-v5p-tp2-seedctl/inference-compile'

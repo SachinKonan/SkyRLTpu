@@ -47,7 +47,7 @@
     "external_pool_attestation": true,
     "external_pool_engines": 2,
     "external_pool_max_n": 32,
-    "external_pool_max_concurrent_requests": 8,
+    "external_pool_max_concurrent_requests": 16,
     "external_pool_rpc_timeout": 10,
     "external_pool_prepare_timeout": 1800,
     "external_pool_release_timeout": 15,
@@ -63,7 +63,7 @@
     "external_pool_discovery_group": "rebut-seedctl-s5",
     "serving_runtime": "v0.32",
     "transformers_version": "5.19.0",
-    "external_pool_requests_per_engine": 2
+    "external_pool_requests_per_engine": 0
   },
   "cache": {
     "hf": "gs://sk7524-tinker-tpu-us-east5/hf-cache-qwen35-v1",
