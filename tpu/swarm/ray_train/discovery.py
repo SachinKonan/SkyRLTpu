@@ -321,11 +321,13 @@ class Service:
             pool = pool_tick(rows, None, self.args.trainer_job_id, call, dry_run=not self.args.push,
                              trainer_pools=self.args.trainer_pool, run_scoped_only=self.args.run_scoped_only,
                              farm_name_contains=self.args.name_contains[0], trim=trim).get('targets', [])
-        farms = [dict(probes.get(f['cluster'], {}).get('result') or {}, source_pool=f['pool'])
+        farms = [dict(probes.get(f['cluster'], {}).get('result') or {}, source_pool=f['pool'],
+                      farm_name=f.get('name') or f['cluster'])
                  for f in healthy if f['source'] == 'pool']
         # Private farms (fixed hosts such as the v6e-128) are offered to private trainers that list the
         # farm's 'pool' label in their farm_pools; they are reached at their internal URL.
-        farms += [dict(probes.get(f['key'], {}).get('result') or {}, source_pool=f['entry'].get('pool', 'private'))
+        farms += [dict(probes.get(f['key'], {}).get('result') or {}, source_pool=f['entry'].get('pool', 'private'),
+                       farm_name=f['entry'].get('name', ''))
                   for f in healthy if f['source'] == 'private']
 
         def direct_call(row, body=None):
@@ -333,7 +335,11 @@ class Service:
         direct = []
         model_caps = self.model_fair_caps(farms, direct_call) if getattr(self.args, 'model_fair_share', False) else {}
         for row in self.private['trainers']:
-            eligible = [f for f in farms if f['source_pool'] in row.get('farm_pools', [])]
+            # farm_pools entries are pool labels, or 'name:<prefix>' to admit only farms whose name starts with the
+            # prefix (a seed-controlled run leases only its own seeded farms out of a shared spot pool).
+            pools = row.get('farm_pools', [])
+            eligible = [f for f in farms if f['source_pool'] in pools
+                        or any(p.startswith('name:') and str(f.get('farm_name', '')).startswith(p[5:]) for p in pools)]
             if self.args.push:
                 row_trim = trim
                 if row['model'] in model_caps:
