@@ -240,6 +240,11 @@ class Inference:
     model_impl: str = "vllm"
     limit_mm_per_prompt: str = '{"image":0,"video":0}'
     extra_args: list[str] = field(default_factory=list)
+    # Controlled sampling seed. 0 (default) = a fresh random --seed per engine launch. N > 0 = engine slot s on
+    # this host starts with --seed N * 1000 + s + 1: a fixed starting key per run, distinct per engine (a shared
+    # seed would give identical concurrent requests identical samples). Not bit-reproducible: tpu-inference
+    # splits the key per decode step, so which numbers a request draws still depends on batching and timing.
+    seed: int = 0
     # Extra engine environment (e.g. MOE_REQUANTIZE_WEIGHT_DTYPE for gpt-oss).
     engine_env: dict[str, str] = field(default_factory=dict)
     custom_token_buckets: str = ""
@@ -1388,9 +1393,9 @@ class Config:
         # Two TP2 engines per v5p host beat one TP4 engine (less cross-chip traffic): measured 2026-10-14 on
         # a v5p-32 with a 4x32 RQ4 load, Gemma -26% and Qwen3.5 -14% time to finish.
         if self.inference.tp == 2 and (self.model_preset not in ("muse-glimmer-30b", "gemma4-31b", "qwen3.5-27b")
-                or self.accelerator != "tpu-v5p-32"
+                or self.accelerator not in ("tpu-v5p-32", "tpu-v5p-16")  # same 4-chip v5p hosts
                 or self.inference.hosts_per_engine != 1 or self.inference.routing != "ingress" or self.arena_models):
-            raise ValueError("TP2 requires single-host Muse, Gemma or Qwen3.5 v5p-32 engines through ingress")
+            raise ValueError("TP2 requires single-host Muse, Gemma or Qwen3.5 v5p engines through ingress")
         if self.inference.tp == 8 and (self.accelerator != "tpu-v6e-8"
                 or self.inference.hosts_per_engine != 1 or not self.inference_only):
             raise ValueError("TP8 inference requires a single-host inference-only v6e-8 profile")

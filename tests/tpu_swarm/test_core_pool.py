@@ -236,6 +236,18 @@ def test_every_engine_launch_draws_its_own_sampling_seed(tmp_path):
     assert len(seeds) == 4  # identical concurrent requests must not share a sampling stream
 
 
+def test_controlled_seed_is_fixed_per_run_and_distinct_per_engine(tmp_path):
+    from pathlib import Path
+    from tpu.swarm.ray_train.commands import inference_command
+    from tpu.swarm.ray_train.config import Config
+    raw = Config.load(Path(__file__).parents[2] / 'tpu/swarm/ray_train/profiles/farm-v6e8-east5b-qwen-grading-ac2-20260924.json').to_dict()
+    raw['inference'] = dict(raw['inference'], seed=7)
+    config = Config.from_dict(raw)
+    seed = lambda slot: inference_command(config, tmp_path, tmp_path, tmp_path, tmp_path, slot=slot)
+    assert [c[c.index('--seed') + 1] for c in (seed(0), seed(1), seed(0))] == ['7001', '7002', '7001']
+    assert all(seed(s).count('--seed') == 1 for s in (0, 1))
+
+
 def test_every_engine_launch_draws_its_own_sampling_seed(tmp_path):
     from pathlib import Path
     from tpu.swarm.ray_train.commands import inference_command

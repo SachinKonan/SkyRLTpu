@@ -1,0 +1,76 @@
+"""Seed-controlled Erdős runs (user 2026-11-15): 3 Qwen3.5 seeds, one per v5p-16.
+
+Per v5p-16: host 0 trains one LoRA (all 4 chips, FSDP4), host 1 is that run's own inference farm (2 x TP2 engines),
+leased by no other run (discovery group rebut-seedctl-s<seed>). The run seed sets the LoRA init (TTD_M0_LORA_SEED with
+TTD_EXPLICIT_LORA_SEED=1) and the engines' sampling seed (inference.seed -> --seed seed*1000+slot+1). Grading stays on
+the two hosts of the run's own v5p-16 (open grading off: no della, gradefarm or other farms), 64 two-CPU slots each.
+Training packs 4 rollouts per [4, L] tile (token_budget 4 x 28672) instead of 1 rollout + 3 padding rows; tile shapes
+are unchanged, so memory is unchanged.
+
+    python -m tpu.seedctl_profiles   # writes tpu/swarm/ray_train/profiles/rebut-seedctl-erdos-qwen-s{1,2,3}{,-farm}.json
+"""
+import copy
+import json
+from pathlib import Path
+
+P = Path(__file__).resolve().parent / 'swarm/ray_train/profiles'
+B = 'gs://sk7524-tinker-tpu-us-east5'
+# seed -> (v5p-16 name, trainer host IP (h0), farm host IP (h1), physical node)
+HOSTS = {
+    1: ('5nmb', '10.202.15.201', '10.202.15.200', 'tpuswarm-v5p16-east5a-5nmb-7bfcb694-head-770153ji-tpu'),
+    2: ('de70', '10.202.15.204', '10.202.15.203', 'tpuswarm-v5p16-east5a-de70-7bfcb694-head-1mxa9mje-tpu'),
+    3: ('45mv', '10.202.0.45', '10.202.0.49', 'tpuswarm-v5p16-east5a-45mv-7bfcb694-head-8kmepgbn-tpu'),
+}
+STEPS = 25
+TOKEN_BUDGET = 4 * 28672
+SLOTS = 64
+OPEN_GRADING_KEYS = ('SKYRL_OPEN_GRADING', 'SKYRL_GRADING_REGISTRY', 'SKYRL_OPEN_GRADING_K')
+
+
+def run_id(seed):
+    return f'rebut-seedctl-erdos-qwen-s{seed}'
+
+
+def trainer(seed):
+    p = json.loads((P / 'rebut-merge-erdos-qwen-a.json').read_text())
+    _, h0, _, node = HOSTS[seed]
+    rid = run_id(seed)
+    p.update(run_id=rid, root=f'~/.cache/{rid}', resume_min_checkpoint_step=0,
+             assigned_host_ips=[h0], physical_node=node)
+    p['trainer']['token_budget'] = TOKEN_BUDGET
+    p['cache']['inference_compile'] = f'{B}/rebut/{rid}/unused-inference-compile'
+    p['grading']['families']['math']['slots_per_host'] = SLOTS
+    i = p['inference']
+    i.update(external_pool_discovery_group=f'rebut-seedctl-s{seed}', external_pool_engines=2,
+             external_pool_requests_per_engine=2)
+    env = p['client_env']
+    for key in OPEN_GRADING_KEYS:
+        env.pop(key, None)
+    env.update(SKYRL_RUN_ID=rid, NUM_EPOCHS=str(STEPS), TTD_EXPLICIT_LORA_SEED='1', TTD_M0_LORA_SEED=str(seed),
+               TTD_SICK_MARKER=f'/home/gcpuser/.cache/{rid}/runs/{rid}/ENGINE-SICK')
+    return p
+
+
+def farm(seed):
+    p = json.loads((P / 'rebut-v5p16-farm-qwen35-h0.json').read_text())
+    _, _, h1, node = HOSTS[seed]
+    rid = run_id(seed) + '-farm'
+    p.update(run_id=rid, root=f'~/.cache/{rid}', assigned_host_ips=[h1], physical_node=node)
+    p['inference'].update(tp=2, max_sequences=64, memory_utilization=0.85, seed=seed)
+    p['grading']['families']['math']['slots_per_host'] = SLOTS
+    c = p['cache']
+    c['inference_compile'] = f'{B}/rebut/qwen35-v5p-tp2-seedctl/inference-compile'
+    c['inference_compile_seed'] = f'{B}/rl28k/inference-farm-rl28k-qwen35-east5a-v5p32-001/inference-compile'
+    c['trainer_compile'] = f'{B}/rebut/{rid}/unused-trainer-compile'
+    return p
+
+
+def main():
+    for seed in HOSTS:
+        for name, profile in ((run_id(seed), trainer(seed)), (run_id(seed) + '-farm', farm(seed))):
+            (P / f'{name}.json').write_text(json.dumps(profile, indent=2) + '\n')
+            print('wrote', name)
+
+
+if __name__ == '__main__':
+    main()
