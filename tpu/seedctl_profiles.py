@@ -60,7 +60,7 @@ def farm(seed):
     _, _, h1, node = HOSTS[seed]
     rid = run_id(seed) + '-farm'
     p.update(run_id=rid, root=f'~/.cache/{rid}', assigned_host_ips=[h1], physical_node=node)
-    p['inference'].update(tp=2, max_sequences=64, memory_utilization=0.9, seed=seed)  # 0.9: ~41 samples/engine (0.85: 38)
+    p['inference'].update(tp=2, max_sequences=128, memory_utilization=0.9, seed=seed)  # 64 ran with KV 22% used (user 2026-11-15)
     p['grading']['families']['math']['slots_per_host'] = SLOTS
     c = p['cache']
     c['inference_compile'] = f'{B}/rebut/qwen35-v5p-tp2-seedctl/inference-compile'
