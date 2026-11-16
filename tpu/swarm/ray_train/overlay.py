@@ -199,6 +199,7 @@ def install(directory, destination):
     allowed.extend([base | {"tpu/vllm_tpu_server.py"} for base in [set(), *allowed]])
     allowed.extend([base | BORROWING_FILES for base in [set(), *allowed]])
     allowed.extend([base | ENGINE_DB_RETRY_FILES for base in [set(), *allowed]])
+    allowed.extend([base | {INIT_STATE_SEED_FILE} for base in [set(), *allowed]])
     grading ={name for name in GRADING_FILES if (directory / name).is_file()} or GRADING_FILES
     allowed.extend([base | grading for base in [set(), *allowed]])
     if set(records) not in allowed:
