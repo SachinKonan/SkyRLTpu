@@ -57,7 +57,13 @@ try:
             except ValueError:
                 expected_hosts.add(str(ipaddress.ip_address(endpoint.rsplit(':', 1)[0])))
         if count and ip not in expected_hosts:
-            raise ValueError('farm head is not in the expected engine set')
+            # A farm whose engines sit on other ranks than the SSH-reached host (the on-demand v4-64 farm with
+            # inference_only_ranks 2-5; rank 0 also runs the trainer partition) names its own address.
+            named = urllib.parse.urlsplit(status.get('url') or '').hostname
+            if named and str(ipaddress.ip_address(named)) in expected_hosts:
+                ip = str(ipaddress.ip_address(named))
+            else:
+                raise ValueError('farm head is not in the expected engine set')
         result = dict(models=names, url='http://'+ip+':'+str(PARAMS['port']),
                       owner_run=status.get('owner_run'), state=status.get('state'),
                       active=status.get('active', 0), capabilities=status.get('capabilities'),
