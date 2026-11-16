@@ -26,7 +26,7 @@ SEED = 10
 def trainer():
     p = json.loads((FW / 'rebut-snapA-erdos-qwen-s2.json').read_text())  # OD w0/w1 SSH partition layout
     v5p = json.loads((P / 'rebut-seedctl-erdos-qwen-s1.json').read_text())  # seed 1-9 client settings
-    p.update(run_id=RUN, root=f'~/.cache/{RUN}', resume_min_checkpoint_step=0)
+    p.update(run_id=RUN, root=f'~/.cache/{RUN}', resume_min_checkpoint_step=5)  # restart 2026-11-16 at the step-5 boundary must resume, never start over
     c = p['cache']
     c['trainer_compile'] = f'{B}/rebut-snapA-erdos-qwen-s2/trainer-compile'  # same trainer shapes: reuse its cache
     c['inference_compile'] = f'{B}/rebut/{RUN}/unused-inference-compile'

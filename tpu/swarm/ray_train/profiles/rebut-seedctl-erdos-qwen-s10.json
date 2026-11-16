@@ -138,7 +138,7 @@
   "max_restarts_on_errors": 3,
   "systemd_runtime": true,
   "bootstrap_max_drafts": 0,
-  "resume_min_checkpoint_step": 0,
+  "resume_min_checkpoint_step": 5,
   "single_bucket": true,
   "assigned_host_ips": [
     "10.130.0.68",
