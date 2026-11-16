@@ -252,6 +252,9 @@ class Inference:
     # seed would give identical concurrent requests identical samples). Not bit-reproducible: tpu-inference
     # splits the key per decode step, so which numbers a request draws still depends on batching and timing.
     seed: int = 0
+    # Added to the host index in the engine seed (seed*1000 + 10*(host_index + seed_host_offset) + slot + 1), so a
+    # run's several single-host farms (each its own host 0) get distinct engine seeds.
+    seed_host_offset: int = 0
     # Extra engine environment (e.g. MOE_REQUANTIZE_WEIGHT_DTYPE for gpt-oss).
     engine_env: dict[str, str] = field(default_factory=dict)
     custom_token_buckets: str = ""
@@ -361,8 +364,9 @@ ACCELERATOR_ZONES = {
     # single-host farms (4 chips) and two-host trainers (a vertical host pair, 1,2,1 x 2,2,1).
     "tpu-v6e-128": ("us-east5-a",),
     # Flex-start v5p-16 (pool tpuswarm-v5p16-east5a-flex), used over SSH as assigned hosts only:
-    # each of its two hosts runs its own single-host trainer (4 chips, 1,1,1 x 2,2,1).
-    "tpu-v5p-16": ("us-east5-a",),
+    # each of its two hosts runs its own single-host trainer (4 chips, 1,1,1 x 2,2,1). us-central1-a: single hosts of
+    # the borrowed flex v5p-128 (xin-t2vabl-adalnt-v5p-128-machine_1, user 2026-11-16), same 4-chip v5p host shape.
+    "tpu-v5p-16": ("us-east5-a", "us-central1-a"),
 }
 ACCELERATOR_RUNTIME = {
     "tpu-v5p-16": "v2-alpha-tpuv5",
