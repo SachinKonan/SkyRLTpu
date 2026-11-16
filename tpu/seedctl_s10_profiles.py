@@ -43,7 +43,7 @@ def trainer():
 def farm():
     p = json.loads((P / 'rebut-od-farm-qwen35.json').read_text())
     p.update(run_id=FARM, root=f'~/.cache/{FARM}', inference_only_ranks=[2, 3, 4, 5])
-    p['inference'].update(seed=SEED)
+    p['inference'].update(seed=SEED, max_sequences=64, memory_utilization=0.9)  # user 2026-11-16 00:50Z
     p['grading'] = {'families': {'math': {'slots_per_host': 64, 'cpus': 2, 'memory_gib': 4}}}
     p['cache']['trainer_compile'] = f'{B}/rebut/{FARM}/unused-trainer-compile'
     return p
