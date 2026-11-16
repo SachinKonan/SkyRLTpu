@@ -651,6 +651,10 @@ class Ingress:
             result['grading'] = self.grading.snapshot()
         # The farm's own address (discovery uses it where no cloud metadata names the host).
         result['url'] = f'http://{self.ips[0]}:{self.config.ports.inference}' if self.ips else None
+        # Engines deliberately kept off the head rank (inference_only_ranks without 0, e.g. the on-demand v4-64 farm
+        # beside a trainer partition): probes then accept a head that is not one of the engine hosts.
+        ranks = self.config.inference_only_ranks
+        result['engines_off_head'] = bool(self.config.inference_only and ranks is not None and 0 not in ranks)
         return result
 
     async def drain_grading(self, seconds):

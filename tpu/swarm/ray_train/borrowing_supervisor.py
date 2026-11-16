@@ -60,8 +60,11 @@ try:
             # A farm whose engines sit on other ranks than its head (the on-demand v4-64 farm with inference_only_ranks
             # 2-5; rank 0 also runs the trainer partition): its ingress listens on this head, which we just reached,
             # so keep this address; only require that the farm names one of its own engine hosts.
+            # Farms declare this (engines_off_head); farms started before the flag existed fall back to naming one of
+            # their own engine hosts as their URL.
             named = urllib.parse.urlsplit(status.get('url') or '').hostname
-            if not named or str(ipaddress.ip_address(named)) not in expected_hosts:
+            legacy = 'engines_off_head' not in status and named and str(ipaddress.ip_address(named)) in expected_hosts
+            if not (status.get('engines_off_head') is True or legacy):
                 raise ValueError('farm head is not in the expected engine set')
         result = dict(models=names, url='http://'+ip+':'+str(PARAMS['port']),
                       owner_run=status.get('owner_run'), state=status.get('state'),

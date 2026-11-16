@@ -1,0 +1,13 @@
+--- a/ttt_discover/tinker_utils/sampler.py	2026-11-15 21:13:10.410721000 -0500
++++ b/ttt_discover/tinker_utils/sampler.py	2026-11-15 23:04:48.786966000 -0500
+@@ -74,7 +74,9 @@
+     name = getattr(env_type, "env_name", env_type.__name__)
+     print(f"Creating initial state for {name}")
+     base = os.environ.get("TTD_INIT_STATE_SEED", "").strip()
+-    if base and index is not None and "seed" in inspect.signature(env_type.create_initial_state).parameters:
++    if base and index is not None:
++        if "seed" not in inspect.signature(env_type.create_initial_state).parameters:
++            raise RuntimeError(f"TTD_INIT_STATE_SEED is set but {name}.create_initial_state takes no seed")
+         return env_type.create_initial_state(problem_type, seed=int(base) * 1000 + index)
+     return env_type.create_initial_state(problem_type)
+ 

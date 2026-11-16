@@ -21,6 +21,8 @@ with no ledger row, i.e. batch 0.) The source's own sampler archive sampler_weig
 lora_weights.npz byte-identical to the training archive's and the same meta minus optimizer_layouts (checked on
 rebut-seedctl-erdos-qwen-s2 batch 2). The clone's training archive is a server-side copy of it under the new id
 fresh-K; --prepare re-proves the identity per source by streaming both archives.
+FRESH ONLY ON A NEW TRAINER: load_checkpoint keeps a slot's existing Adam moments when the archive has none, so a
+clone must start as its own run on a freshly started trainer (never reload fresh-K into a slot that has stepped).
 
 Per destination (create-only writes, --if-generation-match=0; refuses if the destination run exists):
   checkpoints/<model>/<ckpt>.tar.gz           continue: S's training archive; clone: S's sampler archive (fresh-K)

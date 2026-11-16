@@ -338,11 +338,14 @@ class Service:
             # farm_pools entries are pool labels, or 'name:<prefix>' to admit only farms whose name starts with the
             # prefix (a seed-controlled run leases only its own seeded farms out of a shared spot pool).
             pools = row.get('farm_pools', [])
-            eligible = [f for f in farms if f['source_pool'] in pools
+            def dedicated(f):
+                # A seed run's farm on a shared pool label (spot/OD pools) is reachable only by name.
+                return 'seedctl' in str(f.get('farm_name', '')) and not str(f['source_pool']).startswith('seedctl-')
+            eligible = [f for f in farms if (f['source_pool'] in pools and not dedicated(f))
                         or any(p.startswith('name:') and str(f.get('farm_name', '')).startswith(p[5:]) for p in pools)]
             if self.args.push:
                 row_trim = trim
-                if row['model'] in model_caps:
+                if row['model'] in model_caps and not row.get('exclusive'):
                     cap = model_caps[row['model']]
                     row_trim = lambda target, urls, cap=cap: trim_to_share(target, urls, cap)
                 direct += direct_tick([row], eligible, direct_call, trim=row_trim)
@@ -359,9 +362,12 @@ class Service:
         """{model: cap} for private trainers (model_caps_from): ready farms of the model split between its trainers
         that hold or are acquiring leases, keeping one farm back while another trainer of the model is idle."""
         import collections
-        ready = collections.Counter(m for f in farms for m in (f.get('models') or [])[:1])
+        ready = collections.Counter(m for f in farms if 'seedctl' not in str(f.get('farm_name', ''))
+                                    for m in (f.get('models') or [])[:1])
         borrowings = []
         for row in self.private['trainers']:
+            if row.get('exclusive'):
+                continue  # runs on their own dedicated farms neither take nor count toward the shared split
             d = direct_call(row)
             borrowings.append((row['model'], ((d.get('result') or {}).get('borrowing') or {}) if d.get('ok') else {}))
         caps = model_caps_from(ready, borrowings)
