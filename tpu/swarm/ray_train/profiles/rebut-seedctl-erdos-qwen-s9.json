@@ -1,7 +1,7 @@
 {
   "run_id": "rebut-seedctl-erdos-qwen-s9",
-  "accelerator": "tpu-v5p-16",
-  "hosts": 1,
+  "accelerator": "tpu-v5p-32",
+  "hosts": 4,
   "bucket": "gs://sk7524-tinker-tpu-us-east5",
   "base_bundle": "gs://sk7524-tinker-tpu-us-east5/code-bundles/tpuswarm-skyrl-rq4-base-v56.tar.gz",
   "base_bundle_sha256": "41a1ba225b81ace5138708c33653750ff5cc8d5994361d6c3b131d4e15c12710",
@@ -28,57 +28,36 @@
     "independent_lora_init": true
   },
   "inference": {
-    "tp": 4,
-    "max_sequences": 16,
-    "memory_utilization": 0.85,
+    "tp": 2,
+    "max_sequences": 128,
+    "memory_utilization": 0.9,
     "routing": "ingress",
     "restart_limit": 0,
     "chunk_tokens": 1024,
     "max_model_length": 28672,
-    "request_timeout": 86400,
+    "request_timeout": 21600,
     "native_thinking_budget": true,
-    "ragged_conv1d": true,
-    "prefix_caching": false,
-    "remote_only": true,
-    "external_pool_urls": {},
-    "external_pool_updates": true,
-    "external_pool_lease_scope": "run",
-    "external_pool_require_initial": true,
-    "external_pool_scheduler": true,
-    "external_pool_attestation": true,
-    "external_pool_engines": 2,
-    "external_pool_max_n": 32,
-    "external_pool_max_concurrent_requests": 16,
-    "external_pool_rpc_timeout": 10,
-    "external_pool_prepare_timeout": 1800,
-    "external_pool_release_timeout": 15,
-    "external_pool_lease_seconds": 300,
-    "external_pool_heartbeat_seconds": 30,
-    "external_pool_health_grace_seconds": 90,
-    "external_pool_target_leases": 8,
-    "external_pool_candidate_limit": 16,
-    "external_pool_required_compatibility": [
-      "98ee6d8cc6dff45efba41b8d4247fe98f093c5b381ea31ddea1d0bda84397d46"
-    ],
-    "external_pool_queue_alert_seconds": 60,
-    "external_pool_discovery_group": "rebut-seedctl-s9",
+    "prefix_caching": true,
+    "max_loras": 1,
+    "ragged_conv1d": false,
     "serving_runtime": "v0.32",
     "transformers_version": "5.19.0",
-    "external_pool_requests_per_engine": 0
+    "batched_rpa_kernel": false,
+    "seed": 9
   },
   "cache": {
     "hf": "gs://sk7524-tinker-tpu-us-east5/hf-cache-qwen35-v1",
     "orbax": "gs://sk7524-tinker-tpu-us-east5/skyrl-maxtext-ckpts",
     "trainer_compile": "gs://sk7524-tinker-tpu-us-east5/rebut/v5p16-trainer-compile-qwen-erdos",
-    "inference_compile": "gs://sk7524-tinker-tpu-us-east5/rebut/rebut-seedctl-erdos-qwen-s9/unused-inference-compile",
-    "trainer_gib": 96,
-    "inference_gib": 64,
-    "reserve_gib": 216,
+    "inference_compile": "gs://sk7524-tinker-tpu-us-east5/rebut/qwen35-v5p-tp2-seedctl/inference-compile",
+    "trainer_gib": 128,
+    "inference_gib": 128,
+    "reserve_gib": 240,
     "sync_seconds": 60,
     "process_count": 4,
     "thread_count": 8,
     "trainer_compile_seed": "",
-    "inference_compile_seed": ""
+    "inference_compile_seed": "gs://sk7524-tinker-tpu-us-east5/rl28k/inference-farm-rl28k-qwen35-east5a-v5p32-001/inference-compile"
   },
   "checkpoint_cleanup_timeout": 0,
   "ready_timeout": 7200,
@@ -110,15 +89,14 @@
     "TTD_ADV_PIECEWISE_ALPHA": "1.0",
     "EVAL_TIMEOUT": "1100",
     "SKYRL_RUN_ID": "rebut-seedctl-erdos-qwen-s9",
-    "SKYRL_OPEN_GRADING": "1",
-    "SKYRL_GRADING_REGISTRY": "/home/gcpuser/.cache/skyrl/rebut-farms.json",
-    "SKYRL_OPEN_GRADING_K": "20",
     "TTD_INIT_STATE_SEED": "9"
   },
   "trainer_env": {
     "TUNIX_UNIFORM_SEQ_LEN": "0",
     "JAX_LOG_COMPILES": "1",
-    "JAX_EXPLAIN_CACHE_MISSES": "1"
+    "JAX_EXPLAIN_CACHE_MISSES": "1",
+    "SKYRL_EXTERNAL_WATCHDOG_INFLIGHT_SEC": "172800",
+    "SKYRL_EXTERNAL_WATCHDOG_ABANDON_SEC": "180000"
   },
   "grading": {
     "families": {
@@ -126,7 +104,6 @@
         "slots_per_host": 64
       }
     },
-    "farm_transport": true,
     "local_systemd": true
   },
   "client_learning_rate": "1.5e-4",
@@ -140,10 +117,5 @@
   "systemd_runtime": true,
   "bootstrap_max_drafts": 0,
   "resume_min_checkpoint_step": 0,
-  "single_bucket": true,
-  "assigned_host_ips": [
-    "10.202.15.204"
-  ],
-  "physical_node": "tpuswarm-v5p16-east5a-de70-7bfcb694-head-1mxa9mje-tpu",
-  "storage_min_free_gib": 0
+  "single_bucket": true
 }
