@@ -68,8 +68,9 @@ BUCKET = "gs://sk7524-tinker-tpu-us-east5"
 MEMBER = "qwen"
 SEEDS = tuple(range(1, 10))            # the v5p seed runs (seed 10 is hardware-mixed, labeled separately)
 STAGE = Path("/scratch/gpfs/ZHUANGL/sk7524/rq4-local/rebut/seedctl_branch_stage")  # source DBs (~350 MB each)
-TAU = 5e-6                             # C5 units (REVIEW.md section 5)
 TOP = 3
+BETA_MAX = 1e6                         # one-bit entropic beta (Inkling grid, user 2026-11-16): see shares()
+SEED_STEP_CAP = 30                     # prune: no seed runs past step 30 in total; overflow goes down the ranking
 PRUNE_STEPS = 45                       # prune-base: the other 45 model-steps split among the top 3
 CLONE_SLOTS = 6                        # clone-base: the 6 non-top slots become copies of the top-3 adapters
 CLONE_STEPS = 5                        # every clone runs 5 more steps (K -> K+5)
@@ -87,13 +88,45 @@ def rank(c5: dict[int, float]) -> list[int]:
     return sorted(c5, key=lambda s: (c5[s], s))
 
 
-def shares(c5: dict[int, float], tau: float = TAU, top: int = TOP) -> dict[int, float]:
-    """w_i ∝ exp(-(C5_i - C5_best)/tau) over the `top` best seeds (ordered best first)."""
+def one_bit_beta(r: list[float], delta: float = math.log(2), beta_max: float = BETA_MAX, iters: int = 60) -> float:
+    """Smallest beta with KL(softmax(beta*r) || Uniform) >= delta: the same bisection as
+    ttt_discover.rl.train._solve_one_bit_beta (our entropic advantage), on plain floats. Near-ties that never reach
+    delta return the last bracket bound (best effort, near-uniform shares); k < 2 returns 0."""
+    k = len(r)
+    if k < 2:
+        return 0.0
+    top_r, log_k = max(r), math.log(k)
+
+    def kl_hat(beta: float) -> float:
+        logits = [beta * (x - top_r) for x in r]
+        m = max(logits)
+        lse = m + math.log(sum(math.exp(v - m) for v in logits))
+        return sum(math.exp(v - lse) * (v - lse + log_k) for v in logits)
+
+    lo, hi = 0.0, 1.0
+    if kl_hat(hi) < delta:
+        while hi < beta_max and kl_hat(hi) < delta:
+            hi *= 2.0
+        if kl_hat(hi) < delta:
+            return hi
+    for _ in range(iters):
+        mid = 0.5 * (lo + hi)
+        if kl_hat(mid) < delta:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def shares(c5: dict[int, float], top: int = TOP) -> dict[int, float]:
+    """w = softmax(beta * -C5) over the `top` best seeds (ordered best first), beta = one-bit entropic beta:
+    the smallest beta with KL(w || uniform over the top) = log 2 (Inkling grid rule, user 2026-11-16)."""
     keep = rank(c5)[:top]
-    best = c5[keep[0]]
-    raw = {s: math.exp(-(c5[s] - best) / tau) for s in keep}
-    total = sum(raw.values())
-    return {s: raw[s] / total for s in keep}
+    r = [-c5[s] for s in keep]
+    beta = one_bit_beta(r)
+    logits = [beta * (x - max(r)) for x in r]
+    raw = [math.exp(v - max(logits)) for v in logits]
+    return {s: x / sum(raw) for s, x in zip(keep, raw)}
 
 
 def largest_remainder(w: dict[int, float], total: int) -> dict[int, int]:
@@ -114,9 +147,25 @@ def largest_remainder(w: dict[int, float], total: int) -> dict[int, int]:
     return out
 
 
-def allocate(c5: dict[int, float], total: int, tau: float = TAU, top: int = TOP) -> list[dict]:
-    w = shares(c5, tau, top)
+def cap_down_ranking(n: dict[int, int], cap: int) -> dict[int, int]:
+    """Clip each share at `cap`; pass each overflow to the next seeds down the ranking that still have room."""
+    out, carry = {}, 0
+    for s in n:  # n is ordered best first
+        want = n[s] + carry
+        out[s] = min(want, cap)
+        carry = want - out[s]
+    if carry:
+        raise ValueError(f'{carry} units do not fit under a cap of {cap} per seed')
+    return out
+
+
+def allocate(c5: dict[int, float], total: int, top: int = TOP, cap: int | None = None) -> list[dict]:
+    """Split `total` among the top seeds by w (largest remainder). cap = most units one seed may take (prune:
+    SEED_STEP_CAP - fork step), overflow passed down the ranking."""
+    w = shares(c5, top)
     n = largest_remainder(w, total)
+    if cap is not None:
+        n = cap_down_ranking(n, cap)
     best = min(c5.values())
     return [dict(seed=s, c5=c5[s], gap=c5[s] - best, w=w[s], n=n[s]) for s in w]
 
@@ -439,10 +488,10 @@ def split_main(x) -> int:
     else:
         c5 = read_c5(seeds, x.batch, Path(x.stage))
     total = PRUNE_STEPS if x.arm == "prune" else CLONE_SLOTS
-    rows = allocate(c5, total, x.tau)
+    rows = allocate(c5, total, cap=(SEED_STEP_CAP - x.batch) if x.arm == 'prune' else None)
     print(f"# best C5 after {x.batch} steps (lower is better): " +
           ", ".join(f"s{s} {c5[s]:.12f}" for s in rank(c5)))
-    print(f"# {x.arm}: top {TOP}, tau {x.tau:g}, {total} {'steps' if x.arm == 'prune' else 'copies'} "
+    print(f"# {x.arm}: top {TOP}, one-bit entropic beta, cap {SEED_STEP_CAP} steps per seed (prune), {total} {'steps' if x.arm == 'prune' else 'copies'} "
           "by largest remainder")
     for r in rows:
         print(f"  s{r['seed']}: C5 {r['c5']:.12f} gap {r['gap']:.3e} w {r['w']:.4f} -> {r['n']}")
@@ -476,7 +525,6 @@ def main(argv=None) -> int:
     sp.add_argument("--batch", type=int, default=5)
     sp.add_argument("--seeds", default="", help="comma list (default 1-9)")
     sp.add_argument("--c5", action="append", default=[], metavar="SEED=C5", help="skip GCS; give every seed")
-    sp.add_argument("--tau", type=float, default=TAU)
     sp.add_argument("--stage", default=str(STAGE))
     for name in ("continue", "clone"):
         bp = sub.add_parser(name)

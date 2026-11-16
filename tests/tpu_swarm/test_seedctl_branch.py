@@ -21,22 +21,38 @@ from tpu.swarm.ray_train.database_snapshot import reconcile_checkpoint_manifest,
 
 # ------------------------------------------------------------------------------------------------ w split
 
-def test_review_example_shares_and_rounding():
-    # REVIEW.md section 5: top 3 at 0/5/10 x1e-6 -> w .66/.24/.09, prune 30/11/4, clone 4/1/1.
-    c5 = {1: 0.3809, 2: 0.3809 + 5e-6, 3: 0.3809 + 10e-6, 4: 0.3812, 5: 0.39}
-    w = b.shares(c5)
-    assert list(w) == [1, 2, 3]
-    assert [round(x, 2) for x in w.values()] == [0.67, 0.24, 0.09]
-    assert [r['n'] for r in b.allocate(c5, b.PRUNE_STEPS)] == [30, 11, 4]
-    assert [r['n'] for r in b.allocate(c5, b.CLONE_SLOTS)] == [4, 1, 1]
+def test_one_bit_beta_shares_hit_log2_kl_whatever_the_gap_scale():
+    # Inkling grid rule (2026-11-16): w = softmax(beta * -C5) with the smallest beta giving KL(w || U3) = log 2,
+    # so the split depends on the gaps' shape, not their absolute size.
+    import math
+    kl = lambda w: sum(x * math.log(3 * x) for x in w.values())
+    for scale in (1e-5, 1e-4):
+        c5 = {1: 0.3809, 2: 0.3809 + 1 * scale, 3: 0.3809 + 2 * scale, 4: 0.3812, 5: 0.39}
+        w = b.shares(c5)
+        assert list(w) == [1, 2, 3] and w[1] > w[2] > w[3]
+        assert abs(kl(w) - math.log(2)) < 1e-6
+    # identical shape at both scales -> identical shares
+    assert [round(x, 6) for x in b.shares({1: 0.38, 2: 0.38 + 1e-5, 3: 0.38 + 2e-5}).values()] == \
+        [round(x, 6) for x in b.shares({1: 0.38, 2: 0.38 + 1e-4, 3: 0.38 + 2e-4}).values()]
+    # gaps too small for beta_max = 1e6 to reach one bit: best effort, closer to even
+    w = b.shares({1: 0.38, 2: 0.38 + 1e-6, 3: 0.38 + 2e-6})
+    assert 0 < kl(w) < math.log(2) and w[1] > w[2] > w[3]
 
 
-def test_near_tie_splits_evenly_and_clear_leader_takes_all():
-    near = {7: 0.38090, 2: 0.38090 + 1e-10, 9: 0.38090 + 2e-10, 1: 0.4}
-    assert [(r['seed'], r['n']) for r in b.allocate(near, 45)] == [(7, 15), (2, 15), (9, 15)]
-    assert [r['n'] for r in b.allocate(near, 6)] == [2, 2, 2]
-    clear = {1: 0.3809, 2: 0.3810, 3: 0.3811}
-    assert [r['n'] for r in b.allocate(clear, 45)] == [45, 0, 0]
+def test_ties_never_reach_one_bit_and_split_evenly():
+    tied = {7: 0.3809, 2: 0.3809, 9: 0.3809, 1: 0.4}
+    assert [(r['seed'], r['n']) for r in b.allocate(tied, 45)] == [(2, 15), (7, 15), (9, 15)]
+    assert [r['n'] for r in b.allocate(tied, 6)] == [2, 2, 2]
+
+
+def test_prune_cap_passes_overflow_down_the_ranking():
+    assert b.cap_down_ranking({1: 30, 2: 11, 3: 4}, 25) == {1: 25, 2: 16, 3: 4}
+    assert b.cap_down_ranking({1: 40, 2: 5, 3: 0}, 25) == {1: 25, 2: 20, 3: 0}
+    with pytest.raises(ValueError):
+        b.cap_down_ranking({1: 50, 2: 25, 3: 25}, 25)
+    c5 = {1: 0.3809, 2: 0.3809 + 1e-6, 3: 0.3809 + 2e-6}
+    rows = b.allocate(c5, b.PRUNE_STEPS, cap=b.SEED_STEP_CAP - 5)
+    assert sum(r['n'] for r in rows) == 45 and max(r['n'] for r in rows) <= 25
 
 
 def test_ties_are_deterministic():
