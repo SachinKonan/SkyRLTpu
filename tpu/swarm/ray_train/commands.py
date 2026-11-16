@@ -130,6 +130,9 @@ def trainer_backend_config(config, root, head, train_ips, inference_ips=None):
         backend.update(independent_lora_init=True,
                        stacked_lora_training=t.stacked_lora_training,
                        stacked_lora_verify=t.stacked_lora_verify)
+    elif t.independent_lora_init:
+        # Single adapter whose seed must take effect (seed-controlled runs); needs the overlay backend.
+        backend.update(independent_lora_init=True)
     if len(train_ips) > 1:
         backend.update(coordinator_address=f"{train_ips[0]}:{p.trainer_jax}", num_processes=len(train_ips))
     return backend

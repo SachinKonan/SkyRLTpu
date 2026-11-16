@@ -31,7 +31,12 @@ SLOTS = 64
 
 
 def run_id(seed):
-    return f'rebut-seedctl-erdos-qwen-s{seed}'
+    # Seeds 1-3 restarted 2026-11-16 as '-v2': their first runs shared the seed-0 LoRA (backend ignored the seed).
+    return f'rebut-seedctl-erdos-qwen-s{seed}' + ('-v2' if seed <= 3 else '')
+
+
+def farm_id(seed):
+    return f'rebut-seedctl-erdos-qwen-s{seed}-farm'  # farms keep their names (and engine seeds) across the restart
 
 
 def trainer(seed):
@@ -41,6 +46,7 @@ def trainer(seed):
     p.update(run_id=rid, root=f'~/.cache/{rid}', resume_min_checkpoint_step=0,
              assigned_host_ips=[h0], physical_node=node)
     p['trainer']['token_budget'] = TOKEN_BUDGET
+    p['trainer']['independent_lora_init'] = True  # the run seed must set the LoRA init (see config.Trainer)
     p['cache']['inference_compile'] = f'{B}/rebut/{rid}/unused-inference-compile'
     p['grading']['families']['math']['slots_per_host'] = SLOTS
     i = p['inference']
@@ -52,17 +58,16 @@ def trainer(seed):
     env.update(SKYRL_OPEN_GRADING='1', SKYRL_GRADING_REGISTRY='/home/gcpuser/.cache/skyrl/rebut-farms.json',
                SKYRL_OPEN_GRADING_K='20', SKYRL_RUN_ID=rid, NUM_EPOCHS=str(STEPS), TTD_EXPLICIT_LORA_SEED='1', TTD_M0_LORA_SEED=str(seed),
                TTD_SICK_MARKER=f'/home/gcpuser/.cache/{rid}/runs/{rid}/ENGINE-SICK')
-    if seed >= 4:
-        # Seeds 4-9 (user 2026-11-16): the run seed also fixes the 16 start constructions (same rule as the Tinker
-        # Inkling grid, so a seed number gives the same start tree there). Seeds 1-3 started unseeded and stay so.
-        env['TTD_INIT_STATE_SEED'] = str(seed)
+    # The run seed also fixes the 16 start constructions (same rule as the Tinker Inkling grid, so a seed number
+    # gives the same start tree there). All of seeds 1-9 (1-3 since their '-v2' restart, user 2026-11-16).
+    env['TTD_INIT_STATE_SEED'] = str(seed)
     return p
 
 
 def farm(seed):
     p = json.loads((P / 'rebut-v5p16-farm-qwen35-h0.json').read_text())
     _, _, h1, node = HOSTS[seed]
-    rid = run_id(seed) + '-farm'
+    rid = farm_id(seed)
     p.update(run_id=rid, root=f'~/.cache/{rid}', assigned_host_ips=[h1], physical_node=node)
     p['inference'].update(tp=2, max_sequences=128, memory_utilization=0.9, seed=seed)  # 64 ran with KV 22% used (user 2026-11-15)
     p['grading']['families']['math']['slots_per_host'] = SLOTS
@@ -75,7 +80,7 @@ def farm(seed):
 
 def main(seeds=None):
     for seed in seeds or HOSTS:
-        for name, profile in ((run_id(seed), trainer(seed)), (run_id(seed) + '-farm', farm(seed))):
+        for name, profile in ((run_id(seed), trainer(seed)), (farm_id(seed), farm(seed))):
             (P / f'{name}.json').write_text(json.dumps(profile, indent=2) + '\n')
             print('wrote', name)
 

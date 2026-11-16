@@ -164,6 +164,9 @@ class Trainer:
     seq_buckets: str = "4096,8192,12288,16384,20480"
     minimal_fb_output: bool = True
     free_base_state: bool = True
+    # Seed the (single) adapter's LoRA A from its requested seed (skyrl.backends.lora_init). Off: the backend
+    # copies the seed-0 template once the base state is released and only logs 'LoRA seed N ignored'.
+    independent_lora_init: bool = False
     # Opt in only after TPU validation for the model/mesh. Runs before rollout
     # generation and leaves weights, optimizer and gradient accumulators intact.
     backward_warmup: bool = False

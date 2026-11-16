@@ -24,7 +24,8 @@
     "maxtext_kwargs": {
       "dq_reduction_steps": 3
     },
-    "backward_warmup": true
+    "backward_warmup": true,
+    "independent_lora_init": true
   },
   "inference": {
     "tp": 4,
