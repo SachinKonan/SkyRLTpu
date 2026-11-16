@@ -1,0 +1,71 @@
+commit f2030ffcb95a305e5956ba4cbcf65af0f6698385
+Author: SachinKonan <sk7524@della-gpu.princeton.edu>
+Date:   Sun Nov 15 21:14:07 2026 -0500
+
+    Seed start states from TTD_INIT_STATE_SEED (index-th state: seed*1000+index); unset = unseeded as before
+    
+    Tested: same seed -> identical 16 Erdős start constructions; different seed -> different; distinct within a run.
+    Note: Tinker SamplingParams.seed is deterministic per request but returns identical copies for num_samples>1,
+    so grouped sampling stays unseeded.
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    Claude-Session: https://claude.ai/code/session_01YNyu2hqARnat8Eh6wPWTHa
+
+diff --git a/ttt_discover/tinker_utils/sampler.py b/ttt_discover/tinker_utils/sampler.py
+index d787ba1..aba5bce 100644
+--- a/ttt_discover/tinker_utils/sampler.py
++++ b/ttt_discover/tinker_utils/sampler.py
+@@ -64,10 +64,18 @@ def _sampler_file_for_step(base_path: str, step: int) -> str:
+     return f"{base_name}_step_{step:06d}.json"
+ 
+ 
+-def create_initial_state(env_type: type, problem_type: str) -> State:
+-    """Create initial state by delegating to the env type. Custom envs implement create_initial_state on their class."""
++def create_initial_state(env_type: type, problem_type: str, index: int | None = None) -> State:
++    """Create initial state by delegating to the env type. Custom envs implement create_initial_state on their class.
++
++    TTD_INIT_STATE_SEED (unset = unseeded, as before): the index-th start state of a run is drawn with seed
++    TTD_INIT_STATE_SEED * 1000 + index, for envs whose create_initial_state accepts ``seed``, so a run's seed fixes
++    its start tree."""
++    import inspect, os
+     name = getattr(env_type, "env_name", env_type.__name__)
+     print(f"Creating initial state for {name}")
++    base = os.environ.get("TTD_INIT_STATE_SEED", "").strip()
++    if base and index is not None and "seed" in inspect.signature(env_type.create_initial_state).parameters:
++        return env_type.create_initial_state(problem_type, seed=int(base) * 1000 + index)
+     return env_type.create_initial_state(problem_type)
+ 
+ 
+@@ -130,8 +138,8 @@ class PUCTSampler(StateSampler):
+         if resume_step is not None:
+             self._load(resume_step)
+         if not self._states:
+-            for _ in range(batch_size):
+-                state = create_initial_state(self.env_type, self.problem_type)
++            for i in range(batch_size):
++                state = create_initial_state(self.env_type, self.problem_type, index=i)
+                 self._initial_states.append(state)
+                 self._states.append(state)
+             self._save(self._current_step)
+@@ -234,8 +242,8 @@ class PUCTSampler(StateSampler):
+ 
+         if not candidates:
+             picked = [
+-                create_initial_state(self.env_type, self.problem_type)
+-                for _ in range(num_states)
++                create_initial_state(self.env_type, self.problem_type, index=i)
++                for i in range(num_states)
+             ]
+             self._last_sampled_states = picked
+             self._last_sampled_indices = []
+@@ -415,8 +423,8 @@ class PUCTSampler(StateSampler):
+             self._current_step = step
+             self._load(step)
+             if not self._states:
+-                for _ in range(self.batch_size):
+-                    state = create_initial_state(self.env_type, self.problem_type)
++                for i in range(self.batch_size):
++                    state = create_initial_state(self.env_type, self.problem_type, index=i)
+                     self._initial_states.append(state)
+                     self._states.append(state)
+ 

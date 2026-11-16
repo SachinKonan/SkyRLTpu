@@ -52,6 +52,10 @@ def trainer(seed):
     env.update(SKYRL_OPEN_GRADING='1', SKYRL_GRADING_REGISTRY='/home/gcpuser/.cache/skyrl/rebut-farms.json',
                SKYRL_OPEN_GRADING_K='20', SKYRL_RUN_ID=rid, NUM_EPOCHS=str(STEPS), TTD_EXPLICIT_LORA_SEED='1', TTD_M0_LORA_SEED=str(seed),
                TTD_SICK_MARKER=f'/home/gcpuser/.cache/{rid}/runs/{rid}/ENGINE-SICK')
+    if seed >= 4:
+        # Seeds 4-9 (user 2026-11-16): the run seed also fixes the 16 start constructions (same rule as the Tinker
+        # Inkling grid, so a seed number gives the same start tree there). Seeds 1-3 started unseeded and stay so.
+        env['TTD_INIT_STATE_SEED'] = str(seed)
     return p
 
 

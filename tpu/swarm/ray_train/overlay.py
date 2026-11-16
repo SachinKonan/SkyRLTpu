@@ -78,6 +78,7 @@ NATIVE_FILES = {"skyrl/tinker/dispatch.py", "skyrl/tinker/extra/external_inferen
 
 ADAPTIVE_PWC_FILE = "third_party/discover/ttt_discover/rl/train.py"
 ANSWER_ONLY_FILE = "third_party/discover/ttt_discover/tinker_utils/dataset_builder.py"
+INIT_STATE_SEED_FILE = "third_party/discover/ttt_discover/tinker_utils/sampler.py"
 BORROWING_FILES = {'tpu/run_ttd_ensemble.py', 'tpu/swarm/ray_train/__init__.py',
                    'third_party/discover/ttt_discover/tinker_utils/renderers.py',
                    'tpu/swarm/ray_train/borrowing_phase.py'}
@@ -165,6 +166,9 @@ def manifest(repo, config=None):
         names.update(NATIVE_FILES | set(SMOKE_FILES))
     if config is not None and config.borrows_inference:
         names.update(BORROWING_FILES | REPEATED_KV_FILES)
+    if config is not None and config.client_env.get("TTD_INIT_STATE_SEED"):
+        # Seeded start states (index-th state: seed*1000+index); runs without the variable keep the base sampler.
+        names.add(INIT_STATE_SEED_FILE)
     return {name: hashlib.sha256((Path(repo) / name).read_bytes()).hexdigest() for name in sorted(names)}
 
 
