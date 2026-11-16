@@ -24,7 +24,7 @@ DONE = {3: 4}  # seed -> checkpoint step it must resume from
 # (user 2026-11-16 ~15:25Z; canary seed 4). Grading stays local. No initial lease is required: without the farm the
 # run generates on its own 6 engines. The farm's engine seed base is 100 + seed (engines (100+s)*1000 + 10*host + slot
 # + 1, e.g. 104001..104032), distinct from the run's own engines (s*1000 + ...).
-EXTRA_FARM = {4}
+EXTRA_FARM = set()  # seed 4 canary withdrawn 2026-11-16 (review: the legacy hybrid scheduler gives local engines one group each)
 FARM_SEED_BASE = 100
 BORROW = dict(external_pool_updates=True, external_pool_lease_scope='run', external_pool_require_initial=False,
               external_pool_scheduler=True, external_pool_attestation=True, external_pool_target_leases=1,
