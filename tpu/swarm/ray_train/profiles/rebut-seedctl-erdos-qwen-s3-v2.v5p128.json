@@ -1,11 +1,11 @@
 {
-  "run_id": "rebut-seedctl-erdos-qwen-s9",
+  "run_id": "rebut-seedctl-erdos-qwen-s3-v2",
   "accelerator": "tpu-v5p-16",
   "hosts": 1,
   "bucket": "gs://sk7524-tinker-tpu-us-central1",
   "base_bundle": "gs://sk7524-tinker-tpu-us-central1/code-bundles/tpuswarm-skyrl-rq4-base-v56.tar.gz",
   "base_bundle_sha256": "41a1ba225b81ace5138708c33653750ff5cc8d5994361d6c3b131d4e15c12710",
-  "root": "~/.cache/rebut-seedctl-erdos-qwen-s9",
+  "root": "~/.cache/rebut-seedctl-erdos-qwen-s3-v2",
   "model_preset": "qwen3.5-27b",
   "training_smoke": false,
   "trainer": {
@@ -61,7 +61,7 @@
       "98ee6d8cc6dff45efba41b8d4247fe98f093c5b381ea31ddea1d0bda84397d46"
     ],
     "external_pool_queue_alert_seconds": 60,
-    "external_pool_discovery_group": "rebut-v5p128-s9",
+    "external_pool_discovery_group": "rebut-v5p128-s3-v2",
     "serving_runtime": "v0.32",
     "transformers_version": "5.19.0",
     "external_pool_requests_per_engine": 0
@@ -70,7 +70,7 @@
     "hf": "gs://sk7524-tinker-tpu-us-central1/hf-cache-qwen35-v1",
     "orbax": "gs://sk7524-tinker-tpu-us-central1/skyrl-maxtext-ckpts",
     "trainer_compile": "gs://sk7524-tinker-tpu-us-central1/rebut/v5p16-trainer-compile-qwen-erdos",
-    "inference_compile": "gs://sk7524-tinker-tpu-us-central1/rebut/rebut-seedctl-erdos-qwen-s9/unused-inference-compile",
+    "inference_compile": "gs://sk7524-tinker-tpu-us-central1/rebut/rebut-seedctl-erdos-qwen-s3-v2/unused-inference-compile",
     "trainer_gib": 96,
     "inference_gib": 64,
     "reserve_gib": 216,
@@ -97,10 +97,10 @@
     "NUM_CPUS_PER_TASK": "2",
     "SAVE_EVERY": "1",
     "TTD_REJECT_TRUNCATED": "1",
-    "TTD_SICK_MARKER": "/home/gcpuser/.cache/rebut-seedctl-erdos-qwen-s9/runs/rebut-seedctl-erdos-qwen-s9/ENGINE-SICK",
+    "TTD_SICK_MARKER": "/home/gcpuser/.cache/rebut-seedctl-erdos-qwen-s3-v2/runs/rebut-seedctl-erdos-qwen-s3-v2/ENGINE-SICK",
     "TTD_FLATLINE_STOP": "0",
     "TTD_MIN_THINK_TOKENS": "0",
-    "TTD_M0_LORA_SEED": "9",
+    "TTD_M0_LORA_SEED": "3",
     "TTD_ANSWER_ONLY_CODE": "1",
     "TTD_ANSWER_MODEL_FAMILY": "qwen",
     "TTD_RESUME_STRICT": "1",
@@ -109,11 +109,11 @@
     "TTD_ERDOS_PROMPT": "v2",
     "TTD_ADV_PIECEWISE_ALPHA": "1.0",
     "EVAL_TIMEOUT": "1100",
-    "SKYRL_RUN_ID": "rebut-seedctl-erdos-qwen-s9",
+    "SKYRL_RUN_ID": "rebut-seedctl-erdos-qwen-s3-v2",
     "SKYRL_OPEN_GRADING": "1",
     "SKYRL_GRADING_REGISTRY": "/home/gcpuser/.cache/skyrl/rebut-farms.json",
     "SKYRL_OPEN_GRADING_K": "20",
-    "TTD_INIT_STATE_SEED": "9"
+    "TTD_INIT_STATE_SEED": "3"
   },
   "trainer_env": {
     "TUNIX_UNIFORM_SEQ_LEN": "0",
@@ -139,10 +139,10 @@
   "max_restarts_on_errors": 3,
   "systemd_runtime": true,
   "bootstrap_max_drafts": 0,
-  "resume_min_checkpoint_step": 0,
+  "resume_min_checkpoint_step": 5,
   "single_bucket": true,
   "assigned_host_ips": [
-    "10.128.0.136"
+    "10.128.0.8"
   ],
   "physical_node": "xin-t2vabl-adalnt-v5p-128-machine_1",
   "storage_min_free_gib": 0

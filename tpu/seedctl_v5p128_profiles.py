@@ -24,7 +24,10 @@ NODE = 'xin-t2vabl-adalnt-v5p-128-machine_1'
 ZONE = 'us-central1-a'
 E5, C1 = 'gs://sk7524-tinker-tpu-us-east5', 'gs://sk7524-tinker-tpu-us-central1'
 # slot k -> (tag, seed, ternary)
-RUNS = [('s6', 6, False), ('s7', 7, False), ('s8', 8, False), ('s9', 9, False), ('s1-ternary', 1, True)]
+# 2026-11-16 ~18:50Z (user: v5p-32 spot pool emptied, move to the v5p-128): seeds 6, 3, 4, 5, 7. Seed 6 keeps hosts
+# 0-2 (its engines compiled there). Seeds 3-5 resume from their east5 state, copied to central1 (no bucket paths inside).
+RUNS = [('s6', 6, False), ('s3-v2', 3, False), ('s4', 4, False), ('s5', 5, False), ('s7', 7, False)]
+RESUME = {'s3-v2': 5, 's4': 1, 's5': 1}  # tag -> checkpoint step it must resume from
 
 
 def ips():
@@ -50,7 +53,7 @@ def trainer(k):
         p = sp.trainer(seed)
         p['client_env'] = env
     rid = f'rebut-seedctl-erdos-qwen-{tag}'
-    p.update(run_id=rid, root=f'~/.cache/{rid}', assigned_host_ips=[ips()[3 * k]], resume_min_checkpoint_step=0)
+    p.update(run_id=rid, root=f'~/.cache/{rid}', assigned_host_ips=[ips()[3 * k]], resume_min_checkpoint_step=RESUME.get(tag, 0))
     p['client_env'].update(SKYRL_RUN_ID=rid, TTD_SICK_MARKER=f'/home/gcpuser/.cache/{rid}/runs/{rid}/ENGINE-SICK')
     for k2 in ('SKYRL_OPEN_GRADING', 'SKYRL_OPEN_GRADING_K', 'SKYRL_GRADING_REGISTRY'):
         p['client_env'][k2] = sp.trainer(seed)['client_env'][k2]

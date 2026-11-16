@@ -90,7 +90,7 @@
   "client_learning_rate": "4e-5",
   "zone": "us-central1-a",
   "assigned_host_ips": [
-    "10.128.0.103"
+    "10.128.0.188"
   ],
   "physical_node": "xin-t2vabl-adalnt-v5p-128-machine_1"
 }
