@@ -36,7 +36,10 @@ def trainer():
     p['client_env'] = env
     i = p['inference']
     i.update(external_pool_discovery_group='rebut-seedctl-s10', external_pool_requests_per_engine=0,
-             external_pool_max_concurrent_requests=16)
+             external_pool_max_concurrent_requests=16,
+             # user 2026-11-16 15:00Z: seed 10 may use any v6e-8 (refiller seeded_spot max 12): hold the OD farm +
+             # up to 12 seeded v6e farms at once (was 4 leases in total)
+             external_pool_target_leases=13)
     return p
 
 
