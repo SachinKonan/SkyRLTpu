@@ -74,7 +74,33 @@ def profile(seed):
     return p
 
 
+TERNARY_SEEDS = (1, 2, 3)
+
+
+def ternary(seed):
+    """Seeds 1-3 again with the sign-only parent signal (user design 2026-11-16): +1 beats parent C5 by > 1e-9,
+    0 valid within 1e-9, -1 worse or invalid; a group where no child beats its parent gets no update. Same LoRA init,
+    start trees, engine seeds and settings as seedctl seeds 1-3 (paired comparison); only the advantage differs."""
+    p = profile(seed)
+    rid = f'rebut-seedctl-erdos-qwen-s{seed}-ternary'
+    p.update(run_id=rid, root=f'~/.cache/{rid}', resume_min_checkpoint_step=0)
+    p['cache']['inference_compile'] = sp.farm(seed)['cache']['inference_compile']
+    env = p['client_env']
+    for k in [k for k in env if k.startswith('TTD_ADV_PIECEWISE')]:
+        env.pop(k)
+    env.update(SKYRL_RUN_ID=rid, TTD_ADV_ESTIMATOR='ternary_parent', TTD_ADV_TERNARY_FLOOR='1e-9',
+               TTD_ADV_TERNARY_DIRECTION='min', TTD_SICK_MARKER=f'/home/gcpuser/.cache/{rid}/runs/{rid}/ENGINE-SICK')
+    return p
+
+
 def main(seeds):
+    if seeds[:1] == ['ternary']:
+        for s in TERNARY_SEEDS:
+            q = ternary(s)
+            (P / f"{q['run_id']}.json").write_text(json.dumps(q, indent=2) + '\n')
+            print('wrote', q['run_id'])
+        return
+    seeds = [int(a) for a in seeds]
     for s in seeds or SEEDS:
         (P / f'{sp.run_id(s)}.json').write_text(json.dumps(profile(s), indent=2) + '\n')
         print('wrote', sp.run_id(s))
@@ -84,4 +110,4 @@ def main(seeds):
 
 
 if __name__ == '__main__':
-    main([int(a) for a in sys.argv[1:]])
+    main(sys.argv[1:])

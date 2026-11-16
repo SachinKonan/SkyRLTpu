@@ -1,0 +1,37 @@
+--- a/ttt_discover/rl/train.py	2026-11-16 11:02:57.303785000 -0500
++++ b/ttt_discover/rl/train.py	2026-11-16 11:02:57.440875000 -0500
+@@ -380,6 +380,34 @@
+                 bonus = torch.zeros_like(r)
+                 bonus[valid] = w - 1.0
+                 advantages_G = advantages_G + alpha * bonus
++        elif adv_estimator == "ternary_parent":
++            # Sign-only signal against each child's own parent (user design 2026-11-16): +1 if the child beats its
++            # parent by more than the grading noise floor, 0 if valid and within the floor, -1 if valid and worse or
++            # invalid. A group where no child beats its parent gets no update (all advantages 0). Raw values, no
++            # group centering. Parent = the state this rollout expanded (metrics initial_raw_score = parent
++            # State.value, higher is better: -C5 for a minimised score); child score = metrics raw_score.
++            floor = float(os.environ["TTD_ADV_TERNARY_FLOOR"])
++            direction = os.environ["TTD_ADV_TERNARY_DIRECTION"]
++            if not math.isfinite(floor) or floor < 0 or direction not in ("min", "max"):
++                raise ValueError("ternary_parent requires TTD_ADV_TERNARY_FLOOR >= 0 and TTD_ADV_TERNARY_DIRECTION min|max")
++            values = []
++            for traj in traj_group.trajectories_G:
++                if len(traj.transitions) != 1:
++                    raise ValueError("ternary_parent expects one graded transition per trajectory")
++                m = traj.transitions[0].metrics
++                parent = m.get("initial_raw_score")
++                if parent is None or not math.isfinite(float(parent)):
++                    raise ValueError("ternary_parent needs the parent's value (initial_raw_score) on every rollout")
++                raw = m.get("raw_score")
++                if m.get("correctness") == 1 and raw is not None and math.isfinite(float(raw)):
++                    child = -float(raw) if direction == "min" else float(raw)
++                    gain = child - float(parent)
++                    values.append(1.0 if gain > floor else (0.0 if gain >= -floor else -1.0))
++                else:
++                    values.append(-1.0)
++            advantages_G = torch.tensor(values, dtype=torch.float64)
++            if not bool((advantages_G > 0).any()):
++                advantages_G = torch.zeros_like(advantages_G)
+         elif adv_estimator == "piecewise_valid_entropic_centered_adaptive":
+             # Opt-in: alpha is a fraction of this group's smallest validity
+             # reward gap. The existing fixed-alpha estimators stay unchanged.
