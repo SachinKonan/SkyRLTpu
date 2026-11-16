@@ -1,5 +1,5 @@
 --- a/ttt_discover/rl/train.py	2026-11-16 11:02:57.303785000 -0500
-+++ b/ttt_discover/rl/train.py	2026-11-16 11:02:57.440875000 -0500
++++ b/ttt_discover/rl/train.py	2026-11-16 11:12:50.600593000 -0500
 @@ -380,6 +380,34 @@
                  bonus = torch.zeros_like(r)
                  bonus[valid] = w - 1.0
@@ -35,3 +35,19 @@
          elif adv_estimator == "piecewise_valid_entropic_centered_adaptive":
              # Opt-in: alpha is a fraction of this group's smallest validity
              # reward gap. The existing fixed-alpha estimators stay unchanged.
+@@ -1299,6 +1327,15 @@
+                 }
+             )
+         data_D, _metadata_D = assemble_training_data(trajectory_groups_P, advantages_P)
++        if adv_estimator == "ternary_parent":
++            # "No update" for a group where no child beat its parent: send none of its rows, so it neither dilutes
++            # the per-row loss normaliser nor costs a forward/backward. With no rows left the caller skips the fb
++            # (ensemble: `if data_D`), and a step with no fb at all takes the train_skipped path (no optimizer step).
++            live = {i for i, a in enumerate(advantages_P) if bool((a != 0).any())}
++            keep = [k for k, md in enumerate(_metadata_D) if md["group_idx"] in live]
++            metrics["train/ternary_groups_skipped"] = len(advantages_P) - len(live)
++            data_D = [data_D[k] for k in keep]
++            _metadata_D = [_metadata_D[k] for k in keep]
+ 
+         # Trainer sequence ceiling (self-hosted MaxText backends): datums whose
+         # full sequence exceeds TTD_TRAIN_MAX_SEQ cannot fit the fb graph.
