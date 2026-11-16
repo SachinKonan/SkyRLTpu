@@ -43,7 +43,30 @@
     "serving_runtime": "v0.32",
     "transformers_version": "5.19.0",
     "batched_rpa_kernel": false,
-    "seed": 4
+    "seed": 4,
+    "external_pool_urls": {},
+    "external_pool_updates": true,
+    "external_pool_lease_scope": "run",
+    "external_pool_require_initial": false,
+    "external_pool_scheduler": true,
+    "external_pool_attestation": true,
+    "external_pool_engines": 8,
+    "external_pool_max_n": 32,
+    "external_pool_max_concurrent_requests": 16,
+    "external_pool_rpc_timeout": 10,
+    "external_pool_prepare_timeout": 1800,
+    "external_pool_release_timeout": 15,
+    "external_pool_lease_seconds": 300,
+    "external_pool_heartbeat_seconds": 30,
+    "external_pool_health_grace_seconds": 90,
+    "external_pool_target_leases": 1,
+    "external_pool_candidate_limit": 2,
+    "external_pool_required_compatibility": [
+      "98ee6d8cc6dff45efba41b8d4247fe98f093c5b381ea31ddea1d0bda84397d46"
+    ],
+    "external_pool_queue_alert_seconds": 60,
+    "external_pool_discovery_group": "rebut-seedctl-s4",
+    "external_pool_requests_per_engine": 0
   },
   "cache": {
     "hf": "gs://sk7524-tinker-tpu-us-east5/hf-cache-qwen35-v1",

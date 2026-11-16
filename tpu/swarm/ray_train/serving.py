@@ -98,7 +98,7 @@ class Catalog:
                   health_check_period_s=10, health_check_timeout_s=10,
                   ray_actor_options={"num_cpus": 8, "resources": {"TPU": 4}})
 class Engine:
-    async def __init__(self, raw_config, prepared, catalog, head, slot=0):
+    async def __init__(self, raw_config, prepared, catalog, head, slot=0, host_index=None):
         self.config = Config.from_dict(raw_config)
         self.ip = ray.util.get_node_ip_address()
         self.catalog = catalog
@@ -129,9 +129,12 @@ class Engine:
         self.http = httpx.AsyncClient(timeout=self.config.inference.request_timeout)
         self.head = f"http://{head}:{self.config.ports.inference}"
         self.url = f"http://127.0.0.1:{self.config.ports.engine + slot}"
-        # Host index for the controlled engine seed: this host's position among the run's inference hosts.
-        inference_ips = sorted(ip for ip, item in prepared.items() if item.get("role") == "inference")
-        host_index = inference_ips.index(self.ip) if self.ip in inference_ips else 0
+        # Host index for the controlled engine seed: this host's position among the run's inference hosts. deploy()
+        # passes it: each engine is bound with only its own host's entry of `prepared`, so counting here gave 0 on
+        # every host (all hosts of a multi-host farm repeated the same engine seeds; found 2026-11-16).
+        if host_index is None:
+            inference_ips = sorted(ip for ip, item in prepared.items() if item.get("role") == "inference")
+            host_index = inference_ips.index(self.ip) if self.ip in inference_ips else 0
         command = inference_command(self.config, self.root, self.source, Path(info["snapshot"]), self.engine_run, group=self.group, slot=slot,
                                     host_index=host_index)
         environment = inference_environment(self.config, self.root, self.engine_run, head=head, group=self.group, slot=slot)
@@ -1365,7 +1368,8 @@ def deploy(config, prepared, catalog, head):
                                        if config.bootstrap_all_hosts else f"engine-{i}"), num_replicas=1,
                    engine_identity=engine_version(config.to_dict(), {s['ip']: serving[s['ip']]}, head, s['slot']),
                    ray_actor_options={"num_cpus": 8, "resources": {"TPU": config.inference.tp, f"node:{s['ip']}": 0.01}})
-                   .bind(config.to_dict(), {s["ip"]: serving[s["ip"]]}, catalog, head, slot=s["slot"])
+                   .bind(config.to_dict(), {s["ip"]: serving[s["ip"]]}, catalog, head, slot=s["slot"],
+                         host_index=heads.index(s["ip"]))
                    for i, s in enumerate(config.engine_slots(heads))]
     else:
         # One deployment per engine group, pinned to the group's first host and
