@@ -54,7 +54,7 @@ def profiles(mode: str, source: int, batch: int, dest: str, epochs: int, hw: str
         raise ValueError(f"clone label {label} collides with a seed run or is out of range")
     h0, h1, node = HW[hw]
     src = sp.run_id(source)
-    t, f = copy.deepcopy(load(src)), copy.deepcopy(load(src + "-farm"))
+    t, f = copy.deepcopy(load(src)), copy.deepcopy(load(sp.farm_id(source)))
     farm_id, group = dest + "-farm", f"rebut-seedctl-{suffix(dest)}"
     t.update(run_id=dest, root=f"~/.cache/{dest}", resume_min_checkpoint_step=batch, assigned_host_ips=[h0],
              physical_node=node)
@@ -77,7 +77,7 @@ def check(mode: str, source: int, batch: int, t: dict, f: dict):
     for p in (t, f):
         Config.from_dict(copy.deepcopy(p)).validate()
     src = sp.run_id(source)
-    st, sf = load(src), load(src + "-farm")
+    st, sf = load(src), load(sp.farm_id(source))
     t_keys = {"run_id", "root", "resume_min_checkpoint_step", "assigned_host_ips", "physical_node"}
     env_keys = {"SKYRL_RUN_ID", "NUM_EPOCHS", "TTD_SICK_MARKER"} | ({"TTD_M0_LORA_SEED"} if mode == "clone" else set())
     bad = [k for k in set(t) | set(st)
@@ -107,7 +107,7 @@ def discovery_rows(hw: str, dest: str, label_model="Qwen/Qwen3.5-27B"):
     try:
         doc = json.loads(PRIVATE_HOSTS.read_text())
         trainer = next(r for r in doc["trainers"] if r.get("run_id") == sp.run_id(seed))
-        farm = next(r for r in doc["farms"] if r.get("name") == sp.run_id(seed) + "-farm")
+        farm = next(r for r in doc["farms"] if r.get("name") == sp.farm_id(seed))
     except (OSError, StopIteration, KeyError, ValueError):
         trainer, farm = dict(model=label_model, external_ip="<h0 external ip>"), dict(external_ip="<h1 external ip>")
     trainer = dict(trainer, run_id=dest, group=group, farm_pools=[pool])
