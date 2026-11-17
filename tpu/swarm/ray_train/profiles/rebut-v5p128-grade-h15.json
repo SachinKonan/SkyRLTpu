@@ -44,11 +44,11 @@
     }
   },
   "single_bucket": true,
-  "run_id": "rebut-v5p128-seedctl-s7-a",
+  "run_id": "rebut-v5p128-grade-h15",
   "bucket": "gs://sk7524-tinker-tpu-us-central1",
   "base_bundle": "gs://sk7524-tinker-tpu-us-central1/code-bundles/tpuswarm-skyrl-rq4-base-v56.tar.gz",
   "base_bundle_sha256": "41a1ba225b81ace5138708c33653750ff5cc8d5994361d6c3b131d4e15c12710",
-  "root": "~/.cache/rebut-v5p128-seedctl-s7-a",
+  "root": "~/.cache/rebut-v5p128-grade-h15",
   "model_preset": "qwen3.5-27b",
   "inference": {
     "tp": 2,
@@ -70,13 +70,12 @@
     "serving_runtime": "v0.32",
     "transformers_version": "5.19.0",
     "batched_rpa_kernel": false,
-    "seed": 7,
-    "seed_host_offset": 0
+    "seed": 2
   },
   "cache": {
     "hf": "gs://sk7524-tinker-tpu-us-central1/hf-cache-qwen35-v1",
     "orbax": "gs://sk7524-tinker-tpu-us-central1/unused-inference-only-orbax",
-    "trainer_compile": "gs://sk7524-tinker-tpu-us-central1/rebut/rebut-v5p128-seedctl-s7-a/unused-trainer-compile",
+    "trainer_compile": "gs://sk7524-tinker-tpu-us-central1/rebut/rebut-v5p128-grade-h15/unused-trainer-compile",
     "inference_compile": "gs://sk7524-tinker-tpu-us-central1/rebut/qwen35-v5p-tp2-seedctl/inference-compile",
     "trainer_compile_seed": "",
     "trainer_gib": 128,
@@ -90,7 +89,7 @@
   "client_learning_rate": "4e-5",
   "zone": "us-central1-a",
   "assigned_host_ips": [
-    "10.128.0.134"
+    "10.128.0.99"
   ],
   "physical_node": "xin-t2vabl-adalnt-v5p-128-machine_1"
 }

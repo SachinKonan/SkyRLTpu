@@ -100,7 +100,24 @@ def clone_top(tag, label, k, batch=5, epochs=10):
     return central(p), farms
 
 
+def grade_farm(h):
+    """Grading capacity on an otherwise idle v5p-128 host (user 2026-11-17: every host in use). A normal 2xTP2 farm whose
+    pool label no trainer leases ('v5p128-grade'); the v5p-128 trainers reach its grading service through open grading
+    (registry_sync mode 3 lists every 'rebut-v5p128-' farm). Its engines are never leased, so their seed is irrelevant."""
+    rid = f'rebut-v5p128-grade-h{h}'
+    f = sp.farm(2)
+    f.update(run_id=rid, root=f'~/.cache/{rid}', assigned_host_ips=[ips()[h]])
+    f['cache']['trainer_compile'] = f'{E5}/rebut/{rid}/unused-trainer-compile'
+    return central(f)
+
+
 def main():
+    if sys.argv[1:2] == ['grade']:  # grade H [H ...]
+        for h in map(int, sys.argv[2:]):
+            f = grade_farm(h)
+            (P / f"{f['run_id']}.json").write_text(json.dumps(f, indent=2) + '\n')
+            print('wrote', f['run_id'], f['assigned_host_ips'])
+        return
     if sys.argv[1:2] == ['clone']:  # clone TAG LABEL SLOT
         tag, label, k = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
         t, farms = clone_top(tag, label, k)
