@@ -73,7 +73,7 @@ TOP = 3
 BETA_MAX = 1e6                         # one-bit entropic beta (Inkling grid, user 2026-11-16): see shares()
 SEED_STEP_CAP = 30                     # prune-bottom: no seed runs past step 30 in total; overflow goes down the ranking
 PRUNE_STEPS = 45                       # prune-bottom (was prune-base; user 2026-11-17): the other 45 model-steps split among the top 3
-CLONE_SLOTS = 6                        # clone-top: the 6 non-top slots become copies of the top-3 adapters
+CLONE_SLOTS = 6                        # clone-top: the 6 non-top slots become copies of the top-3 adapters, 2 each
 CLONE_STEPS = 5                        # every clone runs 5 more steps (K -> K+5)
 DEST_RE = re.compile(r"rebut-seedctl-erdos-qwen-[a-z0-9][a-z0-9-]{0,40}")
 TRAINING_MEMBERS = {"lora_weights.npz", "optimizer_state.npz", "tunix_checkpoint_meta.json"}
@@ -490,6 +490,11 @@ def split_main(x) -> int:
         c5 = read_c5(seeds, x.batch, Path(x.stage))
     total = PRUNE_STEPS if x.arm == "prune-bottom" else CLONE_SLOTS
     rows = allocate(c5, total, cap=(SEED_STEP_CAP - x.batch) if x.arm == 'prune-bottom' else None)
+    if x.arm == 'clone-top':
+        # user 2026-11-17: EVEN split, each top-3 leader gets CLONE_SLOTS // TOP copies (the one-bit shares above are
+        # printed for reference only; they put 5 of 6 copies on a clear leader)
+        for r in rows:
+            r['n'] = CLONE_SLOTS // TOP
     print(f"# best C5 after {x.batch} steps (lower is better): " +
           ", ".join(f"s{s} {c5[s]:.12f}" for s in rank(c5)))
     print(f"# {x.arm}: top {TOP}, one-bit entropic beta, cap {SEED_STEP_CAP} steps per seed (prune), {total} {'steps' if x.arm == 'prune-bottom' else 'copies'} "

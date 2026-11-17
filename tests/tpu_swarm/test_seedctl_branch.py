@@ -323,4 +323,5 @@ def test_clone_top_split_uses_target_slot_seeds(capsys):
     out = capsys.readouterr().out
     labels = sorted(int(line.split('--label ')[1].split()[0]) for line in out.splitlines() if '--label ' in line)
     assert labels == [4, 5, 6, 7, 8, 9]  # one copy per non-top slot, each with that slot's seed
+    assert out.count('<- clone of s1') == 2 and out.count('<- clone of s2') == 2 and out.count('<- clone of s3') == 2
     assert 'clonetop-s1' not in out and 'clonetop-s2' not in out and 'clonetop-s3' not in out
