@@ -30,6 +30,12 @@ RUNS = [('s6', 6, False), ('s3-v2', 3, False), ('s4', 4, False), ('s5', 5, False
 RESUME = {'s3-v2': 5, 's4': 1, 's5': 1}  # tag -> checkpoint step it must resume from
 
 
+# Groups in flight per leased farm. A farm is 2 x TP2 engines x 128 sequences = 256 = 8 groups of 32. The borrower
+# wants ceil(outstanding / this) leases (multi_borrowing.wanted) and gives each eligible farm this many slots; at 16
+# one farm covered the whole step, so every v5p-128 run left its second farm idle (found 2026-11-17 06:15Z).
+PER_FARM_GROUPS = 8
+
+
 def ips():
     return [e['ipAddress'] for e in json.loads(open(HOSTS_FILE).read())['networkEndpoints']]
 
@@ -60,7 +66,7 @@ def trainer(k):
     p['cache']['inference_compile'] = f'{E5}/rebut/{rid}/unused-inference-compile'
     p['inference'].update(external_pool_discovery_group=f'rebut-v5p128-{tag}', external_pool_engines=4,
                           external_pool_target_leases=2, external_pool_requests_per_engine=0,
-                          external_pool_max_concurrent_requests=16)
+                          external_pool_max_concurrent_requests=PER_FARM_GROUPS)
     return central(p)
 
 
@@ -88,7 +94,7 @@ def clone_top(tag, label, k, batch=5, epochs=10):
     p['cache']['inference_compile'] = f'{E5}/rebut/{rid}/unused-inference-compile'
     p['inference'].update(external_pool_discovery_group=f'rebut-v5p128-{tag}', external_pool_engines=4,
                           external_pool_target_leases=2, external_pool_requests_per_engine=0,
-                          external_pool_max_concurrent_requests=16)
+                          external_pool_max_concurrent_requests=PER_FARM_GROUPS)
     farms = []
     for ab, off in (('a', 0), ('b', 1)):
         f = sp.farm(2)
