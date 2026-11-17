@@ -39,7 +39,7 @@ Per destination (create-only writes, --if-generation-match=0; refuses if the des
   client/tinker_log/<dest>/branch_setup.json              provenance
 No metrics.jsonl / life_state.json (pre-branch series stay in S; provenance records S's step-K best).
 
-    python tpu/seedctl_branch.py split --arm prune|clone-top [--batch 5] [--c5 SEED=C5 ...]
+    python tpu/seedctl_branch.py split --arm prune-bottom|clone-top [--batch 5] [--c5 SEED=C5 ...]
     python tpu/seedctl_branch.py continue --source 4 --batch 5 --dest rebut-seedctl-erdos-qwen-prune-s4 [--prepare|--go]
     python tpu/seedctl_branch.py clone --source 4 --batch 5 --dest rebut-seedctl-erdos-qwen-clonetop-s7 [--prepare|--go]
 Profiles of the new runs: tpu/seedctl_branch_profiles.py.
@@ -71,8 +71,8 @@ SEEDS = tuple(range(1, 10))            # the v5p seed runs (seed 10 is hardware-
 STAGE = Path("/scratch/gpfs/ZHUANGL/sk7524/rq4-local/rebut/seedctl_branch_stage")  # source DBs (~350 MB each)
 TOP = 3
 BETA_MAX = 1e6                         # one-bit entropic beta (Inkling grid, user 2026-11-16): see shares()
-SEED_STEP_CAP = 30                     # prune: no seed runs past step 30 in total; overflow goes down the ranking
-PRUNE_STEPS = 45                       # prune-base: the other 45 model-steps split among the top 3
+SEED_STEP_CAP = 30                     # prune-bottom: no seed runs past step 30 in total; overflow goes down the ranking
+PRUNE_STEPS = 45                       # prune-bottom (was prune-base; user 2026-11-17): the other 45 model-steps split among the top 3
 CLONE_SLOTS = 6                        # clone-top: the 6 non-top slots become copies of the top-3 adapters
 CLONE_STEPS = 5                        # every clone runs 5 more steps (K -> K+5)
 DEST_RE = re.compile(r"rebut-seedctl-erdos-qwen-[a-z0-9][a-z0-9-]{0,40}")
@@ -488,11 +488,11 @@ def split_main(x) -> int:
             c5[int(seed)] = float(value)
     else:
         c5 = read_c5(seeds, x.batch, Path(x.stage))
-    total = PRUNE_STEPS if x.arm == "prune" else CLONE_SLOTS
-    rows = allocate(c5, total, cap=(SEED_STEP_CAP - x.batch) if x.arm == 'prune' else None)
+    total = PRUNE_STEPS if x.arm == "prune-bottom" else CLONE_SLOTS
+    rows = allocate(c5, total, cap=(SEED_STEP_CAP - x.batch) if x.arm == 'prune-bottom' else None)
     print(f"# best C5 after {x.batch} steps (lower is better): " +
           ", ".join(f"s{s} {c5[s]:.12f}" for s in rank(c5)))
-    print(f"# {x.arm}: top {TOP}, one-bit entropic beta, cap {SEED_STEP_CAP} steps per seed (prune), {total} {'steps' if x.arm == 'prune' else 'copies'} "
+    print(f"# {x.arm}: top {TOP}, one-bit entropic beta, cap {SEED_STEP_CAP} steps per seed (prune), {total} {'steps' if x.arm == 'prune-bottom' else 'copies'} "
           "by largest remainder")
     for r in rows:
         print(f"  s{r['seed']}: C5 {r['c5']:.12f} gap {r['gap']:.3e} w {r['w']:.4f} -> {r['n']}")
@@ -500,7 +500,7 @@ def split_main(x) -> int:
     targets = [t for t in rank(c5) if t not in {r['seed'] for r in rows}]  # clone-top: the non-top slots, best first
     for r in rows:
         s, n = r["seed"], r["n"]
-        if x.arm == "prune":
+        if x.arm == "prune-bottom":
             if n == 0:
                 print(f"  s{s}: 0 extra steps -> stops at {x.batch}")
                 continue
@@ -528,7 +528,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sp = sub.add_parser("split", help="w split of the top 3 at the cut (reads trees read-only, or --c5)")
-    sp.add_argument("--arm", choices=("prune", "clone-top"), required=True)
+    sp.add_argument("--arm", choices=("prune-bottom", "clone-top"), required=True)
     sp.add_argument("--batch", type=int, default=5)
     sp.add_argument("--seeds", default="", help="comma list (default 1-9)")
     sp.add_argument("--c5", action="append", default=[], metavar="SEED=C5", help="skip GCS; give every seed")
