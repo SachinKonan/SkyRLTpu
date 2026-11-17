@@ -7,13 +7,13 @@ changing only:
   * NUM_EPOCHS (the loop stops after that many steps) and resume_min_checkpoint_step = the branch batch K;
   * discovery group rebut-seedctl-<suffix> (its own farm; pool label seedctl-<suffix>);
   * hardware: --hw names the v5p-16 (tpu/seedctl_profiles.HOSTS): trainer on its host 0, farm on its host 1;
-  * clone only: --label L as TTD_M0_LORA_SEED (a label: a resumed run never initialises a LoRA) and as the farm's
-    inference.seed, so the engines start with --seed L*1000+slot+1 (seeds 1-10 use 1001.. 10002) and copies of one
-    source don't share sampling streams. continue keeps the source's label and engine seed.
+  * clone only: --label L = the target slot's seed (clone-top), as TTD_M0_LORA_SEED (a label: a resumed run never
+    initialises a LoRA) and as the farm's inference.seed, so the engines start with --seed L*1000+slot+1 and copies of
+    one source don't share sampling streams. continue keeps the source's label and engine seed.
 Also prints the private-hosts.json rows to add on the discovery host (from the --hw seed's rows, renamed).
 
     python tpu/seedctl_branch_profiles.py --mode clone --source 4 --batch 5 \
-        --dest rebut-seedctl-erdos-qwen-clone-s4c1 --epochs 10 --label 401 --hw 5nmb [--write]
+        --dest rebut-seedctl-erdos-qwen-clonetop-s7 --epochs 10 --label 7 --hw 5nmb [--write]
 """
 from __future__ import annotations
 
@@ -43,6 +43,13 @@ def load(name: str) -> dict:
     return json.loads((PROFILES / f"{name}.json").read_text())
 
 
+def base(source: int):
+    """The source seed's v5p-16 trainer + farm settings from the generator (tpu/seedctl_profiles). The profile FILES of
+    seeds 3-9 now describe their v5p-32 / v5p-128 jobs (moved 2026-11-16), so branches must not copy them; the RL and
+    client settings are the same in every layout."""
+    return copy.deepcopy(sp.trainer(source)), copy.deepcopy(sp.farm(source))
+
+
 def profiles(mode: str, source: int, batch: int, dest: str, epochs: int, hw: str, label: int | None = None):
     if mode not in ("continue", "clone") or source not in SEEDS or not DEST_RE.fullmatch(dest):
         raise ValueError(f"bad branch {mode} s{source} -> {dest}")
@@ -50,11 +57,13 @@ def profiles(mode: str, source: int, batch: int, dest: str, epochs: int, hw: str
         raise ValueError(f"NUM_EPOCHS {epochs} must exceed the branch batch {batch}")
     if (mode == "clone") != (label is not None):
         raise ValueError("--label is required for clone and not allowed for continue")
-    if label is not None and (label in SOURCE_SEEDS or not 0 < label < 2 ** 20):
-        raise ValueError(f"clone label {label} collides with a seed run or is out of range")
+    # clone-top (user 2026-11-17): the label is the TARGET slot's seed (a seed run number other than the source), so the
+    # copy samples with that slot's engine seeds; labels outside 1-10 remain allowed for extra copies.
+    if label is not None and (label == source or not 0 < label < 2 ** 20):
+        raise ValueError(f"clone label {label} must be the target slot's seed (not the source {source}) or a free label")
     h0, h1, node = HW[hw]
     src = sp.run_id(source)
-    t, f = copy.deepcopy(load(src)), copy.deepcopy(load(sp.farm_id(source)))
+    t, f = base(source)
     farm_id, group = dest + "-farm", f"rebut-seedctl-{suffix(dest)}"
     t.update(run_id=dest, root=f"~/.cache/{dest}", resume_min_checkpoint_step=batch, assigned_host_ips=[h0],
              physical_node=node)
@@ -77,7 +86,7 @@ def check(mode: str, source: int, batch: int, t: dict, f: dict):
     for p in (t, f):
         Config.from_dict(copy.deepcopy(p)).validate()
     src = sp.run_id(source)
-    st, sf = load(src), load(sp.farm_id(source))
+    st, sf = base(source)
     t_keys = {"run_id", "root", "resume_min_checkpoint_step", "assigned_host_ips", "physical_node"}
     env_keys = {"SKYRL_RUN_ID", "NUM_EPOCHS", "TTD_SICK_MARKER"} | ({"TTD_M0_LORA_SEED"} if mode == "clone" else set())
     bad = [k for k in set(t) | set(st)

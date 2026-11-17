@@ -298,18 +298,29 @@ def test_profiles_are_the_source_run_with_branch_keys(source):
     assert t['resume_min_checkpoint_step'] == 5 and t['assigned_host_ips'] == [bp.HW[hw][0]]
     assert f['assigned_host_ips'] == [bp.HW[hw][1]] and f['run_id'] == t['run_id'] + '-farm'
 
-    label = 100 * source + 1
-    t, f = bp.profiles('clone', source, 5, f'rebut-seedctl-erdos-qwen-clone-s{source}c1', 10, hw, label)
+    label = 7 if source != 7 else 8  # clone-top: the target slot's seed
+    t, f = bp.profiles('clone', source, 5, f'rebut-seedctl-erdos-qwen-clonetop-s{label}', 10, hw, label)
     bp.check('clone', source, 5, t, f)
     assert t['client_env']['TTD_M0_LORA_SEED'] == str(label) and f['inference']['seed'] == label
 
 
 def test_profile_guards():
     with pytest.raises(ValueError):
-        bp.profiles('clone', 4, 5, 'rebut-seedctl-erdos-qwen-clone-s4c1', 10, 'de70', 4)  # collides with seed 4
+        bp.profiles('clone', 4, 5, 'rebut-seedctl-erdos-qwen-clonetop-s4', 10, 'de70', 4)  # label = the source's own seed
     with pytest.raises(ValueError):
         bp.profiles('clone', 4, 5, 'rebut-seedctl-erdos-qwen-clone-s4c1', 10, 'de70')    # label required
     with pytest.raises(ValueError):
         bp.profiles('continue', 4, 5, 'rebut-seedctl-erdos-qwen-prune-s4', 5, 'de70')    # no new steps
     with pytest.raises(ValueError):
         bp.profiles('continue', 4, 5, 'other-run', 10, 'de70')                           # not a seedctl run id
+
+
+def test_clone_top_split_uses_target_slot_seeds(capsys):
+    """clone-top: the 6 non-top slots are overwritten by copies of the top 3 and each copy runs with its slot's seed."""
+    c5 = {s: 0.38086 + 1e-6 * s for s in range(1, 10)}
+    b.split_main(type('X', (), dict(seeds='', c5=[f'{s}={v}' for s, v in c5.items()], arm='clone-top', batch=5,
+                                    stage=str(b.STAGE)))())
+    out = capsys.readouterr().out
+    labels = sorted(int(line.split('--label ')[1].split()[0]) for line in out.splitlines() if '--label ' in line)
+    assert labels == [4, 5, 6, 7, 8, 9]  # one copy per non-top slot, each with that slot's seed
+    assert 'clonetop-s1' not in out and 'clonetop-s2' not in out and 'clonetop-s3' not in out

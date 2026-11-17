@@ -9,7 +9,8 @@ completed steps (tree puct_sampler_step_K.json, ledger row batch K, metrics row 
             Extending a run (6x15, 3x30) needs no branch: relaunch the SAME run id with a larger NUM_EPOCHS (LR is
             constant; the ledger/tree/metrics/retention of the run stay intact; zero GCS writes).
   clone     the new run starts at batch K from S's LoRA with a FRESH optimizer and a copy of S's step-K tree whose
-            visit counts are reset (puct_n {}, puct_T 0; states, values and puct_m kept). Clone arm.
+            visit counts are reset (puct_n {}, puct_T 0; states, values and puct_m kept). Clone-top arm: the copy runs with
+            the target slot's seed (--label = that seed).
 
 Fresh optimizer, from the code: the client resumes from the ledger row with
 create_training_client_from_state_with_optimizer; the tinker SDK's `optimizer` flag is dropped by the server
@@ -38,9 +39,9 @@ Per destination (create-only writes, --if-generation-match=0; refuses if the des
   client/tinker_log/<dest>/branch_setup.json              provenance
 No metrics.jsonl / life_state.json (pre-branch series stay in S; provenance records S's step-K best).
 
-    python tpu/seedctl_branch.py split --arm prune|clone [--batch 5] [--c5 SEED=C5 ...]
+    python tpu/seedctl_branch.py split --arm prune|clone-top [--batch 5] [--c5 SEED=C5 ...]
     python tpu/seedctl_branch.py continue --source 4 --batch 5 --dest rebut-seedctl-erdos-qwen-prune-s4 [--prepare|--go]
-    python tpu/seedctl_branch.py clone --source 4 --batch 5 --dest rebut-seedctl-erdos-qwen-clone-s4c1 [--prepare|--go]
+    python tpu/seedctl_branch.py clone --source 4 --batch 5 --dest rebut-seedctl-erdos-qwen-clonetop-s7 [--prepare|--go]
 Profiles of the new runs: tpu/seedctl_branch_profiles.py.
 """
 from __future__ import annotations
@@ -72,7 +73,7 @@ TOP = 3
 BETA_MAX = 1e6                         # one-bit entropic beta (Inkling grid, user 2026-11-16): see shares()
 SEED_STEP_CAP = 30                     # prune: no seed runs past step 30 in total; overflow goes down the ranking
 PRUNE_STEPS = 45                       # prune-base: the other 45 model-steps split among the top 3
-CLONE_SLOTS = 6                        # clone-base: the 6 non-top slots become copies of the top-3 adapters
+CLONE_SLOTS = 6                        # clone-top: the 6 non-top slots become copies of the top-3 adapters
 CLONE_STEPS = 5                        # every clone runs 5 more steps (K -> K+5)
 DEST_RE = re.compile(r"rebut-seedctl-erdos-qwen-[a-z0-9][a-z0-9-]{0,40}")
 TRAINING_MEMBERS = {"lora_weights.npz", "optimizer_state.npz", "tunix_checkpoint_meta.json"}
@@ -496,6 +497,7 @@ def split_main(x) -> int:
     for r in rows:
         print(f"  s{r['seed']}: C5 {r['c5']:.12f} gap {r['gap']:.3e} w {r['w']:.4f} -> {r['n']}")
     print("# commands (setup dry by default: add --prepare, then --go; profiles: add --write):")
+    targets = [t for t in rank(c5) if t not in {r['seed'] for r in rows}]  # clone-top: the non-top slots, best first
     for r in rows:
         s, n = r["seed"], r["n"]
         if x.arm == "prune":
@@ -507,12 +509,17 @@ def split_main(x) -> int:
             print(f"  python tpu/seedctl_branch_profiles.py --mode continue --source {s} --batch {x.batch} "
                   f"--dest {dest} --epochs {x.batch + n} --hw <v5p16>")
         else:
-            for j in range(1, n + 1):
-                dest = f"rebut-seedctl-erdos-qwen-clone-s{s}c{j}"
+            # clone-top (user 2026-11-17): each copy overwrites one non-top slot and runs with THAT slot's seed (engine
+            # seeds seed*1000+..., LoRA-seed label), so copies of one leader sample differently and every slot keeps
+            # its seed identity. Fresh optimizer + PUCT visit counts reset come from `clone`.
+            for j in range(n):
+                target = targets.pop(0)
+                dest = f"rebut-seedctl-erdos-qwen-clonetop-s{target}"
+                print(f"  slot s{target} <- clone of s{s}")
                 print(f"  python tpu/seedctl_branch.py clone --source {s} --batch {x.batch} --dest {dest}")
                 print(f"  python tpu/seedctl_branch_profiles.py --mode clone --source {s} --batch {x.batch} "
-                      f"--dest {dest} --epochs {x.batch + CLONE_STEPS} --label {100 * s + j} --hw <v5p16>")
-    if x.arm == "clone":
+                      f"--dest {dest} --epochs {x.batch + CLONE_STEPS} --label {target} --hw <v5p16>")
+    if x.arm == "clone-top":
         print(f"  (the top {TOP} themselves continue as their own runs to {x.batch + CLONE_STEPS})")
     return 0
 
@@ -521,7 +528,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sp = sub.add_parser("split", help="w split of the top 3 at the cut (reads trees read-only, or --c5)")
-    sp.add_argument("--arm", choices=("prune", "clone"), required=True)
+    sp.add_argument("--arm", choices=("prune", "clone-top"), required=True)
     sp.add_argument("--batch", type=int, default=5)
     sp.add_argument("--seeds", default="", help="comma list (default 1-9)")
     sp.add_argument("--c5", action="append", default=[], metavar="SEED=C5", help="skip GCS; give every seed")
