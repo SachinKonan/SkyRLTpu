@@ -124,9 +124,10 @@ def main():
             (P / f"{f['run_id']}.json").write_text(json.dumps(f, indent=2) + '\n')
             print('wrote', f['run_id'], f['assigned_host_ips'])
         return
-    if sys.argv[1:2] == ['clone']:  # clone TAG LABEL SLOT
+    if sys.argv[1:2] == ['clone']:  # clone TAG LABEL SLOT [BATCH]
         tag, label, k = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
-        t, farms = clone_top(tag, label, k)
+        batch = int(sys.argv[5]) if len(sys.argv) > 5 else 5  # cut step (user 2026-11-17 ~14Z: cut moved to 10)
+        t, farms = clone_top(tag, label, k, batch=batch, epochs=batch + 5)
         (P / f"{t['run_id']}.v5p128.json").write_text(json.dumps(t, indent=2) + '\n')
         print('wrote', t['run_id'] + '.v5p128', t['assigned_host_ips'], 'label', label)
         for f in farms:

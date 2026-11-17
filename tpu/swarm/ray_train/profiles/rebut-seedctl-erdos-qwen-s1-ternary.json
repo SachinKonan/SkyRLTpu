@@ -69,7 +69,7 @@
     "TTD_PROBLEM_TYPE": "",
     "GROUPS_PER_BATCH": "16",
     "GROUP_SIZE": "32",
-    "NUM_EPOCHS": "25",
+    "NUM_EPOCHS": "10",
     "TTD_ADV_ESTIMATOR": "ternary_parent",
     "TTD_LOSS_FN": "importance_sampling",
     "TTD_WARMUP_FB": "0",
@@ -117,6 +117,6 @@
   "max_restarts_on_errors": 3,
   "systemd_runtime": true,
   "bootstrap_max_drafts": 0,
-  "resume_min_checkpoint_step": 0,
+  "resume_min_checkpoint_step": 1,
   "single_bucket": true
 }
