@@ -16,6 +16,13 @@ dtypes checked against the reference archive. The run is registered under the re
 (base model, LoRA rank/alpha/targets) is the same for every pool member and is checked.
 
     python tpu/seedctl_clonetop.py --source old2 --batch 5 --dest rebut-seedctl-erdos-qwen-clonetop-s4 [--prepare|--go]
+
+Clone-top-keep-target (user 2026-11-18): the TARGET seed keeps its own step-K adapter (and its own Adam where the
+packaging allows) and its own engine seed, but takes the LEADER's step-K tree with the PUCT visit counts KEPT:
+    --source <target> --tree-source <leader> --keep-visits --optimizer source   (new seeds: training archive copied
+        byte for byte with its Adam, registry = the target's own model/checkpoint; as seedctl_branch 'continue')
+    --source <old2|old3> --tree-source <leader> --keep-visits                   (old seeds: KV-collapsed LoRA, fresh
+        Adam -- their v4 Adam moments have the 8-KV-head layout and are not collapsed)
 """
 from __future__ import annotations
 
@@ -115,6 +122,10 @@ def main(argv=None) -> int:
     ap.add_argument('--dest', required=True)
     ap.add_argument('--dest-bucket', default=DEST_BUCKET)
     ap.add_argument('--stage', default=str(STAGE))
+    ap.add_argument('--tree-source', choices=sorted(SOURCES), help='take the step-K tree from this member (default --source)')
+    ap.add_argument('--keep-visits', action='store_true', help="keep the tree's PUCT visit counts (default: reset)")
+    ap.add_argument('--optimizer', choices=('fresh', 'source'), default='fresh',
+                    help="source: copy --source's training archive (LoRA + Adam) and registry as is")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument('--prepare', action='store_true', help='reads, builds and checks locally; print the writes')
     mode.add_argument('--go', action='store_true', help='also perform the GCS writes (create-only)')
@@ -124,11 +135,21 @@ def main(argv=None) -> int:
         raise SystemExit(f'bad dest {x.dest!r}')
     K = x.batch
     src, ref = SOURCES[x.source], SOURCES[REF]
+    tsrc_name = x.tree_source or x.source
+    tsrc = SOURCES[tsrc_name]
+    keep_opt = x.optimizer == 'source'
+    if keep_opt and (src.get('kv_dedup') or not src.get('db')):
+        raise SystemExit(f'--optimizer source needs a seed-controlled member (same packaging + trainer DB), not {x.source}')
+    mode_name = 'clone-top-keep-target' if tsrc_name != x.source else 'clone-top'
+    ref_name = x.source if keep_opt else REF
+    if keep_opt:  # the target's own registry / model and checkpoint ids
+        ref = src
     d = Path(x.stage) / f'{x.dest}'
     if plan.mode != 'dry':
         d.mkdir(parents=True, exist_ok=True)
     dest_uri = f'{x.dest_bucket}/ray-training/{x.dest}'
-    print(f'# clone-top {x.source}@{K} -> {dest_uri} ({plan.mode})')
+    print(f'# {mode_name}: weights {x.source}@{K} (optimizer {x.optimizer}), tree {tsrc_name}@{K} '
+          f'(visits {"kept" if x.keep_visits else "reset"}) -> {dest_uri} ({plan.mode})')
 
     def refuse():
         import subprocess
@@ -138,7 +159,7 @@ def main(argv=None) -> int:
 
     # Source: ledger row K, tree K, sampler archive K (LoRA without Adam).
     plan.read(gs('cp', f"{src['logs']}/member_{MEMBER}/checkpoints.jsonl", d / 'src_ledger.jsonl'), f'{x.source}: ledger')
-    plan.read(gs('cp', f"{src['logs']}/{tree_name(K)}", d / 'src_tree.json'), f'{x.source}: tree after {K} steps')
+    plan.read(gs('cp', f"{tsrc['logs']}/{tree_name(K)}", d / 'src_tree.json'), f'{tsrc_name}: tree after {K} steps')
     info = {}
 
     def src_row():
@@ -149,16 +170,20 @@ def main(argv=None) -> int:
         info.update(src_model=model, src_ckpt=f'{K:06d}', src_row=row)
         tree = json.loads((d / 'src_tree.json').read_text())
         if tree.get('step') != K:
-            raise SystemExit(f'{x.source}: tree step {tree.get("step")} != {K}')
+            raise SystemExit(f'{tsrc_name}: tree step {tree.get("step")} != {K}')
         info.update(src_best_c5=-tree_best(tree), src_states=len(tree['states']))
-        print(f"  {x.source}: ledger {row['state_path']}; tree {K}: {len(tree['states'])} states, best C5 {-tree_best(tree)!r}")
-    plan.check(src_row, f'{x.source}: ledger row {K} + tree step {K}')
+        print(f"  {x.source}: ledger {row['state_path']}; {tsrc_name} tree {K}: {len(tree['states'])} states, "
+              f"best C5 {-tree_best(tree)!r}")
+    plan.check(src_row, f'{x.source}: ledger row {K} + {tsrc_name} tree step {K}')
     src_archive = lambda: f"{src['ckpts']}/{info['src_model']}/sampler_weights/{K:06d}.tar.gz"  # noqa: E731
     if plan.mode != 'dry':
         plan.read(gs('cp', src_archive(), d / 'src_sampler.tar.gz'), f'{x.source}: sampler archive {K}')
+        if keep_opt:
+            plan.read(gs('cp', f"{src['ckpts']}/{info['src_model']}/{K:06d}.tar.gz", d / 'src_training.tar.gz'),
+                      f'{x.source}: training archive {K} (LoRA + Adam)')
 
     # Reference: ledger row K, sampler archive K (meta + shapes), trainer DB (registry).
-    plan.read(gs('cp', f"{ref['logs']}/member_{MEMBER}/checkpoints.jsonl", d / 'ref_ledger.jsonl'), f'{REF}: ledger')
+    plan.read(gs('cp', f"{ref['logs']}/member_{MEMBER}/checkpoints.jsonl", d / 'ref_ledger.jsonl'), f'{ref_name}: ledger')
 
     def ref_row():
         row = ledger_row(d / 'ref_ledger.jsonl', K)
@@ -174,7 +199,24 @@ def main(argv=None) -> int:
     # Build the clone archive.
     archive = d / 'clone.tar.gz'
 
+    def build_keep():
+        with tarfile.open(d / 'src_training.tar.gz') as tf:
+            names = {m.name.split('/')[-1] for m in tf.getmembers() if m.isfile()}
+        if names != {'lora_weights.npz', 'optimizer_state.npz', 'tunix_checkpoint_meta.json'}:
+            raise SystemExit(f'training archive members {sorted(names)}')
+        t_arr, _ = read_archive(d / 'src_training.tar.gz')
+        s_arr, _ = read_archive(d / 'src_sampler.tar.gz')
+        if set(t_arr) != set(s_arr) or not all(np.array_equal(t_arr[k], s_arr[k]) for k in s_arr):
+            raise SystemExit('training and sampler LoRA differ')
+        import shutil
+        shutil.copy(d / 'src_training.tar.gz', archive)
+        info.update(transform=['none: training archive copied byte for byte (LoRA + Adam)'], lora_sha256=hashlib.sha256(
+            b''.join(np.ascontiguousarray(s_arr[k]).tobytes() for k in sorted(s_arr))).hexdigest())
+        print(f'  keep-target archive: {x.source} training archive {K} as is ({len(s_arr)} LoRA tensors + Adam)')
+
     def build():
+        if keep_opt:
+            return build_keep()
         s_arr, s_meta = read_archive(d / 'src_sampler.tar.gz')
         r_arr, r_meta = read_archive(d / 'ref_sampler.tar.gz')
         r_shapes = {k: v.shape for k, v in r_arr.items()}
@@ -218,31 +260,38 @@ def main(argv=None) -> int:
     logs = d / 'client_log'
 
     def files():
-        tree = reset_visits(json.loads((d / 'src_tree.json').read_text()))
+        tree = json.loads((d / 'src_tree.json').read_text())
+        if not x.keep_visits:
+            tree = reset_visits(tree)
         (logs / f'member_{MEMBER}').mkdir(parents=True, exist_ok=True)
         (logs / tree_name(K)).write_text(json.dumps(tree))
-        fresh = f'fresh-{K:06d}'
+        fresh = f'{K:06d}' if keep_opt else f'fresh-{K:06d}'
         row = dict(name=f'{K:06d}', batch=K, state_path=f"tinker://{info['ref_model']}/weights/{fresh}",
                    sampler_path=f"tinker://{info['ref_model']}/{info['ref_ckpt']}",
-                   branch_source=info['src_row']['state_path'], branch_mode='clone-top')
+                   branch_source=info['src_row']['state_path'], branch_mode=mode_name)
         (logs / f'member_{MEMBER}' / 'checkpoints.jsonl').write_text(json.dumps(row) + '\n')
         (logs / 'global_step.json').write_text(json.dumps({'global_step': K}) + '\n')
         (logs / 'branch_setup.json').write_text(json.dumps(dict(
-            mode='clone-top', dest_run=x.dest, dest=dest_uri, batch=K, source=x.source, source_run=src['run'],
+            mode=mode_name, tree_source=tsrc_name, tree_source_run=tsrc['run'], dest_run=x.dest, dest=dest_uri, batch=K, source=x.source, source_run=src['run'],
             source_bucket=src['bucket'], source_state=info['src_row']['state_path'], source_best_c5=info['src_best_c5'],
-            reference=REF, registry=dict(model=info['ref_model'], checkpoint=info['ref_ckpt']),
+            reference=ref_name, registry=dict(model=info['ref_model'], checkpoint=info['ref_ckpt']),
             weights=dict(transform=info['transform'], lora_sha256=info['lora_sha256'],
-                         optimizer='fresh: archive has no optimizer_state.npz'),
-            tree=dict(rule='puct_n {} and puct_T 0; states, values, puct_m kept', states=len(tree['states'])),
+                         optimizer=('source: the training archive carries its own optimizer_state.npz' if keep_opt
+                                    else 'fresh: archive has no optimizer_state.npz')),
+            tree=dict(rule=('as is (visits kept)' if x.keep_visits else 'puct_n {} and puct_T 0; states, values, puct_m kept'),
+                      states=len(tree['states'])),
             time=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())), indent=1) + '\n')
         info['fresh'] = fresh
-        print(f'  tree {K}: {len(tree["states"])} states, visits reset; ledger -> {row["state_path"]}')
-    plan.check(files, 'client log: tree (visits reset), ledger row, global step, provenance')
+        print(f'  tree {K}: {len(tree["states"])} states, visits {"kept" if x.keep_visits else "reset"}; '
+              f'ledger -> {row["state_path"]}')
+    plan.check(files, 'client log: tree, ledger row, global step, provenance')
 
     def writes():
         m, ck, fr = info['ref_model'], info['ref_ckpt'], info['fresh']
-        plan.write(gs('cp', '--if-generation-match=0', archive, f'{dest_uri}/checkpoints/{m}/{fr}.tar.gz'), 'trainer archive (LoRA only)')
-        plan.write(gs('cp', '--if-generation-match=0', archive, f'{dest_uri}/checkpoints/{m}/sampler_weights/{ck}.tar.gz'), 'sampler archive')
+        plan.write(gs('cp', '--if-generation-match=0', archive, f'{dest_uri}/checkpoints/{m}/{fr}.tar.gz'),
+                   'trainer archive (LoRA + Adam)' if keep_opt else 'trainer archive (LoRA only)')
+        plan.write(gs('cp', '--if-generation-match=0', d / 'src_sampler.tar.gz' if keep_opt else archive,
+                      f'{dest_uri}/checkpoints/{m}/sampler_weights/{ck}.tar.gz'), 'sampler archive')
         plan.write(gs('cp', '--if-generation-match=0', reg, f'{dest_uri}/tinker-backup.db'), 'registry')
         for rel in (f'member_{MEMBER}/checkpoints.jsonl', tree_name(K), 'global_step.json', 'branch_setup.json'):
             plan.write(gs('cp', '--if-generation-match=0', logs / rel, f'{dest_uri}/client/tinker_log/{x.dest}/{rel}'), f'client log {rel}')
