@@ -364,6 +364,8 @@ def client_environment(config, root, head, inference_ips=None, trainer_head=None
         # its pool; each family's local capacity is its slot cap times the hosts.
         grading_hosts = len(config.active_ranks)
         local_slots = max(spec['slots_per_host'] for spec in families.values()) * grading_hosts
+        if config.grading.farm_only:  # no local pool at all: every grade goes to a leased or open farm
+            grading_hosts = local_slots = 0
         defaults.update(SKYRL_GRADING_FAMILIES=json.dumps(families, sort_keys=True),
                         SKYRL_GRADING_LOCAL_SLOTS=str(local_slots),
                         SKYRL_GRADING_LOCAL_HOSTS=str(grading_hosts),

@@ -101,6 +101,10 @@ class Grading:
     """
     families: dict = field(default_factory=dict)
     farm_transport: bool = False
+    # Trainer only: grade nothing on the trainer's own hosts, only on leased / open farms (needs farm_transport).
+    # For runs whose grades must all see one CPU type while the trainer sits on another (2026-11-22: circuit graded
+    # on v6e hosts only, trainers on v5p hosts).
+    farm_only: bool = False
     # Local AC2 grading also runs in a systemd-limited unit (parity with farms).
     local_systemd: bool = True
     # Infrastructure retries per grade before the candidate is dropped from its step (request protocol).
@@ -643,6 +647,8 @@ class Config:
             raise ValueError('grading flags must be boolean')
         if g.farm_transport and (not self.borrows_inference or self.inference_only):
             raise ValueError('grading.farm_transport requires a borrowing trainer')
+        if type(g.farm_only) is not bool or (g.farm_only and not g.farm_transport):
+            raise ValueError('grading.farm_only requires grading.farm_transport')
         if self.job_ports and (self.hosts != 1 or self.ports.worker_max - self.ports.worker_min > 189):
             raise ValueError('job_ports needs a single-host farm whose Ray worker range fits a 200-port block')
         if g.isolation not in ('systemd', 'bwrap'):
