@@ -1066,8 +1066,11 @@ class Config:
                     or self.client_env.get('TTD_DISTILL_ENABLED', '0') != '0'):
                 raise ValueError('inference borrowing requires the pipelined sampling phase without distillation')
         placement_suite = self.client_env.get('SCIENCE_PLACEMENT_SUITE', 'ibm17-proxy-v1')
-        if placement_suite != 'ibm17-proxy-v1':
-            raise ValueError('Circuit reward requires all 17 IBM cases: SCIENCE_PLACEMENT_SUITE=ibm17-proxy-v1')
+        from tpu.science.challenge_contract import SUITES as placement_suites
+        if placement_suite not in placement_suites:  # full IBM17, or a declared search suite (ibm8-proxy-v1)
+            raise ValueError(f'unknown SCIENCE_PLACEMENT_SUITE {placement_suite!r}; expected one of {sorted(placement_suites)}')
+        if placement_suite != 'ibm17-proxy-v1' and self.science_placement_backend != 'cpu':
+            raise ValueError('a placement search suite requires the CPU placement backend')
         if self.science_placement_backend not in ('cpu', 'tpu'):
             raise ValueError('placement backend must be cpu or tpu')
         placement_slots = self.science_placement_slots_per_host

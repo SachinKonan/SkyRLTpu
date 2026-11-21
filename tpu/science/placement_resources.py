@@ -19,8 +19,8 @@ def grader_python(root):
     return shared if shared.exists() else root / '.science/venv/bin/python'
 
 def contract(slots=32, *, cpus=4, memory_gib=4):
-    if type(cpus) is not int or cpus not in (2, 4):
-        raise ValueError("placement case CPUs must be 2 or 4")
+    if type(cpus) is not int or cpus not in (1, 2, 4):  # 1 CPU: user 2026-11-21, v6e hosts only (one thread per core)
+        raise ValueError("placement case CPUs must be 1, 2 or 4")
     if type(memory_gib) is not int or memory_gib not in (2, 4):
         raise ValueError("placement case memory must be 2 or 4 GiB")
     if type(slots) is not int or not 1 <= slots <= 192 // cpus:

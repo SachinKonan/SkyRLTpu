@@ -348,7 +348,7 @@ def client_environment(config, root, head, inference_ips=None, trainer_head=None
         defaults["SCIENCE_PLACEMENT_CPUS_PER_CASE"] = str(config.science_placement_cpus_per_case)
         defaults["SCIENCE_PLACEMENT_MEMORY_GIB"] = str(config.science_placement_memory_gib)
         if config.science_task == 'placement':
-            defaults['SCIENCE_PLACEMENT_SUITE'] = 'ibm17-proxy-v1'
+            defaults['SCIENCE_PLACEMENT_SUITE'] = config.client_env.get('SCIENCE_PLACEMENT_SUITE', 'ibm17-proxy-v1')
     if config.arena_grader_rank is not None:
         defaults["ARENA_QUEUE_URL"] = ""
         defaults["ARENA_RAY_ACTOR"] = ""

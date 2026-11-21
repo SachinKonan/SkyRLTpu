@@ -55,14 +55,29 @@ def task_prompt(task, *, include_starter=True, environment=None):
                 else 'prompts/placement-jax-cpu.txt')
     prompt = (Path(__file__).parent / name).read_text()
     if task == 'placement':
-        from .challenge_contract import CASES, SUITE
-        if environment.get('SCIENCE_PLACEMENT_SUITE', SUITE) != SUITE:
-            raise ValueError('Circuit training requires the full IBM17 suite')
+        from .challenge_contract import SUITE, suite_cases, suite_name
+        # The full-17 text is unchanged byte for byte; a search suite (ibm8-proxy-v1) names its own cases and count.
+        active, CASES = suite_name(environment), suite_cases(environment)
+        count = len(CASES)
+        if active != SUITE and circuit_v2(environment):
+            raise ValueError('TTD_CIRCUIT_PROMPT=v2 quotes the 17-case record; it has no value for a search suite')
         prompt = prompt.replace('Trusted CPU grading has a separate 90-second cap; a case has a 300-second total cap.',
             'Trusted grading has a separate 180-second cap; each case has a 390-second worker envelope.')
         prompt = prompt.replace('The four-case suite has a 1,200-second execution cap, excluding queue wait.',
-            'All 17 cases are required; queue waiting does not consume the candidate time budget.')
-        prompt = (f'Benchmark scope: {SUITE}. Every submission is evaluated on ALL 17 IBM cases: '
+            f'All {count} cases are required; queue waiting does not consume the candidate time budget.')
+        if active != SUITE:
+            prompt = prompt.replace('All 17 cases are required.', f'All {count} cases are required.')
+            prompt = prompt.replace('Across ALL 17 IBM benchmarks (ibm01-ibm04 and ibm06-ibm18),',
+                                    f'Across ALL {count} IBM benchmarks ({", ".join(CASES)}),')
+        if cpu and environment.get('SCIENCE_PLACEMENT_CPUS_PER_CASE', '4') == '1':
+            # One-CPU grading (user 2026-11-21): say so; the thread caps in placement_task follow the contract.
+            for old, new in (('with 4 logical CPU cores', 'with 1 logical CPU core'),
+                             ('pools are capped at four threads;', 'pools are capped at one thread;'),
+                             ('the same enforced four-core CPU allocation', 'the same enforced one-core CPU allocation'),
+                             ('pools are capped at four threads, within the same\nfour-core allocation',
+                              'pools are capped at one thread, within the same\none-core allocation')):
+                prompt = prompt.replace(old, new)
+        prompt = (f'Benchmark scope: {active}. Every submission is evaluated on ALL {count} IBM cases: '
                   + ', '.join(CASES) + '. The scientific objective is their equally weighted '
                   'arithmetic mean proxy cost, lower is better. No subset or baseline normalization. '
                   'Every case must be legal with zero hard-macro overlaps. Any invalid or missing '
@@ -210,8 +225,9 @@ def transport_requests(task, source, timeout):
             resource_contract=resources, slots_per_host=int(os.environ.get('SCIENCE_ROUTING_SLOTS_PER_HOST', '2'))),
             admission_timeout_s=int(timeout - resources['outer_seconds'] - 30 if resources else timeout)))
     elif task == 'placement':
-        from .placement_task import CASES
+        from .challenge_contract import suite_cases
         from .placement_resources import contract
+        CASES = suite_cases()   # the run's active suite (SCIENCE_PLACEMENT_SUITE)
         slots = int(os.environ.get('SCIENCE_PLACEMENT_SLOTS_PER_HOST', '16'))
         resources = (contract(int(os.environ.get('SCIENCE_PLACEMENT_SLOTS_PER_HOST', '32')),
                               cpus=int(os.environ.get('SCIENCE_PLACEMENT_CPUS_PER_CASE', '4')),
@@ -286,8 +302,9 @@ async def evaluate(task, source, timeout):
                 **({'resource_contract':resources} if resources else {})))
         elif task == 'placement' and os.environ.get('SCIENCE_PLACEMENT_BACKEND', 'tpu') == 'cpu':
             from .placement_ray import grade_cpu_case
-            from .placement_task import CASES
+            from .challenge_contract import suite_cases
             from .placement_resources import contract
+            CASES = suite_cases()   # the run's active suite (SCIENCE_PLACEMENT_SUITE)
             resources = contract(int(os.environ.get('SCIENCE_PLACEMENT_SLOTS_PER_HOST', '32')), cpus=int(os.environ.get('SCIENCE_PLACEMENT_CPUS_PER_CASE', '4')), memory_gib=int(os.environ.get('SCIENCE_PLACEMENT_MEMORY_GIB', '4'))) if os.environ.get('SCIENCE_PLACEMENT_RUNTIME') == 'cpu300-4g-v1' else None
             for case in CASES:
                 refs.append(grade_cpu_case.options(scheduling_strategy='SPREAD', **(dict(num_cpus=resources['cpus'], memory=resources['memory_gib']*1024**3) if resources else {})).remote(
