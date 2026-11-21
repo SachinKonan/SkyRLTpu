@@ -1072,7 +1072,9 @@ class Config:
                     or self.client_env.get('TTD_DISTILL_ENABLED', '0') != '0'):
                 raise ValueError('inference borrowing requires the pipelined sampling phase without distillation')
         placement_suite = self.client_env.get('SCIENCE_PLACEMENT_SUITE', 'ibm17-proxy-v1')
-        from tpu.science.challenge_contract import SUITES as placement_suites
+        # Names only: this module also loads in the hosts' bare system Python (no numpy), so it must not import
+        # tpu.science.challenge_contract. Keep in step with challenge_contract.SUITES (test_placement_search_suite).
+        placement_suites = ('ibm17-proxy-v1', 'ibm8-proxy-v1')
         if placement_suite not in placement_suites:  # full IBM17, or a declared search suite (ibm8-proxy-v1)
             raise ValueError(f'unknown SCIENCE_PLACEMENT_SUITE {placement_suite!r}; expected one of {sorted(placement_suites)}')
         if placement_suite != 'ibm17-proxy-v1' and self.science_placement_backend != 'cpu':
