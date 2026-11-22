@@ -404,6 +404,13 @@ class Run:
     def bootstrap(self):
         client = self.run / 'client'
         log = client / 'tinker_log' / self.config.run_id
+        only_start = [p.name for p in log.glob('puct_sampler_step_*.json')] == ['puct_sampler_step_000000.json']
+        if only_start and not (log / 'global_step.json').exists() and not self.args.adapter_tar:
+            # A fresh run restarted before its first step finished: the client wrote its start tree but no
+            # global_step.json yet. Not a fork; the client resumes step 0 from its journals (2026-11-22: every
+            # restarted generation-only run crash-looped here).
+            self.report('bootstrap_skipped_unfinished_first_step')
+            return
         if any(log.glob('puct_sampler_step_*.json')):
             # A forked run (e.g. a step-k tree for a frozen-adapter arm) starts from its copied tree:
             # global_step.json = k and a non-empty puct_sampler_step_k.json, or the launch is refused

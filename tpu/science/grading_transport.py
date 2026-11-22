@@ -300,6 +300,12 @@ class FarmPool(Pool):
     def healthy(self, now):
         return super().healthy(now) and self.ready is not False
 
+    def serves(self, task):
+        # A leased farm grades only the families it advertises. One without this family is used for generation
+        # only: a v5p farm (math only) leased by a circuit run answered 400 to a placement grade and that killed the
+        # client (2026-11-22). Until its capacity probe has answered, the farm takes no grades.
+        return bool(self.advertised) and task in self.capacities
+
     async def probe_capacity(self):
         """Learn per-family slot totals and readiness from the farm itself."""
         try:
