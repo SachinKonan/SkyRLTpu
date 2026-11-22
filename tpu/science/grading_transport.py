@@ -102,7 +102,17 @@ def time_cap(request):
 def local_grader_sha256():
     try:
         from tpu.swarm.ray_train.grading_service import grader_sha256
-        return grader_sha256(Path(__file__).resolve().parent)
+        root = Path(__file__).resolve().parent
+        files = os.environ.get('SKYRL_GRADER_HASH_FILES', '')
+        if files:
+            # A slim farm package (math-only farms ship 15 of the tpu/science modules) hashes only what it has; a
+            # client that grades only there names the same files, so the hash still proves identical grading code.
+            import tempfile, shutil
+            with tempfile.TemporaryDirectory() as tmp:
+                for name in files.split(','):
+                    shutil.copy2(root / name.strip(), Path(tmp) / name.strip())
+                return grader_sha256(Path(tmp))
+        return grader_sha256(root)
     except Exception:
         return None
 
