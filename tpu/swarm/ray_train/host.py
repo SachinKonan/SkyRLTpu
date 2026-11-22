@@ -639,7 +639,18 @@ class Host:
                         self.config.seed_pool_sha256)
         if self.rank == 0 and self.config.science_task == 'placement':
             from tpu.science.placement_suite_guard import validate_restored_pools
-            validate_restored_pools(local / 'tinker_log' / self.config.run_id)
+            # The guard reads the active suite from the process environment; this actor only has it in the profile's
+            # client_env, so a search-suite run (ibm8-proxy-v1) was judged against IBM17 and could never resume.
+            suite, previous = self.config.client_env.get('SCIENCE_PLACEMENT_SUITE'), os.environ.get('SCIENCE_PLACEMENT_SUITE')
+            if suite:
+                os.environ['SCIENCE_PLACEMENT_SUITE'] = suite
+            try:
+                validate_restored_pools(local / 'tinker_log' / self.config.run_id)
+            finally:
+                if suite and previous is None:
+                    os.environ.pop('SCIENCE_PLACEMENT_SUITE', None)
+                elif suite:
+                    os.environ['SCIENCE_PLACEMENT_SUITE'] = previous
         if self.rank == 0 and getattr(self.config, 'resume_min_checkpoint_step', 0):
             from .database_snapshot import require_checkpoint_client
             require_checkpoint_client(local, self.config.run_id,
