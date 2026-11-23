@@ -47,7 +47,7 @@
   "model_preset": "qwen3.5-27b",
   "inference": {
     "tp": 4,
-    "max_sequences": 32,
+    "max_sequences": 64,
     "memory_utilization": 0.9,
     "routing": "ingress",
     "restart_limit": 0,

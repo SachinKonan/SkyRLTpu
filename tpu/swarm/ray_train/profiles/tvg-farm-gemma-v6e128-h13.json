@@ -48,7 +48,7 @@
   "inference": {
     "tp": 4,
     "max_sequences": 128,
-    "memory_utilization": 0.8,
+    "memory_utilization": 0.9,
     "routing": "ingress",
     "restart_limit": 0,
     "chunk_tokens": 1024,
