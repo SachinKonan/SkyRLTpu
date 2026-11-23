@@ -95,7 +95,7 @@ class Catalog:
 
 
 @serve.deployment(num_replicas=1, max_ongoing_requests=32,
-                  health_check_period_s=10, health_check_timeout_s=10,
+                  health_check_period_s=10, health_check_timeout_s=75,   # > check_health's 60 s HTTP timeout
                   ray_actor_options={"num_cpus": 8, "resources": {"TPU": 4}})
 class Engine:
     async def __init__(self, raw_config, prepared, catalog, head, slot=0, host_index=None):
@@ -287,7 +287,11 @@ class Engine:
             return  # Intentional shutdown must not trigger Serve auto-recovery.
         if self.process.poll() is not None:
             raise RuntimeError("vLLM subprocess died")
-        response = await self.http.get(self.url + "/health", timeout=5)
+        # 60 s, not 5: after an n=32 completion with logprobs (~22k tokens per sequence) vLLM's event loop is busy
+        # 15-27 s building the response, and 2-3 such stalls in a row made Serve kill a healthy engine; with
+        # restart_limit 0 that exited the whole farm (tvg 2026-11-23: v5p h05/h06/6op6-h00/h15). A hung engine is
+        # still caught, in ~3-4 min instead of ~30 s.
+        response = await self.http.get(self.url + "/health", timeout=60)
         response.raise_for_status()
 
     async def retire(self):
