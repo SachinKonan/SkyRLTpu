@@ -1,5 +1,8 @@
 """Run one MOMO block: `python -m tpu.momo.cli BLOCK_SPEC.json [--resume] [--dry-run] [--validate-only [--static]]`.
 
+Run it with the frozen client's Python ($R/envs/client/bin/python), not the controller env (no chz / ttt_discover
+deps there); see DESIGN.md "Launch layout" for the Ray session a circuit block must see.
+
 Block spec (JSON; unknown keys are rejected):
 {
   "block": "circuit-b1",                       # name, used in logs
@@ -241,9 +244,14 @@ def model_spec_from_env(env: dict, model_tag: str, overrides: dict | None = None
                   phase1_max_tokens=int(env.get('TTD_M0_PHASE1_MAX_TOKENS') or env.get('PHASE1_MAX_TOKENS') or 26000),
                   context_window=int(env.get('TTD_M0_CONTEXT_WINDOW') or env.get('CONTEXT_WINDOW') or 32768),
                   temperature=float(env.get('TEMPERATURE', '1.0')), eval_timeout=int(env.get('EVAL_TIMEOUT', '1100')),
-                  num_cpus_per_task=int(env.get('NUM_CPUS_PER_TASK', '1')), log_path=log_path,
+                  num_cpus_per_task=int(env.get('NUM_CPUS_PER_TASK', '1')),
+                  eval_backend=env.get('TTD_EVAL_BACKEND') or 'local', log_path=log_path,
                   answer_family=env.get('TTD_ANSWER_MODEL_FAMILY', '') if env.get('TTD_ANSWER_ONLY_CODE') == '1' else '')
     fields.update(overrides or {})
+    if mod == 'tpu.science.training_env' and (fields['eval_backend'] != 'local' or fields['num_cpus_per_task'] != 4):
+        # ScienceTrainingReward refuses anything else at the first grade: fail before any farm is leased.
+        raise SpecError(f"{model_tag}: science envs grade with eval_backend 'local' and 4 CPUs per task, got "
+                        f"{fields['eval_backend']!r} / {fields['num_cpus_per_task']}")
     return ModelSpec(**fields)
 
 
@@ -265,9 +273,15 @@ def check_answer_parsing(families: dict[str, str], environ=os.environ) -> None:
 ROUTING_KEYS = frozenset({'RAY_ADDRESS', 'RAY_NAMESPACE', 'RAY_AUTH_TOKEN', 'RAY_AUTH_MODE', 'SKYRL_GRADING_URL',
                           'SKYRL_GRADING_EVENTS', 'SKYRL_GRADING_JOURNAL', 'SKYRL_RUN_ID', 'EXPERIMENT_NAME',
                           'TTD_RUN_DIR', 'TTD_SICK_MARKER'})
+# Set by systemd per unit (each ingress unit writes its own value into its client env): never compared or applied.
+SYSTEMD_KEYS = frozenset({'INVOCATION_ID', 'JOURNAL_STREAM', 'SYSTEMD_EXEC_PID', 'MANAGERPID', 'NOTIFY_SOCKET',
+                          'WATCHDOG_PID', 'WATCHDOG_USEC', 'LISTEN_PID', 'LISTEN_FDS', 'LISTEN_FDNAMES',
+                          'MONITOR_EXIT_CODE', 'MONITOR_EXIT_STATUS', 'MONITOR_INVOCATION_ID', 'MONITOR_UNIT',
+                          'MONITOR_SERVICE_RESULT', 'CREDENTIALS_DIRECTORY', 'RUNTIME_DIRECTORY', 'STATE_DIRECTORY',
+                          'CACHE_DIRECTORY', 'LOGS_DIRECTORY', 'CONFIGURATION_DIRECTORY'})
 # Never applied: MOMO talks to each adapter's own ingress (tpu.momo.ingress); trainer urls are unused.
 DROPPED_KEYS = frozenset({'SKYRL_BORROWING_URL', 'TTD_FROZEN_BASE_URL', 'TTD_FROZEN_ADAPTER_TAR', 'TINKER_BASE_URL',
-                          'TTD_M0_BASE_URL', 'SKYRL_BORROWING_BASE_MODEL', 'PYTHONPATH'})
+                          'TTD_M0_BASE_URL', 'SKYRL_BORROWING_BASE_MODEL', 'PYTHONPATH'}) | SYSTEMD_KEYS
 # Per model, handled by MOMO: read into ModelSpec (model_spec_from_env) or switched per env.step (answer_family_env).
 PER_MODEL_KEYS = frozenset({'TTD_ENSEMBLE_MODELS', 'TTD_ANSWER_MODEL_FAMILY'})
 PER_MODEL_PREFIXES = ('TTD_M0_',)
@@ -389,6 +403,7 @@ class FakeExpander(Expander):
 def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
     out = Path(spec['out_dir'])
     out.mkdir(parents=True, exist_ok=True)
+    lock = lock_out_dir(out)
     b = spec['budget']
     ppj, ch = b.get('parents_per_job', 8), b.get('children', 32)
     cfg = RunConfig(budget_programs=b['jobs'] * ppj * ch, parents_per_job=ppj, children=ch, eps=float(spec.get('eps', 0.0)),
@@ -431,6 +446,9 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                 ingress_for = {a['name']: _ingress_url(a) for a in spec['adapters'] if a['model'] == m}
                 # Phase ids derive from the block's out_dir, so a resumed run recognises its own stale phases.
                 expanders[m] = FarmExpander(ms, ingress_for, phase_namespace=str(out.resolve()))
+                # Build the env class now: for science envs this runs ray.init (training_env.connect), whose driver
+                # SIGTERM handler must be in place BEFORE run_until_signal installs MOMO's, not mid-run.
+                expanders[m].prepare()
             else:
                 expanders[m] = HttpTinkerExpander(mc['shim_url'])
         check_answer_parsing(families)
@@ -448,7 +466,32 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
         elif Path(cfg.log_path).exists() or Path(cfg.checkpoint_path).exists():
             raise SpecError(f'{out} holds a previous run: use --resume or a fresh out_dir')
         runner = MomoRunner(load_pool(spec), selector, expanders, slots, cfg)
+    runner.out_dir_lock = lock     # held for the life of the process
     return runner, cfg
+
+
+def lock_out_dir(out: Path):
+    """Exclusive flock on out_dir/.momo.lock: a second MOMO on the same block (same host) refuses to start instead
+    of interleaving checkpoints and jobs.jsonl. GPFS flocks are node-local: run a block's MOMO on one host only."""
+    import fcntl
+    key = str((out / '.momo.lock').resolve())
+    if key in _OUT_DIR_LOCKS:          # this process already holds it (a build after a cancelled run)
+        return _OUT_DIR_LOCKS[key]
+    fh = open(out / '.momo.lock', 'a+')
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        raise SpecError(f'{out} is in use by another MOMO process (lock {out / ".momo.lock"})') from None
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f'{os.getpid()}\n')
+    fh.flush()
+    _OUT_DIR_LOCKS[key] = fh
+    return fh
+
+
+_OUT_DIR_LOCKS: dict = {}
 
 
 async def run_until_signal(runner: MomoRunner) -> dict:
@@ -457,11 +500,30 @@ async def run_until_signal(runner: MomoRunner) -> dict:
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     sigs = (signal.SIGTERM, signal.SIGINT)
-    for sig in sigs:
-        loop.add_signal_handler(sig, task.cancel)
+
+    def install():
+        for sig in sigs:
+            loop.add_signal_handler(sig, task.cancel)
+        return {sig: signal.getsignal(sig) for sig in sigs}
+
+    installed = install()
+
+    async def guard():
+        # ray.init installs the driver's own SIGTERM handler (sys.exit: no final checkpoint, phases left open).
+        # build() starts Ray before this point; should anything still replace ours later, put it back.
+        nonlocal installed
+        while True:
+            await asyncio.sleep(1.0)
+            if any(signal.getsignal(sig) is not installed[sig] for sig in sigs):
+                logger.warning('signal handler replaced (ray.init?): reinstalling the MOMO SIGTERM/SIGINT handler')
+                installed = install()
+
+    guard_task = asyncio.create_task(guard(), name='momo-signal-guard')
     try:
         return await runner.run()
     finally:
+        guard_task.cancel()
+        await asyncio.gather(guard_task, return_exceptions=True)
         for sig in sigs:
             loop.remove_signal_handler(sig)
 

@@ -58,6 +58,7 @@ class ModelSpec:
     temperature: float = 1.0
     eval_timeout: int = 1100
     num_cpus_per_task: int = 2
+    eval_backend: str = 'local'     # TTD_EVAL_BACKEND of the frozen runs (run_ttd_ensemble's default is 'local')
     log_path: str = '/tmp/momo'
     answer_family: str = ''         # TTD_ANSWER_MODEL_FAMILY of this model ('gemma' | 'qwen' | 'muse')
     extra: dict = field(default_factory=dict)
@@ -111,7 +112,7 @@ async def _rollout_parent(spec: ModelSpec, env_type, sampling_client, parent: di
     cfg = DatasetConfig(problem_type=spec.problem_type, env_type=env_type, batch_size=1,
                         model_name_for_tokenizer=spec.model_name, renderer_name=spec.renderer_name, group_size=n,
                         num_cpus_per_task=spec.num_cpus_per_task, eval_timeout=spec.eval_timeout,
-                        log_path=spec.log_path, member_tag=None)
+                        eval_backend=spec.eval_backend, log_path=spec.log_path, member_tag=None)
     renderer = renderers.get_renderer(spec.renderer_name, tokenizer=get_tokenizer(spec.model_name))
     ds = SingleProblemDataset(config=cfg, renderer=renderer, sampler=cap)
     state = state_from_dict(parent, state_type=env_type.state_type)
@@ -147,7 +148,7 @@ class FarmExpander(Expander):
     cancels the job's other groups."""
 
     def __init__(self, spec: ModelSpec, ingress_for: dict[str, str], *, phase_namespace: str = 'momo',
-                 linger: float = 30.0):
+                 linger: float = 120.0):
         self.spec = spec
         self.ingress_for = ingress_for          # adapter.name -> ingress base url
         self.phase_namespace = phase_namespace  # the block's out_dir: phase ids stay stable across restarts
@@ -171,9 +172,15 @@ class FarmExpander(Expander):
             self.clients[adapter.name] = DirectBaseSamplingClient(self.ingress_for[adapter.name].rstrip('/'), lora_name)
         return self.clients[adapter.name]
 
-    async def expand(self, adapter, parents, children):
+    def prepare(self):
+        """Build the env class (science envs: ray.init via training_env.connect). Called by the CLI before it
+        installs its signal handlers, so Ray's driver SIGTERM handler cannot replace them mid-run."""
         if self._env_type is None:
             self._env_type = self.spec.env_type()
+        return self._env_type
+
+    async def expand(self, adapter, parents, children):
+        self.prepare()
         async with self.session(adapter, children).job() as lora_name:
             client = self._client(adapter, lora_name)
             return await gather_or_cancel([

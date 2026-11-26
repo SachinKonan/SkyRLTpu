@@ -26,6 +26,17 @@ block), each its own small Ray controller, farm target and run id; `python -m tp
 reads each runner's `ingress-ready.json` (url, instance, pid, lora name, sha256) and one `ingress-client-env.json` per
 model. (Option B, one ingress per model with `inference.max_loras = 3`, was not built: it changes the farm config.)
 
+Run the CLI with the frozen client's Python, not the controller's: `$R/envs/client/bin/python -m tpu.momo.cli SPEC`
+(the controller env lacks chz, ttt_discover's deps and the grading client). For science (circuit) blocks the process
+must also see the grading ingress's Ray session (RAY_ADDRESS from its client env; under systemd with PrivateTmp, join
+that ingress unit's namespace, e.g. `JoinsNamespaceOf=`). `build()` starts Ray (training_env.connect) before the
+signal handlers are installed, and a guard re-installs MOMO's SIGTERM/SIGINT handler if anything replaces it
+(ray.init's driver handler exits without the final checkpoint and leaves phases open). One MOMO per out_dir:
+`out_dir/.momo.lock` (flock, node-local on GPFS).
+
+Rollouts grade with each model's TTD_EVAL_BACKEND (default `local`, as run_ttd_ensemble) and NUM_CPUS_PER_TASK from
+its client env; science envs require `local` and 4 CPUs (checked in `model_spec_from_env`, before any farm is leased).
+
 ## Farm path: borrowing phases (tpu/momo/ingress.py)
 
 A remote-only ingress serves `/v1/completions` only from farms leased inside a sampling phase with the committed
@@ -38,8 +49,15 @@ retries forever. Per adapter, `IngressSession`:
   heartbeat, exactly the frozen client's helper);
 - while jobs are in flight: every heartbeat interval checks `/status` still shows the phase; if the ingress lost it
   (restart, concurrent upload) a new phase is begun; a foreign phase is left alone (logged);
-- after the last job: ends the phase after `linger` (30 s), so a job dispatched right after does not cycle the farms;
-  `run()` ending (done, fatal, SIGTERM) ends every phase at once (`Expander.aclose`).
+- after the last job: ends the phase after `linger` (120 s), so a job dispatched right after does not cycle the farms;
+  `run()` ending (done, fatal, SIGTERM) ends every phase at once (`Expander.aclose`);
+- a failed or refused begin raises (`sampling_phase(strict=True)`): the job fails and is refunded instead of waiting
+  on a phase that was never opened; jobs arriving while a lost phase is reopened wait for the new phase.
+
+Phase end on the ingress (serving.py `end_borrowing`): with `external_pool_admission_lease` off (an external driver),
+ending the current phase first cancels every generation request still queued or running on that ingress. The driver
+ends a phase only when it has no job left on the adapter, so such requests belong to a dead client; the ingress
+shields requests from HTTP disconnects, so without this they kept their farm leases after the phase ended.
 
 Farm holding: `--driver ingress` turns `inference.external_pool_admission_lease` off on its local ingress (the profile
 and bootstrap hashes are unchanged: the key is serialized only when off) and does not wait for a first farm, so
@@ -58,7 +76,8 @@ client environments before any env is built: keys must agree across models (else
   SKYRL_RUN_ID, EXPERIMENT_NAME, TTD_RUN_DIR, TTD_SICK_MARKER), from the spec's `grading_model` (default: first farm
   model), i.e. from the ingress whose client env that model's `client_env` names;
 - dropped: SKYRL_BORROWING_URL, TTD_FROZEN_BASE_URL / ADAPTER_TAR, TINKER_BASE_URL, TTD_M0_BASE_URL,
-  SKYRL_BORROWING_BASE_MODEL, PYTHONPATH (MOMO talks to each adapter's own ingress).
+  SKYRL_BORROWING_BASE_MODEL, PYTHONPATH (MOMO talks to each adapter's own ingress), and systemd's per-unit
+  variables (INVOCATION_ID, JOURNAL_STREAM, SYSTEMD_EXEC_PID, NOTIFY_SOCKET, WATCHDOG_*, LISTEN_*, ...: cli.SYSTEMD_KEYS).
 `out_dir/process-env.json` records the key names (no values), the source file and the ambient keys replaced.
 
 Grading routing (review finding 9, documented, not changed): the grading transport is a process singleton

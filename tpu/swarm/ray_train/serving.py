@@ -338,6 +338,7 @@ class Ingress:
         self.acquire_requests = {}
         self.inflight = set()
         self.inflight_leases = {}
+        self.inflight_generation = set()
         from .generation_jobs import GenerationJobs
         # Acknowledged, polled generation (/skyrl/v1/generation/*); same admission as /v1/completions.
         self.generation_jobs = GenerationJobs()
@@ -980,7 +981,18 @@ class Ingress:
         phase = body.get('phase_id')
         if not isinstance(phase, str) or not phase:
             raise HTTPException(400, 'phase_id is required')
+        cancelled = 0
+        if (not self.config.inference.external_pool_admission_lease
+                and phase == getattr(self.borrower, 'phase', None)):
+            # External driver (local_notrain --driver ingress, tpu.momo): it ends its phase only once it has no job
+            # left on this adapter, so generation still queued or running here belongs to a client that died
+            # (track_operation shields it from the disconnect). Cancel it, so the phase end can hand the farms back.
+            cancelled = await self.cancel_generation('sampling phase ended')
         result = {'ended': await self.borrower.end(phase)}
+        if cancelled:
+            result['generation_cancelled'] = cancelled
+            if hasattr(self.borrower, 'wake'):
+                self.borrower.wake.set()   # release farms whose cancelled groups drained after end()
         if self.scheduler is not None:
             # Step metrics: groups regenerated after a farm failure, and groups dropped after the cap.
             start = self.phase_counters.pop(phase, (0, 0))
@@ -1302,16 +1314,30 @@ class Ingress:
 
         # An HTTP disconnect must not make a still-running engine request
         # disappear from the drain count and allow a lease handoff underneath it.
-        return await self.track_operation(run(), lease_id=lease_id)
+        return await self.track_operation(run(), lease_id=lease_id, generation=method == 'generate')
 
-    async def track_operation(self, operation, lease_id=None):
+    async def cancel_generation(self, reason):
+        """Cancel every generation request queued or running on this ingress (not adapter uploads); their
+        scheduler slots and borrowed-lease counts drain through the requests' own finally blocks."""
+        tasks = [task for task in list(self.inflight_generation) if not task.done()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            emit(self.run / 'inference-events.jsonl', 'generation_cancelled', requests=len(tasks), reason=reason)
+        return len(tasks)
+
+    async def track_operation(self, operation, lease_id=None, generation=False):
         task = asyncio.create_task(operation)
         self.inflight.add(task)
+        if generation:
+            self.inflight_generation.add(task)
         if lease_id is not None:
             self.inflight_leases[task] = lease_id
 
         def done(completed):
             self.inflight.discard(completed)
+            self.inflight_generation.discard(completed)
             self.inflight_leases.pop(completed, None)
             if not completed.cancelled():
                 completed.exception()  # Retrieve errors even if the caller disconnected.

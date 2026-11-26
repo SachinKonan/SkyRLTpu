@@ -46,7 +46,7 @@ def phase_prefix(namespace: str, adapter_name: str) -> str:
 
 
 class IngressSession:
-    def __init__(self, url: str, tar_path: str, *, prefix: str, expected_n: int, linger: float = 30.0,
+    def __init__(self, url: str, tar_path: str, *, prefix: str, expected_n: int, linger: float = 120.0,
                  check_seconds: float | None = None, upload_deadline: float = 1800.0, status_timeout: float = 10.0,
                  retry_delay: float = 5.0):
         self.url = url.rstrip('/')
@@ -106,12 +106,14 @@ class IngressSession:
                 await self._end_stale_phase()
                 self.cycle += 1
                 phase_id = f'{self.prefix}-{self.cycle}'
-                async with sampling_phase(self.url, expected_n=self.expected_n, phase_id=phase_id):
+                async with sampling_phase(self.url, expected_n=self.expected_n, phase_id=phase_id, strict=True):
                     self.phase_id = phase_id
                     self.phases_opened += 1
                     logger.info('phase %s open on %s (%s, %d jobs)', phase_id, self.url, self.lora_name, self.jobs)
                     self._opened.set()
                     lost = await self._watch(phase_id)
+                # Jobs arriving while the phase is being reopened wait for the new one.
+                self._opened.clear()
                 self.phase_id = None
                 logger.info('phase %s %s on %s', phase_id, 'lost, reopening' if lost else 'ended', self.url)
                 if not lost and self.jobs == 0:

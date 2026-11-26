@@ -1,6 +1,7 @@
 """CPU tests for the MOMO block CLI: strict spec validation, --dry-run end to end, --resume after a crash."""
 import asyncio
 import json
+import os
 import random
 from pathlib import Path
 
@@ -45,7 +46,8 @@ def block(tmp_path):
     trees, adapters, models = [], [], {}
     for mi, model in enumerate(('gemma', 'qwen')):
         env = tmp_path / f'{model}-client-env.json'
-        env.write_text(json.dumps({'TTD_ENSEMBLE_MODELS': f'org/{model}:{model}_renderer', 'TTD_ENV': 'science_placement'}))
+        env.write_text(json.dumps({'TTD_ENSEMBLE_MODELS': f'org/{model}:{model}_renderer', 'TTD_ENV': 'science_placement',
+                                   'TTD_EVAL_BACKEND': 'local', 'NUM_CPUS_PER_TASK': '4'}))
         models[model] = {'kind': 'farm', 'slots': 2, 'client_env': str(env)}
         for si in (1, 2):
             tid = f'circuit-{model}-s{si}'
@@ -289,11 +291,42 @@ def test_answer_parsing_must_match_process_env():
 
 def test_model_spec_from_client_env():
     env = {'TTD_ENSEMBLE_MODELS': 'google/gemma-4-31B-it:gemma4,other:x', 'TTD_ENV': 'science_placement',
-           'TTD_ANSWER_ONLY_CODE': '1', 'TTD_ANSWER_MODEL_FAMILY': 'gemma', 'EVAL_TIMEOUT': '900'}
+           'TTD_ANSWER_ONLY_CODE': '1', 'TTD_ANSWER_MODEL_FAMILY': 'gemma', 'EVAL_TIMEOUT': '900',
+           'NUM_CPUS_PER_TASK': '4'}
     ms = cli.model_spec_from_env(env, 'gemma', {'temperature': 0.7})
     assert (ms.model_name, ms.renderer_name, ms.env_class) == ('google/gemma-4-31B-it', 'gemma4', 'PlacementTrainingEnv')
     assert (ms.answer_family, ms.eval_timeout, ms.temperature) == ('gemma', 900, 0.7)
+    # Smoke 2026-11-26: DatasetConfig defaulted to eval_backend 'ray', which science grading refuses.
+    assert (ms.eval_backend, ms.num_cpus_per_task) == ('local', 4)
     assert cli.model_spec_from_env(dict(env, TTD_ANSWER_ONLY_CODE='0'), 'gemma').answer_family == ''
+    for bad in ({'TTD_EVAL_BACKEND': 'ray'}, {'NUM_CPUS_PER_TASK': '1'}):
+        with pytest.raises(cli.SpecError, match='science envs grade'):
+            cli.model_spec_from_env(dict(env, **bad), 'gemma')
+
+
+def test_process_environment_ignores_systemd_unit_variables(tmp_path):
+    spec = {'problem': 'circuit', 'models': {'gemma': {'kind': 'farm'}, 'qwen': {'kind': 'farm'}}}
+    base = {'TTD_ENSEMBLE_MODELS': 'x:y', 'HF_HOME': '/R/hf'}
+    envs = {'gemma': dict(base, INVOCATION_ID='a1', JOURNAL_STREAM='8:1', SYSTEMD_EXEC_PID='11'),
+            'qwen': dict(base, INVOCATION_ID='b2', JOURNAL_STREAM='8:2', SYSTEMD_EXEC_PID='22')}
+    env, _, _ = cli.process_environment(spec, envs)
+    assert env['HF_HOME'] == '/R/hf' and not {'INVOCATION_ID', 'JOURNAL_STREAM', 'SYSTEMD_EXEC_PID'} & set(env)
+
+
+def test_signal_guard_reinstalls_a_replaced_sigterm_handler():
+    import signal
+
+    class Runner:
+        async def run(self):
+            await asyncio.sleep(0.05)
+            signal.signal(signal.SIGTERM, lambda *a: None)    # what ray.init does in the driver
+            await asyncio.sleep(1.5)
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.sleep(5)
+            return {'not': 'reached'}
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(cli.run_until_signal(Runner()))
 
 
 # ---------------------------------------------------------------- example spec

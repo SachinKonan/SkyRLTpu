@@ -20,6 +20,7 @@ def _client_env(model, family, port, **extra):
     """The shape of a real ingress-client-env.json (local_notrain.child_environment of a tvg freeze profile)."""
     run = f'momo-ing-circuit-{model}-s1'
     env = {'TTD_ENSEMBLE_MODELS': f'org/{model}:{model}_renderer:{family}', 'TTD_ENV': 'science_placement',
+           'TTD_EVAL_BACKEND': 'local', 'NUM_CPUS_PER_TASK': '4',
            'TTD_ANSWER_ONLY_CODE': '1', 'TTD_ANSWER_MODEL_FAMILY': family, 'TTD_M0_PHASE1_MAX_TOKENS': '16000',
            'TTD_M0_CONTEXT_WINDOW': '22528', 'TTD_QWEN_TWO_PHASE': '1', 'SCIENCE_PLACEMENT_BACKEND': 'cpu',
            'SKYRL_OPEN_GRADING': '1', 'SKYRL_GRADING_REGISTRY': '/R/farms.json', 'SKYRL_GRADING_LOCAL_SLOTS': '0',
@@ -134,6 +135,9 @@ def test_real_build_applies_the_environment_and_checks_ingresses(block, monkeypa
         Path(a['ingress_ready']).write_text(json.dumps(info))
         instances[info['url']] = info['instance']
     monkeypatch.setattr(cli, '_status', lambda url, timeout=10.0: {'instance': instances[url]})
+    from tpu.momo.backends import FarmExpander
+    prepared = []   # build() builds each model's env class up front (science: ray.init before the signal handlers)
+    monkeypatch.setattr(FarmExpander, 'prepare', lambda self: prepared.append(self.spec.model_name))
     clean_environ['HF_HOME'] = '/ambient'
     clean_environ.pop('TTD_ANSWER_ONLY_CODE', None)
     clean_environ.pop('SKYRL_BORROWING_URL', None)
@@ -144,6 +148,7 @@ def test_real_build_applies_the_environment_and_checks_ingresses(block, monkeypa
     assert pe['grading_model'] == 'gemma' and pe['replaced_ambient'] == ['HF_HOME']
     assert 'secret' not in json.dumps(pe)
     exp = runner.exp['gemma']
+    assert len(prepared) == 2 and exp.spec.eval_backend == 'local'
     assert set(exp.ingress_for) == {'gemma-s1-a12', 'gemma-s2-a12'}
     assert exp.phase_namespace == str(Path(s['out_dir']).resolve())
     # a ready file left by a SIGKILLed runner (its port now answered by a restarted ingress) is refused

@@ -216,9 +216,11 @@ def test_foreign_phase_is_left_alone(ingress, tar):
     s = session(tar)
 
     async def main():
-        async with s.job():
-            await asyncio.sleep(0.1)
-            assert fake.phase == 'other-driver-phase'
+        # A refused begin fails the job (refunded by the runner) instead of running it on an unopened phase.
+        with pytest.raises(RuntimeError, match='not opened'):
+            async with s.job():
+                pass
+        assert fake.phase == 'other-driver-phase'
         await s.aclose()
     asyncio.run(main())
     assert 'other-driver-phase' not in fake.calls('end')

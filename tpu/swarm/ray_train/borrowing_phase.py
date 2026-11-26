@@ -12,9 +12,11 @@ log = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def sampling_phase(url=None, *, bootstrap=False, expected_n=None, metrics=None, phase_id=None):
+async def sampling_phase(url=None, *, bootstrap=False, expected_n=None, metrics=None, phase_id=None, strict=False):
     """begin / heartbeat / end one sampling phase on the ingress at ``url``. ``phase_id`` (default: a fresh
-    uuid) lets an external driver (tpu.momo) recognise and end its own phase after a restart."""
+    uuid) lets an external driver (tpu.momo) recognise and end its own phase after a restart. ``strict``: a
+    failed or refused begin raises (after the matching end) instead of falling back to local engines; a
+    remote-only ingress has none, so an external driver must not run its job on an unopened phase."""
     url = url or os.environ.get('SKYRL_BORROWING_URL', '')
     if not url:
         yield
@@ -43,6 +45,9 @@ async def sampling_phase(url=None, *, bootstrap=False, expected_n=None, metrics=
                     json={'phase_id': phase, 'bootstrap': bootstrap, 'expected_n': expected_n}, timeout=prepare)
                 response.raise_for_status()
             except httpx.HTTPError as exc:
+                if strict:
+                    detail = exc.response.text[:200] if isinstance(exc, httpx.HTTPStatusError) else str(exc)
+                    raise RuntimeError(f'sampling phase {phase} not opened: {type(exc).__name__}: {detail}') from exc
                 log.warning('External inference preparation unavailable (%s); using local engines', type(exc).__name__)
             yield
         finally:
