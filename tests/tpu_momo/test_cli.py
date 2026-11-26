@@ -228,8 +228,11 @@ class HangAfter(Expander):
         return await self.inner.expand(adapter, parents, children)
 
 
-@pytest.mark.parametrize('hang_at,stall_first', [(2, False), (8, False), (10, False), (9, True)])
-def test_resume_after_crash_finishes_exact_budget(block, hang_at, stall_first):
+@pytest.mark.parametrize('hang_at,stall_first,kill', [(2, False, True), (8, False, True), (10, False, True),
+                                                      (9, True, True), (8, False, False), (9, True, False)])
+def test_resume_after_crash_finishes_exact_budget(block, hang_at, stall_first, kill):
+    """kill: the process dies (SIGKILL; no final checkpoint). Otherwise it is stopped (SIGTERM -> run() cancelled),
+    which writes a final checkpoint holding every finished job."""
     spec, write = block
     out = Path(spec['out_dir'])
     b = spec['budget']
@@ -242,13 +245,15 @@ def test_resume_after_crash_finishes_exact_budget(block, hang_at, stall_first):
             runner.exp[m] = HangAfter(runner.exp[m], state, hang_at, stall_first)
         task = asyncio.create_task(runner.run())
         await asyncio.wait_for(state['hung'].wait(), 10)
+        if kill:
+            runner.checkpoint = lambda *a, **k: None       # a killed process writes nothing more
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
     asyncio.run(crash())
     done_before = hang_at - 1 - stall_first
     assert len(_rows(out)) == done_before
-    saved = (done_before // spec['checkpoint_every']) * spec['checkpoint_every']
+    saved = (done_before // spec['checkpoint_every']) * spec['checkpoint_every'] if kill else done_before
     if saved:
         assert json.loads((out / 'checkpoint.json').read_text())['jobs_done'] == saved
     else:
@@ -300,3 +305,55 @@ def test_example_circuit_block1_static():
     if not all(Path(t['path']).is_file() for t in spec['trees']):
         pytest.skip('tvg tree snapshots not on this host')
     assert cli.main([str(EXAMPLE), '--validate-only', '--static']) == 0
+
+
+def test_sigterm_writes_a_checkpoint_and_resume_finishes(block, monkeypatch):
+    import os
+    import signal
+    import threading
+    import time
+    spec, write = block
+    out = Path(spec['out_dir'])
+    path = write()
+    real_build, holder = cli.build, {}
+
+    def slow_build(*a, **k):
+        runner, cfg = real_build(*a, **k)
+        for e in runner.exp.values():
+            e.delay = 0.05
+        holder['runner'] = runner
+        return runner, cfg
+    monkeypatch.setattr(cli, 'build', slow_build)
+
+    def killer():
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            r = holder.get('runner')
+            if r is not None and r.jobs_done >= 2:
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+            time.sleep(0.005)
+    t = threading.Thread(target=killer, daemon=True)
+    t.start()
+    assert cli.main([path, '--dry-run']) == 143
+    t.join(5)
+    done = holder['runner'].jobs_done
+    assert 2 <= done < spec['budget']['jobs']
+    ck = json.loads((out / 'checkpoint.json').read_text())
+    assert ck['jobs_done'] == done == len(_rows(out))          # nothing finished is lost, no orphan rows
+    assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL   # handler removed again
+    monkeypatch.setattr(cli, 'build', real_build)
+    assert cli.main([path, '--dry-run', '--resume']) == 0
+    assert len(_rows(out)) == spec['budget']['jobs'] and not (out / 'jobs.orphaned.jsonl').exists()
+
+
+def test_failure_handling_keys(block):
+    spec, write = block
+    s = _copy(spec)
+    s.update(job_timeout_seconds=600, failure_backoff_seconds=5, max_identical_failures=3)
+    runner, cfg = cli.build(cli.load_spec(write(s)), dry_run=True)
+    assert (cfg.job_timeout, cfg.backoff_base, cfg.max_identical_failures) == (600.0, 5.0, 3)
+    assert cli.build(cli.load_spec(write(dict(_copy(spec), job_timeout_seconds=0), 'b.json')), dry_run=True)[1].job_timeout is None
+    for key, bad in (('job_timeout_seconds', -1), ('failure_backoff_seconds', 'x'), ('max_identical_failures', 0)):
+        with pytest.raises(cli.SpecError, match=key):
+            cli.load_spec(write(dict(_copy(spec), **{key: bad}), 'c.json'))

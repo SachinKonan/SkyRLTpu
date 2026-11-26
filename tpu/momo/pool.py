@@ -169,6 +169,15 @@ class Pool:
                 self.pending.pop(i, None)
 
     # ------------------------------------------------------------------ update
+    def check_results(self, results: list[ParentResult], parent_ids: list[str]) -> None:
+        """Raise (before anything is mutated) unless `results` holds one entry per job parent, all in the pool."""
+        got = [pr.parent_id for pr in results]
+        if sorted(got) != sorted(parent_ids):
+            raise ValueError(f'results for parents {got} do not match the job parents {parent_ids}')
+        missing = [i for i in got if i not in self.by_id]
+        if missing:
+            raise ValueError(f'results for parents not in the pool: {missing}')
+
     def commit(self, results: list[ParentResult], writer_model: str, job_id: str = '') -> list[dict]:
         """Apply one job's graded children (PUCTSampler.update_states semantics per parent).
         Returns the new states added to the pool."""

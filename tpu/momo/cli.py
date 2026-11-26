@@ -10,6 +10,9 @@ Block spec (JSON; unknown keys are rejected):
   "thompson_K": 20, "seed": 0,                 # prior strength; selector RNG seed
   "eps": 0.0,                                  # win margin on the tree value scale (circuit: grading noise)
   "max_outstanding": 16, "checkpoint_every": 4, "max_failures": 50,
+  "job_timeout_seconds": 10800,                # one job; a hung job is cancelled and refunded (0 = no limit)
+  "failure_backoff_seconds": 30,               # a model's wait after a failure, doubling per further failure (max 30 min)
+  "max_identical_failures": 8,                 # stop after this many consecutive identical failures of one model
   "trees":    [{"tree_id": "circuit-gemma-s1", "owner": "gemma", "path": ".../puct_sampler_step_000012.json"}],
   "models": {                                  # one entry per model tag used by adapters
      "gemma":    {"kind": "farm", "slots": 4, "client_env": ".../ingress-client-env.json", "overrides": {}},
@@ -41,6 +44,7 @@ import json
 import logging
 import os
 import random
+import signal
 import sys
 import time
 from pathlib import Path
@@ -52,7 +56,8 @@ from .select import Adapter, ThompsonSelector
 logger = logging.getLogger('tpu.momo.cli')
 
 TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'thompson_K', 'seed', 'eps', 'max_outstanding',
-            'checkpoint_every', 'max_failures', 'trees', 'models', 'adapters'}
+            'checkpoint_every', 'max_failures', 'job_timeout_seconds', 'failure_backoff_seconds',
+            'max_identical_failures', 'trees', 'models', 'adapters'}
 REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters'}
 BUDGET_KEYS = {'jobs', 'parents_per_job', 'children'}
 TREE_KEYS = {'tree_id', 'owner', 'path'}
@@ -110,9 +115,12 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
             raise SpecError(f'{k}: expected a non-empty list')
     if not isinstance(spec['models'], dict) or not spec['models']:
         raise SpecError('models: expected a non-empty object')
-    for k in ('pending_cap', 'max_outstanding', 'checkpoint_every', 'max_failures'):
+    for k in ('pending_cap', 'max_outstanding', 'checkpoint_every', 'max_failures', 'max_identical_failures'):
         if k in spec and not _pos_int(spec[k]):
             raise SpecError(f'{k} must be a positive integer')
+    for k in ('job_timeout_seconds', 'failure_backoff_seconds'):
+        if k in spec and (isinstance(spec[k], bool) or not isinstance(spec[k], (int, float)) or spec[k] < 0):
+            raise SpecError(f'{k} must be a non-negative number')
     ids, owners = set(), set()
     for i, t in enumerate(spec['trees']):
         _check_keys(t, TREE_KEYS, TREE_KEYS, f'trees[{i}]')
@@ -276,7 +284,9 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
     cfg = RunConfig(budget_programs=b['jobs'] * ppj * ch, parents_per_job=ppj, children=ch, eps=float(spec.get('eps', 0.0)),
                     max_outstanding=int(spec.get('max_outstanding', 16)), max_failures=int(spec.get('max_failures', 50)),
                     checkpoint_every=int(spec.get('checkpoint_every', 4)), checkpoint_path=str(out / 'checkpoint.json'),
-                    log_path=str(out / 'jobs.jsonl'))
+                    log_path=str(out / 'jobs.jsonl'), job_timeout=float(spec.get('job_timeout_seconds', 3 * 3600)) or None,
+                    backoff_base=float(spec.get('failure_backoff_seconds', 30)),
+                    max_identical_failures=int(spec.get('max_identical_failures', 8)))
     adapters = []
     for a in spec['adapters']:
         kind = spec['models'][a['model']]['kind']
@@ -318,6 +328,21 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
     return runner, cfg
 
 
+async def run_until_signal(runner: MomoRunner) -> dict:
+    """runner.run(), cancelled on SIGTERM / SIGINT: in-flight jobs are cancelled (refunded) and run() writes its
+    final checkpoint before the CancelledError reaches main()."""
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    sigs = (signal.SIGTERM, signal.SIGINT)
+    for sig in sigs:
+        loop.add_signal_handler(sig, task.cancel)
+    try:
+        return await runner.run()
+    finally:
+        for sig in sigs:
+            loop.remove_signal_handler(sig)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('spec')
@@ -341,7 +366,12 @@ def main(argv=None) -> int:
         return 0
     runner, cfg = build(spec, dry_run=args.dry_run, resume=args.resume)
     t0 = time.time()
-    summary = asyncio.run(runner.run())
+    try:
+        summary = asyncio.run(run_until_signal(runner))
+    except asyncio.CancelledError:
+        logger.warning('stopped by signal after %d jobs; checkpoint written to %s (continue with --resume)',
+                       runner.jobs_done, cfg.checkpoint_path)
+        return 143
     out = Path(spec['out_dir'])
     atomic_write_json(str(out / 'pool_final.json'), runner.pool.to_dict())
     summary.update(block=spec.get('block'), problem=spec['problem'], dry_run=args.dry_run,

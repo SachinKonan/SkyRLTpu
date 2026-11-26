@@ -96,7 +96,7 @@ def build(pool_sources, budget, p_win=None, cap=1, seed=0, ckpt=None, fail_every
     p_win = p_win or {'gemma': 0.5, 'qwen': 0.1}
     exps = {m: FakeExpander(ref, p_win, checks, seed=seed + k, fail_every=fail_every) for k, m in enumerate(('gemma', 'qwen'))}
     cfg = RunConfig(budget_programs=budget, parents_per_job=8, children=32, max_outstanding=max_out,
-                    checkpoint_path=ckpt, checkpoint_every=1)
+                    checkpoint_path=ckpt, checkpoint_every=1, backoff_base=0.0)
     sel = ThompsonSelector(adapters(), K=20, seed=seed)
     return MomoRunner(pool, sel, exps, {'gemma': 3, 'qwen': 3}, cfg), checks, ref
 
@@ -194,7 +194,110 @@ def test_resume_from_checkpoint(pool_sources, tmp_path):
     assert out['completed_programs'] == 20 * 256
 
 
-REAL = '/scratch/gpfs/ZHUANGL/sk7524/rq4-local/rebut/analysis/train_gap/why/data/raw/'
+class Scripted(Expander):
+    """Per call: 'hang' (never returns), 'fail' (raises after a short sleep), 'bad' (results for a wrong parent),
+    anything else -> delegate to `inner`."""
+    def __init__(self, inner, script, err='farm hiccup', sleep=0.05):
+        self.inner, self.script, self.err, self.sleep, self.calls = inner, list(script), err, sleep, 0
+
+    async def expand(self, adapter, parents, children):
+        self.calls += 1
+        what = self.script.pop(0) if self.script else 'ok'
+        if what == 'hang':
+            await asyncio.Event().wait()
+        if what == 'fail':
+            await asyncio.sleep(self.sleep)
+            raise RuntimeError(self.err)
+        out = await self.inner.expand(adapter, parents, children)
+        if what == 'bad':
+            out[0] = ParentResult('not-a-parent', out[0].children)
+        return out
+
+
+def test_hung_job_times_out_is_refunded_and_releases_its_parents(pool_sources):
+    budget = 6 * 256
+    r, _, _ = build(pool_sources, budget)
+    r.cfg.job_timeout = 0.2
+    for m in r.exp:
+        r.exp[m] = Scripted(r.exp[m], ['hang'])
+    out = asyncio.run(asyncio.wait_for(r.run(), 20))
+    assert out['completed_programs'] == budget
+    assert out['failed_jobs'] == sum(1 for e in r.exp.values() if e.calls) >= 1      # first job of each model hangs
+    assert r.pool.pending == {} and r.charged == budget and r.outstanding == 0
+
+
+def test_results_for_wrong_parents_are_refunded_without_touching_the_pool(pool_sources):
+    budget = 4 * 256
+    r, _, _ = build(pool_sources, budget)
+    for m in r.exp:
+        r.exp[m] = Scripted(r.exp[m], ['bad'])
+    out = asyncio.run(r.run())
+    assert out['completed_programs'] == budget and out['failed_jobs'] == sum(1 for e in r.exp.values() if e.calls)
+    assert not any(s['id'].startswith('not-a') or ':not-a-p' in s['id'] for s in r.pool.states)
+
+
+def test_identical_failures_back_off_and_stop_with_a_clear_error(pool_sources):
+    r, _, _ = build(pool_sources, 40 * 256, max_out=4)
+    r.slots = {'gemma': 4}
+    r.exp = {'gemma': Scripted(None, ['fail'] * 1000, err='ingress refused adapter frozen-1234 on port 31800')}
+    r.sel.adapters = [a for a in r.sel.adapters if a.model == 'gemma']
+    r.cfg.backoff_base, r.cfg.max_identical_failures, r.cfg.max_failures = 0.05, 3, 1000
+    starts = []
+    real = r.exp['gemma'].expand
+
+    async def expand(*a):
+        starts.append(asyncio.get_running_loop().time())
+        return await real(*a)
+    r.exp['gemma'].expand = expand
+    with pytest.raises(RuntimeError, match=r'model gemma: 3 consecutive identical failures.*ingress refused adapter'):
+        asyncio.run(asyncio.wait_for(r.run(), 20))
+    # 4 slots fail together (a burst counts once): 3 rounds of 4, separated by 0.05 s then 0.1 s of backoff
+    assert r.failures == 12 and r.charged == 0 and r.pool.pending == {}
+    rounds = [starts[0], starts[4], starts[8]]
+    assert rounds[1] - rounds[0] >= 0.05 + 0.05 and rounds[2] - rounds[1] >= 0.05 + 0.1
+
+
+def test_bookkeeping_failure_after_commit_stops_without_refund(pool_sources, tmp_path):
+    r, _, _ = build(pool_sources, 4 * 256, ckpt=str(tmp_path / 'ck.json'))
+    r.cfg.log_path = str(tmp_path)             # a directory: the jobs.jsonl append fails after the commit
+    with pytest.raises(RuntimeError, match='committed but bookkeeping failed'):
+        asyncio.run(r.run())
+    assert r.failures == 0 and r.completed_programs == 256 and r.jobs_done == 1
+    saved = json.load(open(tmp_path / 'ck.json'))       # final checkpoint holds the committed job
+    assert saved['jobs_done'] == 1 and saved['completed_programs'] == 256
+
+
+def test_cancel_writes_a_final_checkpoint_with_every_finished_job(pool_sources, tmp_path):
+    ck = str(tmp_path / 'ck.json')
+    r, _, _ = build(pool_sources, 40 * 256, ckpt=ck)
+    r.cfg.checkpoint_every = 1000
+
+    async def main():
+        task = asyncio.create_task(r.run())
+        while r.jobs_done < 3:
+            await asyncio.sleep(0.005)
+        task.cancel()                          # what the CLI's SIGTERM handler does
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    asyncio.run(main())
+    saved = json.load(open(ck))
+    assert saved['jobs_done'] == r.jobs_done >= 3 and saved['completed_programs'] == r.completed_programs
+    assert r.pool.pending == {}
+
+
+def test_resume_restores_the_selector_rng(pool_sources, tmp_path):
+    ck = str(tmp_path / 'ck.json')
+    r, _, _ = build(pool_sources, 6 * 256, ckpt=ck, seed=5)
+    asyncio.run(r.run())
+    state = r.sel.rng.getstate()
+    sel = ThompsonSelector(adapters(), K=20, seed=5)             # same seed: would restart the stream
+    r2 = MomoRunner.resume(ck, sel, r.exp, {'gemma': 1, 'qwen': 1}, RunConfig(budget_programs=6 * 256))
+    assert r2.sel.rng.getstate() == state
+    nxt = [r.sel.choose(['gemma'] * 8).name for _ in range(20)]
+    assert [sel.choose(['gemma'] * 8).name for _ in range(20)] == nxt
+
+
+REAL ='/scratch/gpfs/ZHUANGL/sk7524/rq4-local/rebut/analysis/train_gap/why/data/raw/'
 
 
 @pytest.mark.skipif(not os.path.isdir(REAL), reason='real snapshots not available')

@@ -5,18 +5,20 @@ dispatch (whenever outstanding work < max_outstanding and budget is left):
     adapter = thompson(parent writers)  # hierarchical Thompson over all adapters
     reserve parents; charge budget (len(parents) x children programs); put the job on adapter.model's queue
 worker (one per slot of each model):
-    job -> expander[model].expand(adapter, parents, children) -> graded children
-    pool.commit, Thompson records (win = best valid child beats parent by > eps)
-    failure: refund the budget, release the parents, retry later (bounded)
+    wait out the model's failure backoff, then
+    job -> expander[model].expand(adapter, parents, children) within job_timeout -> graded children
+    pool.commit, Thompson records (win = best valid child beats parent by > eps), jobs.jsonl row
+    failure (exception or timeout, nothing committed): refund the budget, back off the model, retry later (bounded)
     always: release the parents' pending marks
-checkpoint (pool + records + counters) every `checkpoint_every` completed jobs; resume refunds whatever was in flight.
+checkpoint (pool + records + counters + selector RNG) every `checkpoint_every` completed jobs and whenever run()
+exits (finished, fatal error, cancellation / SIGTERM); resume refunds whatever was in flight.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import os
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -53,6 +55,24 @@ class RunConfig:
     checkpoint_every: int = 4
     checkpoint_path: str | None = None
     log_path: str | None = None          # jsonl, one row per finished job
+    job_timeout: float | None = 3 * 3600.0   # one job (generate + grade); a hung job is cancelled and refunded
+    backoff_base: float = 30.0           # a model's first wait after a failure; doubles per further failure
+    backoff_max: float = 1800.0
+    max_identical_failures: int = 8      # consecutive identical failures of one model (a burst counts once) -> abort
+
+
+def error_signature(exc: BaseException) -> str:
+    """Type + message with digits blanked (ports, ids, counts), so 'the same error' survives incidental numbers."""
+    return f'{type(exc).__name__}: {re.sub(r"[0-9]+", "#", str(exc))[:200]}'
+
+
+async def _expand_within(coro, timeout: float | None):
+    if not timeout:
+        return await coro
+    try:
+        return await asyncio.wait_for(coro, timeout)
+    except asyncio.TimeoutError:
+        raise TimeoutError(f'job exceeded job_timeout {timeout:.0f} s and was cancelled') from None
 
 
 class MomoRunner:
@@ -72,6 +92,12 @@ class MomoRunner:
         self.changed = asyncio.Event()
         self._seq = jobs_done
         self.max_pending_seen = 0
+        # Per-model failure backoff. Jobs already in flight when a failure happens that fail too (a burst: ingress
+        # down, farm lost) count once toward the streak and the identical-error stop.
+        self.backoff_until = {m: 0.0 for m in expanders}
+        self.fail_streak = {m: 0 for m in expanders}
+        self.last_fail_at = {m: float('-inf') for m in expanders}
+        self.same_error = {m: ('', 0) for m in expanders}
 
     # ------------------------------------------------------------------ dispatch
     def _remaining(self) -> int:
@@ -119,20 +145,55 @@ class MomoRunner:
                 return
             ids = [p['id'] for p in job.parents]
             try:
-                results = await self.exp[model].expand(job.adapter, job.parents, self.cfg.children)
-                self._finish(job, results)
-            except Exception as exc:       # generation/grading infrastructure failure: refund; a new job re-selects
-                logger.warning('job %s (%s) failed: %s', job.job_id, job.adapter.name, exc)
-                self.charged -= job.programs
-                self.failures += 1
-                if self.failures > self.cfg.max_failures:
-                    self.fatal = RuntimeError(f'{self.failures} failed jobs; last: {exc!r}')
+                wait = self.backoff_until[model] - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                started = time.monotonic()
+                try:
+                    results = await _expand_within(self.exp[model].expand(job.adapter, job.parents, self.cfg.children),
+                                                   self.cfg.job_timeout)
+                    self.pool.check_results(results, ids)      # nothing is mutated before this passes
+                except Exception as exc:   # generation/grading failure, timeout or bad results: refund, re-select later
+                    self._failed(job, model, exc, started)
+                    continue
+                try:
+                    self._finish(job, results)
+                except Exception as exc:
+                    # Already committed to the pool: never refund (the programs were spent and are in the pool).
+                    logger.exception('job %s: results committed but bookkeeping failed', job.job_id)
+                    self.fatal = RuntimeError(f'job {job.job_id}: results committed but bookkeeping failed: {exc!r}')
+                    continue
+                self.fail_streak[model], self.same_error[model] = 0, ('', 0)
             finally:
                 self.pool.release(ids)
                 self.outstanding -= 1
                 self.changed.set()
 
+    def _failed(self, job: Job, model: str, exc: Exception, started: float):
+        self.charged -= job.programs
+        self.failures += 1
+        now = time.monotonic()
+        sig = error_signature(exc)
+        if started > self.last_fail_at[model]:
+            # A fresh attempt (started after the model's last failure), not another job of the same burst.
+            self.fail_streak[model] += 1
+            last, same = self.same_error[model]
+            self.same_error[model] = (sig, same + 1 if sig == last else 1)
+            delay = min(self.cfg.backoff_max, self.cfg.backoff_base * 2 ** (self.fail_streak[model] - 1))
+            self.backoff_until[model] = max(self.backoff_until[model], now + delay)
+        self.last_fail_at[model] = now
+        same = self.same_error[model][1]
+        logger.warning('job %s (%s) failed: %s; %s backs off %.0f s (streak %d, same error x%d)', job.job_id,
+                       job.adapter.name, sig, model, max(0.0, self.backoff_until[model] - now),
+                       self.fail_streak[model], same)
+        if self.failures > self.cfg.max_failures:
+            self.fatal = RuntimeError(f'{self.failures} failed jobs (max_failures {self.cfg.max_failures}); last: {sig}')
+        elif same >= self.cfg.max_identical_failures:
+            self.fatal = RuntimeError(f'model {model}: {same} consecutive identical failures, stopping: {sig}')
+
     def _finish(self, job: Job, results: list[ParentResult]):
+        """Commit one job. The results passed Pool.check_results; if anything below raises, the caller stops the run
+        without a refund, so the pool and the budget never disagree."""
         model = job.adapter.model
         added = self.pool.commit(results, writer_model=model, job_id=job.job_id)
         wins = 0
@@ -160,17 +221,22 @@ class MomoRunner:
         if not path:
             return
         pool = self.pool.to_dict()
+        version, internal, gauss = self.sel.rng.getstate()
         atomic_write_json(path, dict(pool=pool, records=self.sel.to_dict(), completed_programs=self.completed_programs,
                                      jobs_done=self.jobs_done, failed_jobs=self.failures, dispatched_seq=self._seq,
-                                     budget_programs=self.cfg.budget_programs, saved_unix=time.time()))
+                                     budget_programs=self.cfg.budget_programs, saved_unix=time.time(),
+                                     selector_rng=[version, list(internal), gauss]))
 
     @classmethod
     def resume(cls, path: str, selector: ThompsonSelector, expanders, slots, cfg: RunConfig) -> 'MomoRunner':
         """Restart from a checkpoint: jobs in flight at the crash are not in it, so their budget is simply not
-        charged (refunded) and their parents carry no pending mark."""
+        charged (refunded) and their parents carry no pending mark. The selector RNG continues where it stopped."""
         d = json.load(open(path))
         pool = Pool.from_dict(d['pool'])
         selector.load(d['records'])
+        if d.get('selector_rng'):
+            version, internal, gauss = d['selector_rng']
+            selector.rng.setstate((version, tuple(internal), gauss))
         r = cls(pool, selector, expanders, slots, cfg, completed_programs=d['completed_programs'], jobs_done=d['jobs_done'])
         r.failures = d.get('failed_jobs', 0)
         # Job ids continue after every id dispatched before the checkpoint (jobs finish out of order, so jobs_done
@@ -180,17 +246,26 @@ class MomoRunner:
 
     # ------------------------------------------------------------------ main
     async def run(self) -> dict:
+        """Run to the budget. However it ends (done, fatal error, cancelled on SIGTERM), unfinished jobs are cancelled
+        (refunded: they are not in the checkpoint) and a final checkpoint is written."""
         workers = [asyncio.create_task(self._worker(m)) for m, n in self.slots.items() if m in self.exp for _ in range(n)]
         try:
             await self._dispatcher()
-        finally:
             for m, n in self.slots.items():
                 if m in self.exp:
                     for _ in range(n):
                         self.queues[m].put_nowait(None)
-        await asyncio.gather(*workers)
-        if self.cfg.checkpoint_path:
-            self.checkpoint()
+            await asyncio.gather(*workers)
+        finally:
+            for w in workers:
+                if not w.done():
+                    w.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            if self.cfg.checkpoint_path:
+                try:
+                    self.checkpoint()
+                except Exception:
+                    logger.exception('final checkpoint failed')
         best = self.pool.best()
         return dict(best_value=self.pool._value(best), best_id=best['id'], best_writer=self.pool.writer.get(best['id']),
                     completed_programs=self.completed_programs, failed_jobs=self.failures,
