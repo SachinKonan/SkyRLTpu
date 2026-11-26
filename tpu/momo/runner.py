@@ -161,7 +161,7 @@ class MomoRunner:
             return
         pool = self.pool.to_dict()
         atomic_write_json(path, dict(pool=pool, records=self.sel.to_dict(), completed_programs=self.completed_programs,
-                                     jobs_done=self.jobs_done, failed_jobs=self.failures,
+                                     jobs_done=self.jobs_done, failed_jobs=self.failures, dispatched_seq=self._seq,
                                      budget_programs=self.cfg.budget_programs, saved_unix=time.time()))
 
     @classmethod
@@ -173,6 +173,9 @@ class MomoRunner:
         selector.load(d['records'])
         r = cls(pool, selector, expanders, slots, cfg, completed_programs=d['completed_programs'], jobs_done=d['jobs_done'])
         r.failures = d.get('failed_jobs', 0)
+        # Job ids continue after every id dispatched before the checkpoint (jobs finish out of order, so jobs_done
+        # can be below an id already committed to the pool).
+        r._seq = max(r._seq, int(d.get('dispatched_seq', 0)))
         return r
 
     # ------------------------------------------------------------------ main

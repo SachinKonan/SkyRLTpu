@@ -1,0 +1,53 @@
+{
+  "block": "circuit-b1",
+  "problem": "circuit",
+  "out_dir": "/home/gcpuser/.cache/tvg-gen/momo/circuit-b1",
+  "budget": {"jobs": 78, "parents_per_job": 8, "children": 32},
+  "pending_cap": 1,
+  "thompson_K": 20,
+  "seed": 0,
+  "eps": 0.0,
+  "max_outstanding": 8,
+  "checkpoint_every": 4,
+  "max_failures": 50,
+  "trees": [
+    {"tree_id": "circuit-gemma-s1", "owner": "gemma",
+     "path": "/scratch/gpfs/ZHUANGL/sk7524/rq4-local/rebut/analysis/train_gap/why/data/raw/tvg-circuit-gemma-train-s1/puct_sampler_step_000012.json"},
+    {"tree_id": "circuit-gemma-s2", "owner": "gemma",
+     "path": "/scratch/gpfs/ZHUANGL/sk7524/rq4-local/rebut/analysis/train_gap/why/data/raw/tvg-circuit-gemma-train-s2/puct_sampler_step_000012.json"},
+    {"tree_id": "circuit-gemma-s5", "owner": "gemma",
+     "path": "/scratch/gpfs/ZHUANGL/sk7524/rq4-local/rebut/analysis/train_gap/why/data/raw/tvg-circuit-gemma-train-s5/puct_sampler_step_000012.json"},
+    {"tree_id": "circuit-qwen35-s1", "owner": "qwen",
+     "path": "/scratch/gpfs/ZHUANGL/sk7524/rq4-local/rebut/analysis/train_gap/why/data/raw/tvg-circuit-qwen35-train-s1/puct_sampler_step_000012.json"},
+    {"tree_id": "circuit-qwen35-s2", "owner": "qwen",
+     "path": "/scratch/gpfs/ZHUANGL/sk7524/rq4-local/rebut/analysis/train_gap/why/data/raw/tvg-circuit-qwen35-train-s2/puct_sampler_step_000012.json"},
+    {"tree_id": "circuit-qwen35-s5", "owner": "qwen",
+     "path": "/scratch/gpfs/ZHUANGL/sk7524/rq4-local/rebut/analysis/train_gap/why/data/raw/tvg-circuit-qwen35-train-s5/puct_sampler_step_000012.json"}
+  ],
+  "models": {
+    "gemma": {"kind": "farm", "slots": 4,
+              "client_env": "/home/gcpuser/.cache/tvg-gen/runs/momo-circuit-b1-gemma-s1/runs/momo-circuit-b1-gemma-s1/ingress-client-env.json"},
+    "qwen": {"kind": "farm", "slots": 4,
+             "client_env": "/home/gcpuser/.cache/tvg-gen/runs/momo-circuit-b1-qwen35-s1/runs/momo-circuit-b1-qwen35-s1/ingress-client-env.json"}
+  },
+  "adapters": [
+    {"name": "circuit-gemma-s1-a12", "model": "gemma",
+     "tar": "/scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/freeze/adapters/circuit-gemma-s1-a12.tar",
+     "ingress_ready": "/home/gcpuser/.cache/tvg-gen/runs/momo-circuit-b1-gemma-s1/runs/momo-circuit-b1-gemma-s1/ingress-ready.json"},
+    {"name": "circuit-gemma-s2-a12", "model": "gemma",
+     "tar": "/scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/freeze/adapters/circuit-gemma-s2-a12.tar",
+     "ingress_ready": "/home/gcpuser/.cache/tvg-gen/runs/momo-circuit-b1-gemma-s2/runs/momo-circuit-b1-gemma-s2/ingress-ready.json"},
+    {"name": "circuit-gemma-s5-a12", "model": "gemma",
+     "tar": "/scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/xadapter/adapters/circuit-gemma-s5-a12.tar",
+     "ingress_ready": "/home/gcpuser/.cache/tvg-gen/runs/momo-circuit-b1-gemma-s5/runs/momo-circuit-b1-gemma-s5/ingress-ready.json"},
+    {"name": "circuit-qwen35-s1-a12", "model": "qwen",
+     "tar": "/scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/freeze/adapters/circuit-qwen35-s1-a12.tar",
+     "ingress_ready": "/home/gcpuser/.cache/tvg-gen/runs/momo-circuit-b1-qwen35-s1/runs/momo-circuit-b1-qwen35-s1/ingress-ready.json"},
+    {"name": "circuit-qwen35-s2-a12", "model": "qwen",
+     "tar": "/scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/freeze/adapters/circuit-qwen35-s2-a12.tar",
+     "ingress_ready": "/home/gcpuser/.cache/tvg-gen/runs/momo-circuit-b1-qwen35-s2/runs/momo-circuit-b1-qwen35-s2/ingress-ready.json"},
+    {"name": "circuit-qwen35-s5-a12", "model": "qwen",
+     "tar": "/scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/xadapter/adapters/circuit-qwen35-s5-a12.tar",
+     "ingress_ready": "/home/gcpuser/.cache/tvg-gen/runs/momo-circuit-b1-qwen35-s5/runs/momo-circuit-b1-qwen35-s5/ingress-ready.json"}
+  ]
+}

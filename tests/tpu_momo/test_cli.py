@@ -1,0 +1,282 @@
+"""CPU tests for the MOMO block CLI: strict spec validation, --dry-run end to end, --resume after a crash."""
+import asyncio
+import json
+import random
+from pathlib import Path
+
+import pytest
+
+from tpu.momo import cli
+from tpu.momo.runner import Expander
+
+EXAMPLE = Path(__file__).resolve().parents[2] / 'examples' / 'momo' / 'circuit_block1.json'
+
+
+def make_snapshot(path, tree_id, origin, *, n_roots=3, width=4, depth=2, base=0.5, seed=0):
+    """A puct_sampler_step_000012.json-shaped snapshot: roots (origin None, as the real initial states) plus
+    `depth` generations of `width` children per state, written by `origin`."""
+    rng = random.Random(seed)
+    roots = [dict(id=f'{tree_id}-r{i}', code='', value=0.0, parents=[], parent_values=[], timestep=-1, origin=None,
+                  construction=None, observation='', type='State') for i in range(n_roots)]
+    states, n, m, frontier, k = list(roots), {}, {}, list(roots), 0
+    for t in range(depth):
+        nxt = []
+        for p in frontier:
+            for _ in range(width):
+                k += 1
+                v = base + 0.01 * t + 0.01 * rng.random()
+                s = dict(id=f'{tree_id}-s{k}', code=f'# {tree_id} program {k}', value=v,
+                         parents=[{'id': p['id'], 'timestep': p['timestep']}] + list(p['parents']),
+                         parent_values=[p['value']] + list(p['parent_values']), timestep=t, origin=origin,
+                         construction=None, observation='', type='State')
+                states.append(s)
+                nxt.append(s)
+                n[p['id']] = n.get(p['id'], 0) + 1
+                m[p['id']] = max(m.get(p['id'], v), v)
+        frontier = nxt
+    path.write_text(json.dumps(dict(step=12, states=states, initial_states=roots, puct_n=n, puct_m=m,
+                                    puct_T=sum(n.values()))))
+    return str(path)
+
+
+@pytest.fixture
+def block(tmp_path):
+    """2 models x 2 trees, 1 adapter tar + 1 ingress ready file per (model, seed); returns (spec dict, writer)."""
+    trees, adapters, models = [], [], {}
+    for mi, model in enumerate(('gemma', 'qwen')):
+        env = tmp_path / f'{model}-client-env.json'
+        env.write_text(json.dumps({'TTD_ENSEMBLE_MODELS': f'org/{model}:{model}_renderer', 'TTD_ENV': 'science_placement'}))
+        models[model] = {'kind': 'farm', 'slots': 2, 'client_env': str(env)}
+        for si in (1, 2):
+            tid = f'circuit-{model}-s{si}'
+            trees.append({'tree_id': tid, 'owner': model,
+                          'path': make_snapshot(tmp_path / f'{tid}.json', tid, model, base=0.5 + 0.02 * mi, seed=si)})
+            tar = tmp_path / f'{model}-s{si}-a12.tar'
+            tar.write_bytes(b'adapter')
+            ready = tmp_path / f'{model}-s{si}-ingress-ready.json'
+            ready.write_text(json.dumps({'url': f'http://127.0.0.1:{8000 + 10 * mi + si}'}))
+            adapters.append({'name': f'{model}-s{si}-a12', 'model': model, 'tar': str(tar), 'ingress_ready': str(ready)})
+    spec = {'block': 'test-b1', 'problem': 'circuit', 'out_dir': str(tmp_path / 'out'),
+            'budget': {'jobs': 12, 'parents_per_job': 8, 'children': 4}, 'pending_cap': 1, 'thompson_K': 20,
+            'seed': 3, 'eps': 0.0, 'max_outstanding': 2, 'checkpoint_every': 3, 'max_failures': 5,
+            'trees': trees, 'models': models, 'adapters': adapters}
+
+    def write(s=None, name='spec.json'):
+        p = tmp_path / name
+        p.write_text(json.dumps(s if s is not None else spec))
+        return str(p)
+    return spec, write
+
+
+def _copy(spec):
+    return json.loads(json.dumps(spec))
+
+
+# ---------------------------------------------------------------- (a) strict validation
+
+def test_valid_spec_loads(block):
+    spec, write = block
+    assert cli.load_spec(write())['problem'] == 'circuit'
+    assert cli.main([write(), '--validate-only']) == 0
+
+
+@pytest.mark.parametrize('where', ['top', 'budget', 'tree', 'model', 'adapter'])
+def test_unknown_key_rejected(block, where):
+    spec, write = block
+    s = _copy(spec)
+    {'top': s, 'budget': s['budget'], 'tree': s['trees'][0], 'model': s['models']['gemma'],
+     'adapter': s['adapters'][0]}[where]['typo_key'] = 1
+    with pytest.raises(cli.SpecError, match='unknown keys'):
+        cli.load_spec(write(s))
+
+
+def test_missing_files_rejected(block, tmp_path):
+    spec, write = block
+    s = _copy(spec)
+    s['trees'][1]['path'] = str(tmp_path / 'nope' / 'puct_sampler_step_000012.json')
+    with pytest.raises(cli.SpecError, match=r'trees\[1\]: missing file'):
+        cli.load_spec(write(s))
+    s = _copy(spec)
+    s['adapters'][2]['tar'] = str(tmp_path / 'missing.tar')
+    with pytest.raises(cli.SpecError, match='missing adapter tar'):
+        cli.load_spec(write(s))
+
+
+def test_runtime_files_only_checked_without_static(block, tmp_path):
+    spec, write = block
+    s = _copy(spec)
+    s['models']['qwen']['client_env'] = str(tmp_path / 'not-up' / 'ingress-client-env.json')
+    s['adapters'][0]['ingress_ready'] = str(tmp_path / 'not-up' / 'ingress-ready.json')
+    path = write(s)
+    with pytest.raises(cli.SpecError, match='missing'):
+        cli.load_spec(path)
+    assert cli.load_spec(path, runtime_files=False)
+    assert cli.main([path, '--validate-only', '--static']) == 0
+    with pytest.raises(SystemExit):
+        cli.main([path, '--static'])           # --static never applies to a real run
+
+
+def test_adapter_model_must_be_a_tree_writer_tag(block):
+    spec, write = block
+    s = _copy(spec)
+    # 'qwen35' has a models entry and adapters, but the trees' writer tag is 'qwen' (state['origin'])
+    s['models']['qwen35'] = s['models'].pop('qwen')
+    for a in s['adapters']:
+        if a['model'] == 'qwen':
+            a['model'] = 'qwen35'
+    path = write(s)
+    cli.load_spec(path)                         # structurally fine ...
+    with pytest.raises(cli.SpecError, match=r"adapter models \['qwen35'\] match no writer tag"):
+        cli.main([path, '--validate-only'])     # ... but caught by validation against the merged trees
+    with pytest.raises(cli.SpecError, match='match no writer tag'):
+        cli.build(cli.load_spec(path), dry_run=True)
+
+
+def test_adapter_without_model_entry_and_unused_model_rejected(block):
+    spec, write = block
+    s = _copy(spec)
+    s['adapters'][0]['model'] = 'muse'
+    with pytest.raises(cli.SpecError, match="model 'muse' has no models entry"):
+        cli.load_spec(write(s))
+    s = _copy(spec)
+    s['models']['muse'] = dict(s['models']['gemma'])
+    with pytest.raises(cli.SpecError, match=r"models without adapters: \['muse'\]"):
+        cli.load_spec(write(s))
+
+
+@pytest.mark.parametrize('budget', [{'jobs': 0}, {'jobs': -1}, {'jobs': 2.5}, {'jobs': True}, {'jobs': '78'},
+                                    {'parents_per_job': 8, 'children': 32}, {'jobs': 4, 'children': 0}])
+def test_bad_budget_rejected(block, budget):
+    spec, write = block
+    s = _copy(spec)
+    s['budget'] = budget
+    with pytest.raises(cli.SpecError, match='budget'):
+        cli.load_spec(write(s))
+
+
+def test_budget_arithmetic(block):
+    spec, write = block
+    s = _copy(spec)
+    s['budget'] = {'jobs': 78, 'parents_per_job': 8, 'children': 32}
+    _, cfg = cli.build(cli.load_spec(write(s)), dry_run=True)
+    assert cfg.budget_programs == 78 * 8 * 32 == 19968
+    assert (cfg.parents_per_job, cfg.children) == (8, 32)
+    s = _copy(spec)
+    s['out_dir'] += '-defaults'
+    s['budget'] = {'jobs': 5}                   # defaults: 8 parents x 32 children
+    _, cfg = cli.build(cli.load_spec(write(s)), dry_run=True)
+    assert cfg.budget_programs == 5 * 8 * 32
+
+
+def test_exactly_one_ingress_source(block):
+    spec, write = block
+    s = _copy(spec)
+    s['adapters'][0]['ingress_url'] = 'http://127.0.0.1:9'
+    with pytest.raises(cli.SpecError, match='exactly one of ingress_ready / ingress_url'):
+        cli.load_spec(write(s))
+    s = _copy(spec)
+    del s['adapters'][0]['ingress_ready']
+    with pytest.raises(cli.SpecError, match='exactly one'):
+        cli.load_spec(write(s))
+
+
+# ---------------------------------------------------------------- (b) dry run end to end
+
+def _rows(out):
+    return [json.loads(x) for x in (out / 'jobs.jsonl').read_text().splitlines()]
+
+
+def test_dry_run_end_to_end(block):
+    spec, write = block
+    out = Path(spec['out_dir'])
+    assert cli.main([write(), '--dry-run']) == 0
+    for f in ('checkpoint.json', 'jobs.jsonl', 'pool_final.json', 'summary.json'):
+        assert (out / f).is_file(), f
+    b = spec['budget']
+    rows = _rows(out)
+    assert len(rows) == b['jobs']
+    assert all(len(r['parents']) == b['parents_per_job'] for r in rows)
+    assert len({r['job'] for r in rows}) == len(rows)
+    summary = json.loads((out / 'summary.json').read_text())
+    assert summary['jobs_done'] == b['jobs']
+    assert summary['completed_programs'] == summary['budget_programs'] == b['jobs'] * b['parents_per_job'] * b['children']
+    assert summary['dry_run'] is True and summary['failed_jobs'] == 0 and summary['max_pending_seen'] <= 1
+    ck = json.loads((out / 'checkpoint.json').read_text())
+    assert ck['jobs_done'] == b['jobs'] and ck['completed_programs'] == summary['completed_programs']
+    final = json.loads((out / 'pool_final.json').read_text())
+    assert set(final['writer'].values()) == {'gemma', 'qwen'}
+    assert final['states']
+    # Thompson trials: one per expanded parent
+    assert sum(v[1] for v in ck['records'].values()) == b['jobs'] * b['parents_per_job']
+    # a second fresh run into the same out_dir is refused
+    with pytest.raises(cli.SpecError, match='previous run'):
+        cli.main([write(), '--dry-run'])
+
+
+class HangAfter(Expander):
+    """Wraps the dry-run expanders; from call `n` on, never returns (the process 'dies' mid-job). With
+    stall_first, call 1 never returns either, so later jobs finish (and are checkpointed) before job j00001."""
+    def __init__(self, inner, state, n, stall_first=False):
+        self.inner, self.state, self.n, self.stall_first = inner, state, n, stall_first
+
+    async def expand(self, adapter, parents, children):
+        self.state['calls'] += 1
+        if self.state['calls'] >= self.n or (self.stall_first and self.state['calls'] == 1):
+            if self.state['calls'] >= self.n:
+                self.state['hung'].set()
+            await asyncio.Event().wait()
+        return await self.inner.expand(adapter, parents, children)
+
+
+@pytest.mark.parametrize('hang_at,stall_first', [(2, False), (8, False), (10, False), (9, True)])
+def test_resume_after_crash_finishes_exact_budget(block, hang_at, stall_first):
+    spec, write = block
+    out = Path(spec['out_dir'])
+    b = spec['budget']
+    path = write()
+    runner, cfg = cli.build(cli.load_spec(path), dry_run=True)
+
+    async def crash():
+        state = {'calls': 0, 'hung': asyncio.Event()}
+        for m in list(runner.exp):
+            runner.exp[m] = HangAfter(runner.exp[m], state, hang_at, stall_first)
+        task = asyncio.create_task(runner.run())
+        await asyncio.wait_for(state['hung'].wait(), 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    asyncio.run(crash())
+    done_before = hang_at - 1 - stall_first
+    assert len(_rows(out)) == done_before
+    saved = (done_before // spec['checkpoint_every']) * spec['checkpoint_every']
+    if saved:
+        assert json.loads((out / 'checkpoint.json').read_text())['jobs_done'] == saved
+    else:
+        assert not (out / 'checkpoint.json').exists()
+
+    assert cli.main([path, '--dry-run', '--resume']) == 0
+    rows = _rows(out)
+    summary = json.loads((out / 'summary.json').read_text())
+    assert summary['jobs_done'] == len(rows) == b['jobs']
+    assert summary['completed_programs'] == cfg.budget_programs
+    assert all(len(r['parents']) == b['parents_per_job'] for r in rows)
+    assert len({r['job'] for r in rows}) == len(rows)          # no job id reused after the resume
+    assert rows[-1]['completed_programs'] == cfg.budget_programs
+    orphaned = out / 'jobs.orphaned.jsonl'
+    assert (len(orphaned.read_text().splitlines()) if orphaned.exists() else 0) == done_before - saved
+    final = json.loads((out / 'pool_final.json').read_text())
+    assert len({s['id'] for s in final['states']}) == len(final['states'])
+    # resuming a finished block is a no-op
+    assert cli.main([path, '--dry-run', '--resume']) == 0
+    assert len(_rows(out)) == b['jobs']
+
+
+# ---------------------------------------------------------------- example spec
+
+def test_example_circuit_block1_static():
+    spec = json.loads(EXAMPLE.read_text())
+    assert spec['budget'] == {'jobs': 78, 'parents_per_job': 8, 'children': 32}
+    assert {a['model'] for a in spec['adapters']} == set(spec['models']) == {'gemma', 'qwen'}
+    if not all(Path(t['path']).is_file() for t in spec['trees']):
+        pytest.skip('tvg tree snapshots not on this host')
+    assert cli.main([str(EXAMPLE), '--validate-only', '--static']) == 0

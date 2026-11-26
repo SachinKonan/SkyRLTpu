@@ -1,4 +1,4 @@
-"""Run one MOMO block: `python -m tpu.momo.cli BLOCK_SPEC.json [--resume] [--dry-run] [--validate-only]`.
+"""Run one MOMO block: `python -m tpu.momo.cli BLOCK_SPEC.json [--resume] [--dry-run] [--validate-only [--static]]`.
 
 Block spec (JSON; unknown keys are rejected):
 {
@@ -27,7 +27,11 @@ client environment an ingress-only runner writes (local_notrain --driver ingress
 are exactly the freeze runs'; `overrides` may replace individual ModelSpec fields.
 
 --dry-run replaces every expander with a deterministic fake (no network): an end-to-end check of the spec, the pool,
-the selector and the output files on CPU. --validate-only checks the spec and exits.
+the selector and the output files on CPU. --validate-only checks the spec (keys, files, budget, and that every adapter
+model is a writer tag of the merged trees) and exits; add --static to skip the files that exist only while the ingress
+runners are up (models.*.client_env, adapters[].ingress_ready), e.g. to check a spec before launching them.
+--resume continues from out_dir/checkpoint.json; jobs.jsonl rows written after that checkpoint (jobs whose results
+the checkpoint does not hold) are moved to jobs.orphaned.jsonl, so jobs.jsonl always matches the pool.
 """
 from __future__ import annotations
 
@@ -70,6 +74,10 @@ class SpecError(ValueError):
     pass
 
 
+def _pos_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
 def _check_keys(obj, allowed, required, where):
     if not isinstance(obj, dict):
         raise SpecError(f'{where}: expected an object')
@@ -86,7 +94,8 @@ def _no_tbd(value, where):
         raise SpecError(f'{where}: not filled in ({value!r})')
 
 
-def load_spec(path: str) -> dict:
+def load_spec(path: str, *, runtime_files: bool = True) -> dict:
+    """Parse and strictly check a block spec. runtime_files=False skips the files the ingress runners write."""
     spec = json.loads(Path(path).read_text())
     _check_keys(spec, TOP_KEYS, REQUIRED_TOP, 'spec')
     if spec['problem'] not in PROBLEM_ENV:
@@ -94,10 +103,16 @@ def load_spec(path: str) -> dict:
     _check_keys(spec['budget'], BUDGET_KEYS, {'jobs'}, 'budget')
     b = spec['budget']
     for k in ('jobs', 'parents_per_job', 'children'):
-        if k in b and (not isinstance(b[k], int) or b[k] <= 0):
+        if k in b and not _pos_int(b[k]):
             raise SpecError(f'budget.{k} must be a positive integer')
-    if not spec['trees']:
-        raise SpecError('trees: empty')
+    for k in ('trees', 'adapters'):
+        if not isinstance(spec[k], list) or not spec[k]:
+            raise SpecError(f'{k}: expected a non-empty list')
+    if not isinstance(spec['models'], dict) or not spec['models']:
+        raise SpecError('models: expected a non-empty object')
+    for k in ('pending_cap', 'max_outstanding', 'checkpoint_every', 'max_failures'):
+        if k in spec and not _pos_int(spec[k]):
+            raise SpecError(f'{k} must be a positive integer')
     ids, owners = set(), set()
     for i, t in enumerate(spec['trees']):
         _check_keys(t, TREE_KEYS, TREE_KEYS, f'trees[{i}]')
@@ -113,11 +128,11 @@ def load_spec(path: str) -> dict:
             raise SpecError(f'models.{m}: kind must be farm or tinker')
         _check_keys(mc, MODEL_KEYS[kind], {'kind', 'slots'} | ({'client_env'} if kind == 'farm' else {'shim_url'}),
                     f'models.{m}')
-        if not isinstance(mc['slots'], int) or mc['slots'] <= 0:
+        if not _pos_int(mc['slots']):
             raise SpecError(f'models.{m}.slots must be a positive integer')
         if kind == 'farm':
             _no_tbd(mc['client_env'], f'models.{m}.client_env')
-            if not Path(mc['client_env']).is_file():
+            if runtime_files and not Path(mc['client_env']).is_file():
                 raise SpecError(f"models.{m}: missing client_env {mc['client_env']}")
             if 'overrides' in mc and not isinstance(mc['overrides'], dict):
                 raise SpecError(f'models.{m}.overrides must be an object')
@@ -140,15 +155,46 @@ def load_spec(path: str) -> dict:
             if ('ingress_ready' in a) == ('ingress_url' in a):
                 raise SpecError(f'adapters[{i}]: give exactly one of ingress_ready / ingress_url')
             _no_tbd(a.get('ingress_ready') or a.get('ingress_url'), f'adapters[{i}] ingress')
+            if runtime_files and 'ingress_ready' in a and not Path(a['ingress_ready']).is_file():
+                raise SpecError(f"adapters[{i}]: missing ingress_ready {a['ingress_ready']} (ingress runner not up?)")
         else:
             _no_tbd(a['sampler_path'], f'adapters[{i}].sampler_path')
             _no_tbd(a['key_name'], f'adapters[{i}].key_name')
-    if not spec['adapters']:
-        raise SpecError('adapters: empty')
     unused = set(spec['models']) - {a['model'] for a in spec['adapters']}
     if unused:
         raise SpecError(f'models without adapters: {sorted(unused)}')
     return spec
+
+
+def load_pool(spec: dict) -> Pool:
+    """The block's merged pool; every adapter's model must be a writer tag of it."""
+    pool = Pool.from_trees([TreeSource(t['path'], t['tree_id'], t['owner']) for t in spec['trees']],
+                           pending_cap=int(spec.get('pending_cap', 1)))
+    check_writers(pool, spec)
+    return pool
+
+
+def check_writers(pool: Pool, spec: dict) -> None:
+    tags = set(pool.writer.values())
+    stray = {a['model'] for a in spec['adapters']} - tags
+    if stray:
+        raise SpecError(f'adapter models {sorted(stray)} match no writer tag in the trees ({sorted(tags)})')
+
+
+def _trim_log(log_path: Path, keep: int) -> int:
+    """Keep the first `keep` rows of jobs.jsonl (rows are written in completion order, one per job counted in
+    jobs_done, before the checkpoint that counts it); move the rest to jobs.orphaned.jsonl. Returns rows moved."""
+    if not log_path.exists():
+        return 0
+    rows = log_path.read_text().splitlines(keepends=True)
+    if len(rows) <= keep:
+        return 0
+    with open(log_path.with_name('jobs.orphaned.jsonl'), 'a') as f:
+        f.writelines(rows[keep:])
+    tmp = log_path.with_name(log_path.name + '.tmp')
+    tmp.write_text(''.join(rows[:keep]))
+    os.replace(tmp, log_path)
+    return len(rows) - keep
 
 
 def model_spec_from_env(env: dict, model_tag: str, overrides: dict | None = None, log_path: str = '/tmp/momo'):
@@ -242,18 +288,17 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
     if resume and Path(cfg.checkpoint_path).exists():
         runner = MomoRunner.resume(cfg.checkpoint_path, selector, expanders, slots, cfg)
         runner.pool.pending_cap = int(spec.get('pending_cap', 1))
+        check_writers(runner.pool, spec)
+        moved = _trim_log(Path(cfg.log_path), runner.jobs_done)
+        if moved:
+            logger.warning('--resume: %d jobs.jsonl rows after the checkpoint moved to jobs.orphaned.jsonl', moved)
     else:
         if resume:
             logger.warning('--resume: no checkpoint at %s, starting fresh', cfg.checkpoint_path)
-        if Path(cfg.log_path).exists() and not resume:
-            raise SpecError(f'{cfg.log_path} exists: use --resume or a fresh out_dir')
-        pool = Pool.from_trees([TreeSource(t['path'], t['tree_id'], t['owner']) for t in spec['trees']],
-                               pending_cap=int(spec.get('pending_cap', 1)))
-        tags = set(pool.writer.values())
-        stray = {a.model for a in adapters} - tags
-        if stray:
-            raise SpecError(f'adapter models {sorted(stray)} match no writer tag in the trees ({sorted(tags)})')
-        runner = MomoRunner(pool, selector, expanders, slots, cfg)
+            _trim_log(Path(cfg.log_path), 0)
+        elif Path(cfg.log_path).exists() or Path(cfg.checkpoint_path).exists():
+            raise SpecError(f'{out} holds a previous run: use --resume or a fresh out_dir')
+        runner = MomoRunner(load_pool(spec), selector, expanders, slots, cfg)
     return runner, cfg
 
 
@@ -262,12 +307,21 @@ def main(argv=None) -> int:
     p.add_argument('spec')
     p.add_argument('--resume', action='store_true', help='continue from out_dir/checkpoint.json')
     p.add_argument('--dry-run', action='store_true', help='fake expanders, no network (CPU end-to-end check)')
-    p.add_argument('--validate-only', action='store_true')
+    p.add_argument('--validate-only', action='store_true', help='check the spec and the merged trees, then exit')
+    p.add_argument('--static', action='store_true',
+                   help='with --validate-only: skip client_env / ingress_ready (written by the running ingresses)')
     args = p.parse_args(argv)
+    if args.static and not args.validate_only:
+        p.error('--static only applies to --validate-only')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
-    spec = load_spec(args.spec)
+    spec = load_spec(args.spec, runtime_files=not args.static)
     if args.validate_only:
-        print(f"spec ok: {len(spec['trees'])} trees, {len(spec['adapters'])} adapters, models {sorted(spec['models'])}")
+        pool = load_pool(spec)
+        b = spec['budget']
+        programs = b['jobs'] * b.get('parents_per_job', 8) * b.get('children', 32)
+        print(f"spec ok{' (static: ingress files not checked)' if args.static else ''}: {len(spec['trees'])} trees "
+              f"({len(pool.states)} states, writers {sorted(set(pool.writer.values()))}), {len(spec['adapters'])} "
+              f"adapters, models {sorted(spec['models'])}, budget {programs} programs")
         return 0
     runner, cfg = build(spec, dry_run=args.dry_run, resume=args.resume)
     t0 = time.time()
