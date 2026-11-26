@@ -164,3 +164,37 @@ class TinkerExpander(Expander):
             out.append(ParentResult(p['id'], [ChildResult(code=c[0] or '', value=c[1], construction=c[2],
                                                           observation=c[3] or '') for c in kids]))
         return out
+
+
+class HttpTinkerExpander(Expander):
+    """Inkling-2-Mini via train-ink's HTTP shim (tpu/tinker_inkling/inkling_sample.py `serve <problem> <port>` on
+    della-vis1, bound to 127.0.0.1, reached over an SSH tunnel). POST /sample with JSON
+    {parent_states, sampler_path, api_key, n} -> {children: [[[code, value, construction, observation], ...], ...]}.
+    api_key is a key NAME ('1', '2', '3', 'TAI', 'HARISH') resolved on vis1; raw keys never cross HTTP.
+    Adapter.ref = tinker sampler_path; Adapter.extra['key_name'] = the org that trained the adapter.
+    Values follow the tree convention (higher = better; None = invalid); children come back graded."""
+
+    def __init__(self, url: str, timeout: float = 7200.0):
+        self.url = url.rstrip('/') + '/sample'
+        self.timeout = timeout
+
+    def _post(self, payload: dict) -> dict:
+        import json
+        import urllib.request
+        req = urllib.request.Request(self.url, data=json.dumps(payload).encode(),
+                                     headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            return json.loads(r.read())
+
+    async def expand(self, adapter, parents, children):
+        key_name = adapter.extra.get('key_name')
+        if not key_name:
+            raise ValueError(f'adapter {adapter.name}: extra.key_name (Tinker org key name) is required')
+        out = await asyncio.to_thread(self._post, {'parent_states': parents, 'sampler_path': adapter.ref,
+                                                   'api_key': key_name, 'n': children})
+        rows = out['children']
+        if len(rows) != len(parents):
+            raise RuntimeError(f'inkling shim returned {len(rows)} rows for {len(parents)} parents')
+        return [ParentResult(p['id'], [ChildResult(code=c[0] or '', value=c[1], construction=c[2],
+                                                   observation=c[3] or '') for c in kids])
+                for p, kids in zip(parents, rows)]
