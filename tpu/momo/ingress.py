@@ -100,8 +100,9 @@ class IngressSession:
     # ------------------------------------------------------------------ phase holder
     async def _hold(self):
         from tpu.swarm.ray_train.borrowing_phase import sampling_phase
-        try:
-            while True:
+        reopening, delay = False, self.retry_delay
+        while True:
+            try:
                 await self._ensure_adapter()
                 await self._end_stale_phase()
                 self.cycle += 1
@@ -109,6 +110,7 @@ class IngressSession:
                 async with sampling_phase(self.url, expected_n=self.expected_n, phase_id=phase_id, strict=True):
                     self.phase_id = phase_id
                     self.phases_opened += 1
+                    reopening, delay = True, self.retry_delay
                     logger.info('phase %s open on %s (%s, %d jobs)', phase_id, self.url, self.lora_name, self.jobs)
                     self._opened.set()
                     lost = await self._watch(phase_id)
@@ -118,12 +120,24 @@ class IngressSession:
                 logger.info('phase %s %s on %s', phase_id, 'lost, reopening' if lost else 'ended', self.url)
                 if not lost and self.jobs == 0:
                     return          # synchronous with the task becoming done: job() then starts a new holder
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning('ingress %s (%s): %s', self.url, self.lora_name, exc)
-            self.error = exc
-            self._opened.set()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._opened.clear()
+                self.phase_id = None
+                if reopening and self.jobs > 0:
+                    # Jobs already running on this adapter need a phase to be served: keep trying (their job
+                    # timeout still bounds the wait) rather than leave them with none until the next job arrives.
+                    logger.warning('ingress %s (%s): reopening failed (%s); %d jobs in flight, retrying in %.0f s',
+                                   self.url, self.lora_name, exc, self.jobs, delay)
+                    await asyncio.sleep(delay)
+                    delay = min(60.0, delay * 2)
+                    continue
+                # First open of this holder (or nothing in flight): fail the waiting jobs, which are refunded.
+                logger.warning('ingress %s (%s): %s', self.url, self.lora_name, exc)
+                self.error = exc
+                self._opened.set()
+                return
 
     async def _watch(self, phase_id: str) -> bool:
         """Return False once no job has been in flight for `linger` s, True if the ingress no longer has the phase."""

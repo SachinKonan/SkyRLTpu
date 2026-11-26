@@ -25,6 +25,7 @@ class FakeIngress:
         self.upload_codes = list(upload_codes)
         self.log = []                       # (endpoint, phase_id or lora name)
         self.expected_n = []
+        self.refuse_begins = 0              # next N begins answer 503 (ingress restarting)
 
     async def __call__(self, request: httpx.Request):
         path = request.url.path
@@ -48,6 +49,9 @@ class FakeIngress:
         if path == '/skyrl/v1/borrowing/begin':
             self.log.append(('begin', pid))
             self.expected_n.append(body.get('expected_n'))
+            if self.refuse_begins:
+                self.refuse_begins -= 1
+                return httpx.Response(503, text='restarting')
             if self.phase and self.phase != pid:
                 return httpx.Response(409, text='another sampling phase is active')
             self.phase = pid
@@ -193,6 +197,24 @@ def test_lost_phase_is_reopened_while_jobs_run(ingress, tar):
         await s.aclose()
     asyncio.run(main())
     assert fake.calls('begin') == [s.prefix + '-1', s.prefix + '-2']
+
+
+def test_failed_reopen_is_retried_while_jobs_run(ingress, tar):
+    # Review of 4a00adb6: a strict reopen that fails must not leave running jobs without a phase.
+    name, _ = adapter_identity(tar)
+    fake = ingress(committed={name})
+    s = session(tar)
+
+    async def main():
+        async with s.job():
+            first = fake.phase
+            fake.refuse_begins = 3
+            fake.phase = None
+            await until(lambda: fake.phase is not None and fake.phase != first)
+            assert s.error is None and not s.holder.done()
+        await s.aclose()
+    asyncio.run(main())
+    assert len(fake.calls('begin')) == 5      # first open, 3 refused reopens, then the reopen that succeeds
 
 
 def test_stale_phase_of_an_earlier_incarnation_is_ended_first(ingress, tar):
