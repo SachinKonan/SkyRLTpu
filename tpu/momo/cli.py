@@ -229,6 +229,9 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
     no_prior = sorted(set(spec['models']) - set(spec['selection']['home_prior']))
     if no_prior:
         raise SpecError(f'selection.home_prior has no rate for models {no_prior}')
+    extra = sorted(set(spec['selection']['home_prior']) - set(spec['models']))
+    if extra:
+        raise SpecError(f'selection.home_prior names models not in the spec: {extra} (misspelled?)')
     if 'grading_model' in spec and spec['models'].get(spec['grading_model'], {}).get('kind') != 'farm':
         raise SpecError(f"grading_model {spec['grading_model']!r} is not a farm model")
     return spec
@@ -491,7 +494,10 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                 expanders[m] = HttpTinkerExpander(mc['shim_url'])
         check_answer_parsing(families)
     if resume and Path(cfg.checkpoint_path).exists():
-        runner = MomoRunner.resume(cfg.checkpoint_path, selector, expanders, slots, cfg)
+        try:
+            runner = MomoRunner.resume(cfg.checkpoint_path, selector, expanders, slots, cfg)
+        except ValueError as exc:      # selector records from another rule / settings (select.TableSelector.load)
+            raise SpecError(f'--resume: {exc}') from exc
         runner.pool.pending_cap = int(spec.get('pending_cap', 1))
         check_writers(runner.pool, spec)
         moved = _trim_log(Path(cfg.log_path), runner.jobs_done)
