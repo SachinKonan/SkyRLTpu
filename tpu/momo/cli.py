@@ -71,6 +71,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import random
 import signal
@@ -153,8 +154,9 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
                                             or isinstance(spec['max_waiting_per_model'], bool)
                                             or spec['max_waiting_per_model'] < 0):
         raise SpecError('max_waiting_per_model must be a non-negative integer (0 = no limit)')
-    if isinstance(spec['eps'], bool) or not isinstance(spec['eps'], (int, float)) or spec['eps'] < 0:
-        raise SpecError('eps must be a non-negative number (the re-grade noise floor on the value scale)')
+    if isinstance(spec['eps'], bool) or not isinstance(spec['eps'], (int, float)) or not math.isfinite(spec['eps']) \
+            or spec['eps'] <= 0:
+        raise SpecError('eps must be > 0: the re-grade noise floor on the value scale (circuit ~1e-3, Erdos 1e-9)')
     sel = spec['selection']
     if not isinstance(sel, dict):
         raise SpecError('selection: expected an object')
@@ -166,8 +168,9 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
                                            for v in hp.values()):
         raise SpecError('selection.home_prior: expected {model: rate in (0, 1)}')
     for k in ('rho', 'k_own', 'k_off'):
-        if k in sel and (isinstance(sel[k], bool) or not isinstance(sel[k], (int, float)) or sel[k] <= 0):
-            raise SpecError(f'selection.{k} must be a positive number')
+        if k in sel and (isinstance(sel[k], bool) or not isinstance(sel[k], (int, float)) or not math.isfinite(sel[k])
+                         or sel[k] <= 0):
+            raise SpecError(f'selection.{k} must be a finite positive number')
     if sel.get('rho', 0.5) > 1:
         raise SpecError('selection.rho must be <= 1')
     for k in ('job_timeout_seconds', 'failure_backoff_seconds'):
@@ -535,10 +538,19 @@ async def run_until_signal(runner: MomoRunner) -> dict:
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     sigs = (signal.SIGTERM, signal.SIGINT)
+    stopping = []
+
+    def on_signal():
+        # One-shot: a second signal must not cancel run()'s cleanup (phase ends with cancel, final checkpoint).
+        if stopping:
+            logger.warning('already stopping: waiting for the final checkpoint and phase ends')
+            return
+        stopping.append(True)
+        task.cancel()
 
     def install():
         for sig in sigs:
-            loop.add_signal_handler(sig, task.cancel)
+            loop.add_signal_handler(sig, on_signal)
         return {sig: signal.getsignal(sig) for sig in sigs}
 
     installed = install()

@@ -91,7 +91,10 @@ class IngressSession:
             self._wake.set()
 
     async def aclose(self):
-        """End the phase now (run finished or stopped)."""
+        """End the phase now (run finished or stopped). The run's jobs are over (finished or cancelled), so whatever
+        generation the ingress still has queued for this phase is orphaned: end it with cancel_generation."""
+        if self.phase_id:
+            await self._post_end(self.phase_id, cancel=True)
         holder = self.holder
         if holder is not None and not holder.done():
             holder.cancel()
@@ -114,9 +117,10 @@ class IngressSession:
                     logger.info('phase %s open on %s (%s, %d jobs)', phase_id, self.url, self.lora_name, self.jobs)
                     self._opened.set()
                     lost = await self._watch(phase_id)
-                # Jobs arriving while the phase is being reopened wait for the new one.
-                self._opened.clear()
-                self.phase_id = None
+                    # Before the end is sent (on leaving this block): a job arriving now waits for the next phase
+                    # instead of sending requests into the one being ended.
+                    self._opened.clear()
+                    self.phase_id = None
                 logger.info('phase %s %s on %s', phase_id, 'lost, reopening' if lost else 'ended', self.url)
                 if not lost and self.jobs == 0:
                     return          # synchronous with the task becoming done: job() then starts a new holder
@@ -192,13 +196,25 @@ class IngressSession:
         except (httpx.HTTPError, ValueError):
             return
         if current and current.startswith(self.prefix + '-'):
-            logger.warning('ending stale phase %s on %s (earlier MOMO incarnation)', current, self.url)
-            try:
-                async with httpx.AsyncClient() as http:
-                    await http.post(self.url + '/skyrl/v1/borrowing/end', json={'phase_id': current},
-                                    timeout=float(os.environ.get('SKYRL_BORROWING_RELEASE_TIMEOUT', '20')))
-            except httpx.HTTPError as exc:
-                logger.warning('ending stale phase %s failed: %s', current, type(exc).__name__)
+            # Only a phase of an EARLIER MOMO process (none opened by this session yet) has orphaned generation to
+            # cancel; a leftover phase of this process may still be serving jobs in flight (reopen with jobs > 0).
+            first = self.phases_opened == 0
+            logger.warning('ending stale phase %s on %s (%s)', current, self.url,
+                           'earlier MOMO incarnation, cancelling its generation' if first else 'this run, not cancelling')
+            await self._post_end(current, cancel=first)
+
+    async def _post_end(self, phase_id: str, *, cancel: bool):
+        """POST /borrowing/end. cancel_generation=True asks a lease-off ingress to cancel the generation still queued
+        or running on it first (serving.end_borrowing): only for generation whose client is gone."""
+        body = {'phase_id': phase_id}
+        if cancel:
+            body['cancel_generation'] = True
+        try:
+            async with httpx.AsyncClient() as http:
+                await http.post(self.url + '/skyrl/v1/borrowing/end', json=body,
+                                timeout=float(os.environ.get('SKYRL_BORROWING_RELEASE_TIMEOUT', '20')))
+        except httpx.HTTPError as exc:
+            logger.warning('ending phase %s on %s failed: %s', phase_id, self.url, type(exc).__name__)
 
     # ------------------------------------------------------------------ adapter
     async def _ensure_adapter(self):

@@ -185,6 +185,16 @@ def test_selector_rejects_missing_prior_and_old_records():
     d = sel.to_dict()
     with pytest.raises(ValueError, match='home_prior'):
         selector(5, home_prior={'gemma': 0.3, 'qwen': 0.2}).load(d)
+    for kw in ({'rho': 0.4}, {'k_own': 10.0}, {'k_off': 4.0}):      # any prior setting change refuses to resume
+        with pytest.raises(ValueError, match='another'):
+            selector(5, **kw).load(d)
+    reordered = TableSelector(list(reversed(adapters())), HP, seed=5)   # rr indexes the adapter order
+    with pytest.raises(ValueError, match='adapters'):
+        reordered.load(d)
+    selector(5).load(d)                                             # identical spec resumes
+    for bad in ({'rho': float('nan')}, {'k_own': float('inf')}):
+        with pytest.raises(ValueError, match='finite'):
+            selector(5, **bad)
 
 
 def test_better_model_gets_more_jobs(pool_sources):
@@ -309,10 +319,14 @@ def test_identical_failures_back_off_and_stop_with_a_clear_error(pool_sources):
     r.exp['gemma'].expand = expand
     with pytest.raises(RuntimeError, match=r'model gemma: 3 consecutive identical failures.*ingress refused adapter'):
         asyncio.run(asyncio.wait_for(r.run(), 20))
-    # 4 slots fail together (a burst counts once): 3 rounds of 4, separated by 0.05 s then 0.1 s of backoff
-    assert r.failures == 12 and r.charged == 0 and r.pool.pending == {}
-    rounds = [starts[0], starts[4], starts[8]]
-    assert rounds[1] - rounds[0] >= 0.05 + 0.05 and rounds[2] - rounds[1] >= 0.05 + 0.1
+    # Everything refunded, nothing reserved; failures of one burst count once, so it stops after 3 streaks, not 3 jobs
+    # (jobs still in flight at the stop are cancelled; the checkpoint, not `charged`, is what a resume refunds from)
+    assert 3 < r.failures <= 12 and r.completed_programs == 0 and r.pool.pending == {}
+    # No job is dispatched to a model in backoff (review of 53424ae0): every start after the first failure waits
+    # out at least the first backoff (0.05 s) after the previous burst.
+    first_fail = starts[0] + 0.05                      # Scripted 'fail' raises after ~0.05 s
+    later = [t for t in starts if t > first_fail]
+    assert later and min(later) - starts[0] >= 0.05 + 0.05
 
 
 def test_bookkeeping_failure_after_commit_stops_without_refund(pool_sources, tmp_path):

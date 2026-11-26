@@ -982,12 +982,13 @@ class Ingress:
         if not isinstance(phase, str) or not phase:
             raise HTTPException(400, 'phase_id is required')
         cancelled = 0
-        if (not self.config.inference.external_pool_admission_lease
+        if (body.get('cancel_generation') is True and not self.config.inference.external_pool_admission_lease
                 and phase == getattr(self.borrower, 'phase', None)):
-            # External driver (local_notrain --driver ingress, tpu.momo): it ends its phase only once it has no job
-            # left on this adapter, so generation still queued or running here belongs to a client that died
-            # (track_operation shields it from the disconnect). Cancel it, so the phase end can hand the farms back.
-            cancelled = await self.cancel_generation('sampling phase ended')
+            # Only on the external driver's explicit request (tpu.momo: at run end, or ending an earlier MOMO
+            # process's phase), only with the admission lease off (local_notrain --driver ingress), only for the
+            # current phase: generation still queued or running belongs to a client that is gone (track_operation
+            # shields it from the disconnect). Cancel it, so the phase end can hand the farms back.
+            cancelled = await self.cancel_generation('sampling phase ended by its driver (client gone)')
         result = {'ended': await self.borrower.end(phase)}
         if cancelled:
             result['generation_cancelled'] = cancelled

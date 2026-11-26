@@ -112,16 +112,31 @@ class MomoRunner:
     def _remaining(self) -> int:
         return self.cfg.budget_programs - self.charged
 
+    def _healthy(self) -> set[str]:
+        """Models not in failure backoff. A model in backoff gets no new jobs (its workers would only hold them, and
+        with the waiting cap they would block every model) until the backoff ends."""
+        now = time.monotonic()
+        return {m for m in self.exp if self.backoff_until[m] <= now}
+
+    def _backoff_wait(self) -> float | None:
+        """Seconds until the next model leaves backoff (None if none is in backoff)."""
+        now = time.monotonic()
+        ends = [t - now for m, t in self.backoff_until.items() if m in self.exp and t > now]
+        return max(0.01, min(ends)) if ends else None
+
     def _dispatch_one(self) -> bool:
         rem = self._remaining()
         k = min(self.cfg.parents_per_job, rem // self.cfg.children)
         if k <= 0:
             return False
+        healthy = self._healthy()
+        if not healthy:
+            return False
         parents = self.pool.select(k)
         if not parents:
             return False
         writers = [self.pool.writer.get(p['id'], '?') for p in parents]
-        adapter = self.sel.choose(writers, allowed_models=set(self.exp))
+        adapter = self.sel.choose(writers, allowed_models=healthy)
         self.pool.reserve([p['id'] for p in parents])
         self.max_pending_seen = max(self.max_pending_seen, max(self.pool.pending.values()))
         programs = len(parents) * self.cfg.children
@@ -134,7 +149,8 @@ class MomoRunner:
 
     def _room(self) -> bool:
         lim = self.cfg.max_waiting_per_model
-        return not lim or all(q.qsize() < lim for q in self.queues.values())
+        healthy = self._healthy()
+        return not lim or all(q.qsize() < lim for m, q in self.queues.items() if m in healthy)
 
     async def _dispatcher(self):
         while True:
@@ -142,12 +158,17 @@ class MomoRunner:
                 raise self.fatal
             while self.outstanding < self.cfg.max_outstanding and self._room() and self._dispatch_one():
                 pass
+            wait = self._backoff_wait()
             if self.outstanding == 0:
                 if self._remaining() < self.cfg.children:
                     return
-                raise RuntimeError('budget left but no selectable parent and nothing in flight')
+                if wait is None:
+                    raise RuntimeError('budget left but no selectable parent and nothing in flight')
             self.changed.clear()
-            await self.changed.wait()
+            try:   # woken by a job taken or finished, or when a model leaves backoff
+                await asyncio.wait_for(self.changed.wait(), wait)
+            except asyncio.TimeoutError:
+                pass
 
     # ------------------------------------------------------------------ workers
     async def _worker(self, model: str):
@@ -209,6 +230,7 @@ class MomoRunner:
         """Commit one job. The results passed Pool.check_results; if anything below raises, the caller stops the run
         without a refund, so the pool and the budget never disagree."""
         model = job.adapter.model
+        known = set(self.pool._codes)          # codes already in the pool before this job's children
         added = self.pool.commit(results, writer_model=model, job_id=job.job_id)
         wins = 0
         valid_per_parent, children_per_parent = [], []
@@ -218,9 +240,9 @@ class MomoRunner:
             valid = [c.value for c in pr.children if c.value is not None]
             valid_per_parent.append(len(valid))
             children_per_parent.append(len(pr.children))
-            pcode = (parent or {}).get('code') or ''
-            # A child that re-emits the parent's code is a re-grade of the parent, not an improvement.
-            new = [c.value for c in pr.children if c.value is not None and not (pcode and c.code == pcode)]
+            # A child that re-emits code already in the pool (the parent's, or an ancestor's / sibling's shown in
+            # the prompt) is a re-grade, not an improvement: its value differs from the original only by noise.
+            new = [c.value for c in pr.children if c.value is not None and not (c.code and c.code in known)]
             win = bool(new) and pv is not None and max(new) > float(pv) + self.cfg.eps
             wins += win
             self.sel.record(job.adapter, self.pool.writer.get(pr.parent_id, '?'), win)

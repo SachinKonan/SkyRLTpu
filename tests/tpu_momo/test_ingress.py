@@ -26,6 +26,7 @@ class FakeIngress:
         self.log = []                       # (endpoint, phase_id or lora name)
         self.expected_n = []
         self.refuse_begins = 0              # next N begins answer 503 (ingress restarting)
+        self.begin_no_phase = 0             # next N begins answer 200 without opening a phase
 
     async def __call__(self, request: httpx.Request):
         path = request.url.path
@@ -52,6 +53,9 @@ class FakeIngress:
             if self.refuse_begins:
                 self.refuse_begins -= 1
                 return httpx.Response(503, text='restarting')
+            if self.begin_no_phase:
+                self.begin_no_phase -= 1
+                return httpx.Response(200, json={'enabled': True, 'ready': False, 'reason': 'no committed adapter'})
             if self.phase and self.phase != pid:
                 return httpx.Response(409, text='another sampling phase is active')
             self.phase = pid
@@ -61,6 +65,8 @@ class FakeIngress:
             return httpx.Response(200, json={'renewed': pid == self.phase})
         if path == '/skyrl/v1/borrowing/end':
             self.log.append(('end', pid))
+            if body.get('cancel_generation') is True:
+                self.log.append(('cancel', pid))
             ended = pid == self.phase
             if ended:
                 self.phase = None
@@ -131,8 +137,51 @@ def test_one_phase_for_overlapping_jobs_ended_after_the_last(ingress, tar):
     asyncio.run(main())
     assert fake.calls('upload') == [], 'adapter already committed by the ingress runner: no upload'
     assert fake.calls('begin') == [s.prefix + '-1'] and fake.calls('end') == [s.prefix + '-1']
+    assert fake.calls('cancel') == [], 'a linger end must not ask the ingress to cancel generation'
     assert fake.expected_n == [32] and len(fake.calls('heartbeat')) >= 3
     assert s.prefix.startswith('momo-') and s.prefix == phase_prefix('/out/b1', 'gemma-s1')
+
+
+def test_aclose_ends_the_open_phase_with_cancel(ingress, tar):
+    name, _ = adapter_identity(tar)
+    fake = ingress(committed={name})
+    s = session(tar, linger=30.0)
+
+    async def main():
+        async with s.job():
+            pass
+        pid = s.phase_id
+        assert pid and fake.phase == pid                       # lingering
+        await s.aclose()                                       # run over: orphaned generation is cancelled
+        assert fake.phase is None and fake.calls('cancel') == [pid]
+    asyncio.run(main())
+
+
+def test_job_arriving_at_phase_end_waits_for_the_next_phase(ingress, tar):
+    # Review of 53424ae0: _opened stayed set while the end POST ran, so a job could send requests into the phase
+    # being ended. Now it is cleared first and the job runs in the reopened phase.
+    name, _ = adapter_identity(tar)
+    fake = ingress(committed={name})
+    s = session(tar, linger=0.05)
+    seen = []
+    real = fake.__call__
+
+    async def slow_end(request):
+        if request.url.path == '/skyrl/v1/borrowing/end':
+            await asyncio.sleep(0.1)
+        return await real(request)
+    holder_fake = fake
+    holder_fake.__class__ = type('SlowEnd', (FakeIngress,), {'__call__': lambda self, r: slow_end(r)})
+
+    async def main():
+        async with s.job():
+            pass
+        await until(lambda: s.phase_id is None and fake.phase is not None)   # end in progress
+        async with s.job():
+            seen.append((s.phase_id, fake.phase))
+        await s.aclose()
+    asyncio.run(main())
+    assert seen and seen[0][0] == s.prefix + '-2' and seen[0][1] == s.prefix + '-2'
 
 
 def test_new_job_after_the_phase_ended_opens_a_new_one(ingress, tar):
@@ -164,7 +213,8 @@ def test_missing_adapter_uploaded_once_with_409_and_503_retried(ingress, tar):
     s = asyncio.run(main())
     assert fake.calls('upload') == [name] * 3 and s.uploads == 3
     assert [k for k, _ in fake.log if k in ('upload', 'begin')] == ['upload'] * 3 + ['begin'], 'upload before begin'
-    assert fake.phase is None and fake.calls('end') == [s.prefix + '-1']
+    # aclose ends the open phase with cancel_generation; the holder's own end afterwards is a no-op
+    assert fake.phase is None and set(fake.calls('end')) == {s.prefix + '-1'} and fake.calls('cancel') == [s.prefix + '-1']
 
 
 def test_rejected_upload_fails_the_job_and_the_next_job_retries(ingress, tar):
@@ -228,7 +278,7 @@ def test_stale_phase_of_an_earlier_incarnation_is_ended_first(ingress, tar):
             assert fake.phase == s.prefix + '-1'
         await s.aclose()
     asyncio.run(main())
-    assert fake.log[:2] == [('end', s.prefix + '-7'), ('begin', s.prefix + '-1')]
+    assert fake.log[:3] == [('end', s.prefix + '-7'), ('cancel', s.prefix + '-7'), ('begin', s.prefix + '-1')]
 
 
 def test_foreign_phase_is_left_alone(ingress, tar):
@@ -349,3 +399,20 @@ def test_farm_expander_returns_results_in_parent_order(ingress, tar, monkeypatch
         return out
     out = asyncio.run(main())
     assert [r.parent_id for r in out] == [f'p{i}' for i in range(8)] and all(len(r.children) == 4 for r in out)
+
+
+def test_strict_begin_needs_the_phase_opened(ingress, tar):
+    # Codex review of 53424ae0: a 200 that opened no phase must fail the job, not run it without a phase.
+    name, _ = adapter_identity(tar)
+    fake = ingress(committed={name})
+    fake.begin_no_phase = 1
+    s = session(tar)
+
+    async def main():
+        with pytest.raises(RuntimeError, match='not opened'):
+            async with s.job():
+                pass
+        async with s.job():                    # the next job opens a phase normally
+            assert fake.phase == s.phase_id
+        await s.aclose()
+    asyncio.run(main())

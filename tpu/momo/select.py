@@ -19,6 +19,7 @@ strength lowered to 8 so those cells can move within 78 jobs, one draw per write
 """
 from __future__ import annotations
 
+import math
 import random
 from collections import Counter
 from dataclasses import dataclass, field
@@ -45,8 +46,11 @@ class TableSelector:
         bad = {m: p for m, p in home_prior.items() if not 0.0 < float(p) < 1.0}
         if bad:
             raise ValueError(f'home_prior rates must be in (0, 1): {bad}')
-        if not 0.0 < rho <= 1.0 or k_own <= 0 or k_off <= 0:
-            raise ValueError('need 0 < rho <= 1, k_own > 0, k_off > 0')
+        if not all(math.isfinite(float(x)) for x in (rho, k_own, k_off)) or not 0.0 < rho <= 1.0 \
+                or k_own <= 0 or k_off <= 0:
+            raise ValueError('need finite 0 < rho <= 1, k_own > 0, k_off > 0')
+        if any('|' in m for m in self.models):
+            raise ValueError("model tags must not contain '|' (checkpoint cell keys are 'model|writer')")
         self.p = {m: float(home_prior[m]) for m in self.models}
         self.rho, self.k_own, self.k_off, self.uniform = float(rho), float(k_own), float(k_off), bool(uniform)
         self.rng = random.Random(seed)
@@ -103,14 +107,17 @@ class TableSelector:
     # ------------------------------------------------------------------ persistence / reporting
     def to_dict(self) -> dict:
         return dict(format=FORMAT, cells={f'{m}|{w}': v for (m, w), v in sorted(self.rec.items())}, rr=dict(self.rr),
-                    home_prior=self.p, rho=self.rho, k_own=self.k_own, k_off=self.k_off, uniform=self.uniform)
+                    home_prior=self.p, rho=self.rho, k_own=self.k_own, k_off=self.k_off, uniform=self.uniform,
+                    adapters={m: [[a.name, a.ref] for a in ads] for m, ads in self.by_model.items()})   # rr indexes these
 
     def load(self, d: dict) -> None:
         if d.get('format') != FORMAT:
             raise ValueError(f'checkpoint selector records have format {d.get("format")!r}, not {FORMAT!r} '
                              '(written by another selection rule): start a fresh out_dir')
-        if d.get('home_prior') != self.p or d.get('uniform', False) != self.uniform:
-            raise ValueError('checkpoint was written with another home_prior / rule; the spec must match to resume')
+        mine = self.to_dict()
+        diff = [k for k in ('home_prior', 'rho', 'k_own', 'k_off', 'uniform', 'adapters') if d.get(k) != mine[k]]
+        if diff:
+            raise ValueError(f'checkpoint was written with another {diff}; the spec must match to resume')
         self.rec = {tuple(k.split('|', 1)): list(v) for k, v in d['cells'].items()}
         self.rr.update({m: int(v) for m, v in d.get('rr', {}).items() if m in self.rr})
 

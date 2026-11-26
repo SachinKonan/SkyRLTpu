@@ -49,6 +49,18 @@ async def sampling_phase(url=None, *, bootstrap=False, expected_n=None, metrics=
                     detail = exc.response.text[:200] if isinstance(exc, httpx.HTTPStatusError) else str(exc)
                     raise RuntimeError(f'sampling phase {phase} not opened: {type(exc).__name__}: {detail}') from exc
                 log.warning('External inference preparation unavailable (%s); using local engines', type(exc).__name__)
+            else:
+                if strict:
+                    # A 200 can still mean "no phase" ({'enabled': False}, {'ready': False, 'reason': 'no committed
+                    # adapter'}): require the ingress to report OUR phase as the open one (farms may still be
+                    # unready; they are acquired after begin).
+                    try:
+                        opened = response.json().get('phase')
+                    except ValueError:
+                        opened = None
+                    if opened != phase:
+                        raise RuntimeError(f'sampling phase {phase} not opened: ingress answered '
+                                           f'{response.text[:200]}')
             yield
         finally:
             heartbeat.cancel()

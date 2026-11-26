@@ -39,15 +39,19 @@ class _Request:
         return self.body
 
 
-@pytest.mark.parametrize('admission_lease,phase_id,cancels', [(False, 'p1', True), (True, 'p1', False),
-                                                              (False, 'stale', False)])
-def test_phase_end_cancels_dead_client_generation(tmp_path, admission_lease, phase_id, cancels):
+@pytest.mark.parametrize('admission_lease,phase_id,flag,cancels', [
+    (False, 'p1', True, True),        # external driver asks at run end / for an earlier process's phase
+    (False, 'p1', False, False),      # an ordinary end (linger, strict-begin cleanup, reopen): never cancels
+    (True, 'p1', True, False),        # training runs (admission lease on): never cancels
+    (False, 'stale', True, False)])   # not the current phase: never cancels
+def test_phase_end_cancels_dead_client_generation(tmp_path, admission_lease, phase_id, flag, cancels):
     async def main():
         gw = _gateway(tmp_path, admission_lease)
         gen = asyncio.create_task(gw.track_operation(asyncio.sleep(30), generation=True))
         upload = asyncio.create_task(gw.track_operation(asyncio.sleep(30)))
         await asyncio.sleep(0.05)
-        result = await gw.end_borrowing(_Request({'phase_id': phase_id}))
+        body = {'phase_id': phase_id, **({'cancel_generation': True} if flag else {})}
+        result = await gw.end_borrowing(_Request(body))
         await asyncio.sleep(0.05)
         assert gw.borrower.ended == [phase_id]
         assert result.get('generation_cancelled', 0) == (1 if cancels else 0)

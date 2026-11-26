@@ -61,7 +61,7 @@ def block(tmp_path):
     spec = {'block': 'test-b1', 'problem': 'circuit', 'out_dir': str(tmp_path / 'out'),
             'budget': {'jobs': 12, 'parents_per_job': 8, 'children': 4}, 'pending_cap': 1,
             'selection': {'home_prior': {'gemma': 0.2, 'qwen': 0.15}},
-            'seed': 3, 'eps': 0.0, 'max_outstanding': 2, 'checkpoint_every': 3, 'max_failures': 5,
+            'seed': 3, 'eps': 0.001, 'max_outstanding': 2, 'checkpoint_every': 3, 'max_failures': 5,
             'trees': trees, 'models': models, 'adapters': adapters}
 
     def write(s=None, name='spec.json'):
@@ -404,3 +404,12 @@ def test_failure_handling_keys(block):
     for key, bad in (('job_timeout_seconds', -1), ('failure_backoff_seconds', 'x'), ('max_identical_failures', 0)):
         with pytest.raises(cli.SpecError, match=key):
             cli.load_spec(write(dict(_copy(spec), **{key: bad}), 'c.json'))
+
+
+@pytest.mark.parametrize('eps', [0, 0.0, -1e-3, float('nan'), float('inf')])
+def test_eps_must_be_a_positive_finite_noise_floor(block, eps):
+    spec, write = block
+    s = json.loads(json.dumps(spec))
+    s['eps'] = eps
+    with pytest.raises(cli.SpecError, match='eps must be > 0'):
+        cli.load_spec(write(s))
