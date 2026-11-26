@@ -59,7 +59,8 @@ def block(tmp_path):
             ready.write_text(json.dumps({'url': f'http://127.0.0.1:{8000 + 10 * mi + si}'}))
             adapters.append({'name': f'{model}-s{si}-a12', 'model': model, 'tar': str(tar), 'ingress_ready': str(ready)})
     spec = {'block': 'test-b1', 'problem': 'circuit', 'out_dir': str(tmp_path / 'out'),
-            'budget': {'jobs': 12, 'parents_per_job': 8, 'children': 4}, 'pending_cap': 1, 'thompson_K': 20,
+            'budget': {'jobs': 12, 'parents_per_job': 8, 'children': 4}, 'pending_cap': 1,
+            'selection': {'home_prior': {'gemma': 0.2, 'qwen': 0.15}},
             'seed': 3, 'eps': 0.0, 'max_outstanding': 2, 'checkpoint_every': 3, 'max_failures': 5,
             'trees': trees, 'models': models, 'adapters': adapters}
 
@@ -126,6 +127,7 @@ def test_adapter_model_must_be_a_tree_writer_tag(block):
     for a in s['adapters']:
         if a['model'] == 'qwen':
             a['model'] = 'qwen35'
+    s['selection']['home_prior']['qwen35'] = s['selection']['home_prior'].pop('qwen')
     path = write(s)
     cli.load_spec(path)                         # structurally fine ...
     with pytest.raises(cli.SpecError, match=r"adapter models \['qwen35'\] match no writer tag"):
@@ -221,7 +223,7 @@ def test_dry_run_end_to_end(block):
     assert set(final['writer'].values()) == {'gemma', 'qwen'}
     assert final['states']
     # Thompson trials: one per expanded parent
-    assert sum(v[1] for v in ck['records'].values()) == b['jobs'] * b['parents_per_job']
+    assert sum(v[1] for v in ck['records']['cells'].values()) == b['jobs'] * b['parents_per_job']
     # a second fresh run into the same out_dir is refused
     with pytest.raises(cli.SpecError, match='previous run'):
         cli.main([write(), '--dry-run'])

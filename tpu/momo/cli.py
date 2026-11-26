@@ -10,9 +10,14 @@ Block spec (JSON; unknown keys are rejected):
   "out_dir": "/path/out",                      # checkpoint.json, jobs.jsonl, pool_final.json, summary.json
   "budget": {"jobs": 78, "parents_per_job": 8, "children": 32},   # programs = jobs x parents x children
   "pending_cap": 1,                            # max jobs in flight per state
-  "thompson_K": 20, "seed": 0,                 # prior strength; selector RNG seed
-  "eps": 0.0,                                  # win margin on the tree value scale (circuit: grading noise)
-  "max_outstanding": 16, "checkpoint_every": 4, "max_failures": 50,
+  "selection": {                               # model choice (tpu/momo/select.py TableSelector)
+     "rule": "table",                          # "table" (Thompson over model x writer) | "uniform" (control arm)
+     "home_prior": {"gemma": 0.22, "qwen": 0.16},   # REQUIRED: each model's own win rate, exploration steps 10-12
+     "rho": 0.5, "k_own": 20, "k_off": 8},     # other-writer prior = rho x home rate; prior strengths
+  "seed": 0,                                   # selector RNG seed
+  "eps": 0.001,                                # REQUIRED win margin on the VALUE scale = re-grade noise floor
+                                               # (Erdos 1e-9; circuit ~1e-3 = 4e-3 cost at cost ~1)
+  "max_outstanding": 16, "max_waiting_per_model": 1, "checkpoint_every": 4, "max_failures": 50,
   "job_timeout_seconds": 10800,                # one job; a hung job is cancelled and refunded (0 = no limit)
   "failure_backoff_seconds": 30,               # a model's wait after a failure, doubling per further failure (max 30 min)
   "max_identical_failures": 8,                 # stop after this many consecutive identical failures of one model
@@ -75,14 +80,16 @@ from pathlib import Path
 
 from .pool import ChildResult, ParentResult, Pool, TreeSource, atomic_write_json
 from .runner import Expander, MomoRunner, RunConfig
-from .select import Adapter, ThompsonSelector
+from .select import Adapter, TableSelector
 
 logger = logging.getLogger('tpu.momo.cli')
 
-TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'thompson_K', 'seed', 'eps', 'max_outstanding',
+TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'selection', 'seed', 'eps', 'max_outstanding',
+            'max_waiting_per_model',
             'checkpoint_every', 'max_failures', 'job_timeout_seconds', 'failure_backoff_seconds',
             'max_identical_failures', 'grading_model', 'trees', 'models', 'adapters'}
-REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters'}
+REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters', 'selection', 'eps'}
+SELECTION_KEYS = {'rule', 'home_prior', 'rho', 'k_own', 'k_off'}
 BUDGET_KEYS = {'jobs', 'parents_per_job', 'children'}
 TREE_KEYS = {'tree_id', 'owner', 'path'}
 MODEL_KEYS = {'farm': {'kind', 'slots', 'client_env', 'overrides'}, 'tinker': {'kind', 'slots', 'shim_url'}}
@@ -142,6 +149,27 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
     for k in ('pending_cap', 'max_outstanding', 'checkpoint_every', 'max_failures', 'max_identical_failures'):
         if k in spec and not _pos_int(spec[k]):
             raise SpecError(f'{k} must be a positive integer')
+    if 'max_waiting_per_model' in spec and (not isinstance(spec['max_waiting_per_model'], int)
+                                            or isinstance(spec['max_waiting_per_model'], bool)
+                                            or spec['max_waiting_per_model'] < 0):
+        raise SpecError('max_waiting_per_model must be a non-negative integer (0 = no limit)')
+    if isinstance(spec['eps'], bool) or not isinstance(spec['eps'], (int, float)) or spec['eps'] < 0:
+        raise SpecError('eps must be a non-negative number (the re-grade noise floor on the value scale)')
+    sel = spec['selection']
+    if not isinstance(sel, dict):
+        raise SpecError('selection: expected an object')
+    _check_keys(sel, SELECTION_KEYS, {'home_prior'}, 'selection')
+    if sel.get('rule', 'table') not in ('table', 'uniform'):
+        raise SpecError("selection.rule must be 'table' or 'uniform'")
+    hp = sel['home_prior']
+    if not isinstance(hp, dict) or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < 1
+                                           for v in hp.values()):
+        raise SpecError('selection.home_prior: expected {model: rate in (0, 1)}')
+    for k in ('rho', 'k_own', 'k_off'):
+        if k in sel and (isinstance(sel[k], bool) or not isinstance(sel[k], (int, float)) or sel[k] <= 0):
+            raise SpecError(f'selection.{k} must be a positive number')
+    if sel.get('rho', 0.5) > 1:
+        raise SpecError('selection.rho must be <= 1')
     for k in ('job_timeout_seconds', 'failure_backoff_seconds'):
         if k in spec and (isinstance(spec[k], bool) or not isinstance(spec[k], (int, float)) or spec[k] < 0):
             raise SpecError(f'{k} must be a non-negative number')
@@ -195,6 +223,9 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
     unused = set(spec['models']) - {a['model'] for a in spec['adapters']}
     if unused:
         raise SpecError(f'models without adapters: {sorted(unused)}')
+    no_prior = sorted(set(spec['models']) - set(spec['selection']['home_prior']))
+    if no_prior:
+        raise SpecError(f'selection.home_prior has no rate for models {no_prior}')
     if 'grading_model' in spec and spec['models'].get(spec['grading_model'], {}).get('kind') != 'farm':
         raise SpecError(f"grading_model {spec['grading_model']!r} is not a farm model")
     return spec
@@ -407,7 +438,8 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
     b = spec['budget']
     ppj, ch = b.get('parents_per_job', 8), b.get('children', 32)
     cfg = RunConfig(budget_programs=b['jobs'] * ppj * ch, parents_per_job=ppj, children=ch, eps=float(spec.get('eps', 0.0)),
-                    max_outstanding=int(spec.get('max_outstanding', 16)), max_failures=int(spec.get('max_failures', 50)),
+                    max_outstanding=int(spec.get('max_outstanding', 16)),
+                    max_waiting_per_model=int(spec.get('max_waiting_per_model', 1)), max_failures=int(spec.get('max_failures', 50)),
                     checkpoint_every=int(spec.get('checkpoint_every', 4)), checkpoint_path=str(out / 'checkpoint.json'),
                     log_path=str(out / 'jobs.jsonl'), job_timeout=float(spec.get('job_timeout_seconds', 3 * 3600)) or None,
                     backoff_base=float(spec.get('failure_backoff_seconds', 30)),
@@ -419,7 +451,10 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
             adapters.append(Adapter(a['name'], a['model'], a['tar'], {}))
         else:
             adapters.append(Adapter(a['name'], a['model'], a['sampler_path'], {'key_name': a['key_name']}))
-    selector = ThompsonSelector(adapters, K=float(spec.get('thompson_K', 20.0)), seed=spec.get('seed'))
+    sel = spec['selection']
+    selector = TableSelector(adapters, sel['home_prior'], rho=float(sel.get('rho', 0.5)),
+                             k_own=float(sel.get('k_own', 20.0)), k_off=float(sel.get('k_off', 8.0)),
+                             seed=spec.get('seed'), uniform=sel.get('rule', 'table') == 'uniform')
     slots = {m: mc['slots'] for m, mc in spec['models'].items()}
     if dry_run:
         expanders = {m: FakeExpander((spec.get('seed') or 0) + i) for i, m in enumerate(sorted(spec['models']))}

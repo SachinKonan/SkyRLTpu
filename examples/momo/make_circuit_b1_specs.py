@@ -31,7 +31,10 @@ def spec(name, jobs):
     return {
         'block': name, 'problem': 'circuit', 'out_dir': f'{R}/momo/out/{name}',
         'budget': {'jobs': jobs, 'parents_per_job': 8, 'children': 32},
-        'pending_cap': 1, 'thompson_K': 20, 'seed': 0, 'eps': 0.0,
+        'pending_cap': 1, 'seed': 0, 'eps': 0.001,
+        # home_prior: own better-than-parent rate (best child beats parent by > 4e-3 cost) in the block's exploration
+        # steps 10-12, from rq4-local/rebut/analysis/momo_replay (block_priors); eps = that floor on the value scale
+        'selection': {'rule': 'table', 'home_prior': {'gemma': 0.226, 'qwen': 0.164}, 'rho': 0.5, 'k_own': 20, 'k_off': 8},
         'max_outstanding': 8, 'checkpoint_every': 2 if jobs < 10 else 4, 'max_failures': 50,
         'trees': [{'tree_id': f'circuit-{m}-s{s}', 'owner': t, 'path': tree(m, s)} for m, t in MODELS.items() for s in SEEDS],
         'models': {t: {'kind': 'farm', 'slots': 4, 'client_env': f'{run(m, 1)}/ingress-client-env.json'}

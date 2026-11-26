@@ -8,9 +8,9 @@
   "children": 32
  },
  "pending_cap": 1,
- "thompson_K": 20,
+ "selection": {"rule": "table", "home_prior": {"gemma": 0.226, "qwen": 0.164}, "rho": 0.5, "k_own": 20, "k_off": 8},
  "seed": 0,
- "eps": 0.0,
+ "eps": 0.001,
  "max_outstanding": 8,
  "checkpoint_every": 2,
  "max_failures": 50,

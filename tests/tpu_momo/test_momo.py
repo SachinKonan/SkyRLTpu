@@ -1,4 +1,4 @@
-"""CPU tests for the MOMO pool, Thompson selector and async runner (fakes only, no hardware)."""
+"""CPU tests for the MOMO pool, model x writer selector and async runner (fakes only, no hardware)."""
 import asyncio
 import json
 import os
@@ -9,7 +9,7 @@ import pytest
 
 from tpu.momo.pool import ChildResult, ParentResult, Pool, TreeSource
 from tpu.momo.runner import Expander, MomoRunner, RunConfig
-from tpu.momo.select import Adapter, ThompsonSelector
+from tpu.momo.select import Adapter, TableSelector
 
 
 def make_tree(path, tree_id, owner, n_roots=4, depth=3, branch=2, base=0.5, seed=0):
@@ -89,15 +89,22 @@ def adapters():
     return [Adapter(f'{m}-a{i}', m, f'/tars/{m}{i}.tar') for m in ('gemma', 'qwen') for i in range(3)]
 
 
-def build(pool_sources, budget, p_win=None, cap=1, seed=0, ckpt=None, fail_every=0, max_out=6):
+HP = {'gemma': 0.3, 'qwen': 0.3}
+
+
+def selector(seed=0, **kw):
+    return TableSelector(adapters(), kw.pop('home_prior', HP), seed=seed, **kw)
+
+
+def build(pool_sources, budget, p_win=None, cap=1, seed=0, ckpt=None, fail_every=0, max_out=6, max_wait=1, eps=0.0):
     pool = Pool.from_trees(pool_sources, pending_cap=cap)
     checks = {}
     ref = [pool]
     p_win = p_win or {'gemma': 0.5, 'qwen': 0.1}
     exps = {m: FakeExpander(ref, p_win, checks, seed=seed + k, fail_every=fail_every) for k, m in enumerate(('gemma', 'qwen'))}
     cfg = RunConfig(budget_programs=budget, parents_per_job=8, children=32, max_outstanding=max_out,
-                    checkpoint_path=ckpt, checkpoint_every=1, backoff_base=0.0)
-    sel = ThompsonSelector(adapters(), K=20, seed=seed)
+                    checkpoint_path=ckpt, checkpoint_every=1, backoff_base=0.0, max_waiting_per_model=max_wait, eps=eps)
+    sel = selector(seed)
     return MomoRunner(pool, sel, exps, {'gemma': 3, 'qwen': 3}, cfg), checks, ref
 
 
@@ -134,40 +141,91 @@ def test_virtual_loss_spreads_parents(pool_sources):
     assert not ({p['id'] for p in a} & {p['id'] for p in b})
 
 
-def test_thompson_uniform_at_start_then_shifts():
-    sel = ThompsonSelector(adapters(), K=20, seed=1)
-    c = Counter(sel.choose(['gemma'] * 8).name for _ in range(6000))
-    shares = [v / 6000 for v in c.values()]
-    assert len(c) == 6 and max(shares) - min(shares) < 0.05          # equal prior -> ~uniform
-    g = [a for a in sel.adapters if a.model == 'gemma'][0]
-    q = [a for a in sel.adapters if a.model == 'qwen'][0]
-    for _ in range(200):
-        sel.record(g, 'gemma', True)
-        sel.record(q, 'gemma', False)
-    c = Counter(sel.choose(['gemma'] * 8).model for _ in range(2000))
-    assert c['gemma'] > 0.9 * 2000                                    # pooled evidence lifts all gemma adapters
-    other_g = [a for a in sel.adapters if a.model == 'gemma'][1]
-    assert sel.posterior(other_g, 'own')[0] > 20 * 0.5                # sibling's prior moved up with the model
+def test_home_prior_then_evidence_moves_the_choice():
+    sel = selector(1)
+    share = lambda writers: Counter(sel.choose_model(writers) for _ in range(4000))['gemma'] / 4000
+    assert share(['gemma'] * 8) > 0.75 and share(['qwen'] * 8) < 0.25     # each model starts favoured on its own states
+    assert 0.35 < share(['gemma'] * 4 + ['qwen'] * 4) < 0.65              # equal home rates, mixed job: ~even
+    g = sel.by_model['gemma'][0]
+    for _ in range(60):                                                   # gemma turns out strong on qwen's states
+        sel.record(g, 'qwen', True)
+    assert share(['qwen'] * 8) > 0.75
+    assert sel.rec[('gemma', 'qwen')] == [60, 60] and ('qwen', 'qwen') not in sel.rec
 
 
-def test_own_other_routing():
-    sel = ThompsonSelector(adapters(), K=20, seed=2)
-    g = [a for a in sel.adapters if a.model == 'gemma'][0]
-    sel.record(g, 'gemma', True)
-    sel.record(g, 'qwen', False)
-    assert sel.rec[(g.name, 'own')] == [1, 1]
-    assert sel.rec[(g.name, 'other')] == [0, 1]
-    assert sel.kind_for(g, ['gemma'] * 5 + ['qwen'] * 3) == 'own'
-    assert sel.kind_for(g, ['gemma'] * 4 + ['qwen'] * 4) == 'other'
+def test_one_draw_per_writer_and_round_robin_adapters():
+    sel = selector(2)
+    names = [sel.choose(['gemma'] * 8, allowed_models={'gemma'}).name for _ in range(7)]
+    assert names == ['gemma-a0', 'gemma-a1', 'gemma-a2', 'gemma-a0', 'gemma-a1', 'gemma-a2', 'gemma-a0']
+    calls = []
+    real = sel.rng.betavariate
+    sel.rng.betavariate = lambda a, b: calls.append((a, b)) or real(a, b)
+    sel.choose_model(['gemma'] * 5 + ['qwen'] * 3)
+    assert len(calls) == 4                                                # 2 models x 2 writers, not x 8 parents
+    assert calls[0] == (20 * 0.3, 20 * 0.7) and calls[1] == (8 * 0.15, 8 * 0.85)   # gemma: own, then other
+
+
+def test_unknown_writer_counts_as_another_models():
+    sel = selector(3)
+    assert sel.prior('gemma', '?') == (0.15, 8.0) and sel.prior('gemma', 'gemma') == (0.3, 20.0)
+
+
+def test_uniform_rule_ignores_the_table():
+    sel = selector(4, uniform=True)
+    c = Counter(sel.choose_model(['gemma'] * 8) for _ in range(4000))
+    assert abs(c['gemma'] / 4000 - 0.5) < 0.05
+
+
+def test_selector_rejects_missing_prior_and_old_records():
+    with pytest.raises(ValueError, match='home_prior'):
+        TableSelector(adapters(), {'gemma': 0.3})
+    sel = selector(5)
+    with pytest.raises(ValueError, match='format'):
+        sel.load({'gemma-a0|own': [1, 2]})                                # an own/other checkpoint
+    d = sel.to_dict()
+    with pytest.raises(ValueError, match='home_prior'):
+        selector(5, home_prior={'gemma': 0.3, 'qwen': 0.2}).load(d)
 
 
 def test_better_model_gets_more_jobs(pool_sources):
     r, _, _ = build(pool_sources, 60 * 256, p_win={'gemma': 0.9, 'qwen': 0.02})
     out = asyncio.run(r.run())
     trials = Counter()
-    for key, (w, n) in out['records'].items():
-        trials[key.split('-')[0]] += n
+    for key, (w, n) in out['records']['cells'].items():
+        trials[key.split('|')[0]] += n
     assert trials['gemma'] > trials['qwen']
+    assert out['table']['gemma on gemma']['trials'] == out['records']['cells'].get('gemma|gemma', [0, 0])[1]
+
+
+def test_waiting_jobs_per_model_are_capped(pool_sources):
+    seen = []
+
+    class Watch(FakeExpander):
+        async def expand(self, adapter, parents, children):
+            seen.append(max(q.qsize() for q in runner.queues.values()))
+            return await super().expand(adapter, parents, children)
+
+    runner, checks, ref = build(pool_sources, 30 * 256, max_out=12)
+    runner.exp = {m: Watch(ref, {'gemma': 0.5, 'qwen': 0.5}, checks, seed=k) for k, m in enumerate(('gemma', 'qwen'))}
+    runner.slots = {'gemma': 1, 'qwen': 1}
+    asyncio.run(runner.run())
+    assert runner.completed_programs == 30 * 256 and max(seen) <= 1
+
+
+def test_copies_of_the_parent_are_not_wins(pool_sources):
+    class Copier(Expander):
+        async def expand(self, adapter, parents, children):
+            return [ParentResult(p['id'], [ChildResult(code=p['code'] or 'x', value=float(p['value']) + 1.0)]
+                                 + [ChildResult(code='', value=None)] * (children - 1)) for p in parents]
+
+    runner, _, _ = build(pool_sources, 4 * 256)
+    runner.exp = {m: Copier() for m in ('gemma', 'qwen')}
+    out = asyncio.run(runner.run())
+    coded = sum(n for w, n in out['records']['cells'].values())
+    assert coded == 4 * 8
+    # parents with code: the copy is excluded, no win; empty roots (code '') can still win
+    roots = sum(1 for p in runner.pool.states if p['id'] in runner.pool.initial_ids)
+    assert sum(w for w, n in out['records']['cells'].values()) <= roots
 
 
 def test_failures_refunded(pool_sources):
@@ -182,14 +240,14 @@ def test_resume_from_checkpoint(pool_sources, tmp_path):
     r, _, _ = build(pool_sources, 10 * 256, ckpt=ck)
     asyncio.run(r.run())
     saved = json.load(open(ck))
-    n_states, trials = len(saved['pool']['states']), sum(v[1] for v in saved['records'].values())
-    sel = ThompsonSelector(adapters(), K=20, seed=3)
+    n_states, trials = len(saved['pool']['states']), sum(v[1] for v in saved['records']['cells'].values())
+    sel = selector(3)
     ref = [None]
     exps = {m: FakeExpander(ref, {'gemma': 0.5, 'qwen': 0.1}, {}, seed=9) for m in ('gemma', 'qwen')}
     cfg = RunConfig(budget_programs=20 * 256, checkpoint_path=ck, checkpoint_every=1)
     r2 = MomoRunner.resume(ck, sel, exps, {'gemma': 2, 'qwen': 2}, cfg)
     ref[0] = r2.pool
-    assert len(r2.pool.states) == n_states and sum(v[1] for v in sel.to_dict().values()) == trials
+    assert len(r2.pool.states) == n_states and sum(v[1] for v in sel.to_dict()['cells'].values()) == trials
     out = asyncio.run(r2.run())
     assert out['completed_programs'] == 20 * 256
 
@@ -290,7 +348,7 @@ def test_resume_restores_the_selector_rng(pool_sources, tmp_path):
     r, _, _ = build(pool_sources, 6 * 256, ckpt=ck, seed=5)
     asyncio.run(r.run())
     state = r.sel.rng.getstate()
-    sel = ThompsonSelector(adapters(), K=20, seed=5)             # same seed: would restart the stream
+    sel = selector(5)                                            # same seed: would restart the stream
     r2 = MomoRunner.resume(ck, sel, r.exp, {'gemma': 1, 'qwen': 1}, RunConfig(budget_programs=6 * 256))
     assert r2.sel.rng.getstate() == state
     nxt = [r.sel.choose(['gemma'] * 8).name for _ in range(20)]

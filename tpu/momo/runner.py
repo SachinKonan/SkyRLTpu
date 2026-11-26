@@ -2,12 +2,15 @@
 
 dispatch (whenever outstanding work < max_outstanding and budget is left):
     parents = pool.select(k)            # PUCT + virtual loss + lineage blocking, done at dispatch
-    adapter = thompson(parent writers)  # hierarchical Thompson over all adapters
+    adapter = selector(parent writers)  # Thompson over the model x writer table, then the model's next adapter
     reserve parents; charge budget (len(parents) x children programs); put the job on adapter.model's queue
+    dispatch pauses while any model has max_waiting_per_model jobs waiting (default 1): parents and model are
+    chosen when work can start, so reserved parents and the table's counts stay fresh
 worker (one per slot of each model):
     wait out the model's failure backoff, then
     job -> expander[model].expand(adapter, parents, children) within job_timeout -> graded children
-    pool.commit, Thompson records (win = best valid child beats parent by > eps), jobs.jsonl row
+    pool.commit, table records (win = best valid child, copies of the parent excluded, beats parent by > eps),
+    jobs.jsonl row
     failure (exception or timeout, nothing committed): refund the budget, back off the model, retry later (bounded)
     always: release the parents' pending marks
 checkpoint (pool + records + counters + selector RNG) every `checkpoint_every` completed jobs and whenever run()
@@ -23,7 +26,7 @@ import time
 from dataclasses import dataclass, field
 
 from .pool import ParentResult, Pool, atomic_write_json
-from .select import Adapter, ThompsonSelector
+from .select import Adapter, TableSelector
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +55,10 @@ class RunConfig:
     budget_programs: int                 # e.g. 39 steps x 512 = 19,968
     parents_per_job: int = 8
     children: int = 32
-    eps: float = 0.0                     # win margin on the value scale (circuit: grading noise)
+    eps: float = 0.0                     # win margin on the VALUE scale: the re-grade noise floor (Erdos 1e-9;
+                                         # circuit 4e-3 cost ~ 1e-3 in value = 1/(1+cost) at cost ~1)
     max_outstanding: int = 16            # queued + running jobs; keep ~ total slots so parents stay fresh
+    max_waiting_per_model: int = 1       # dispatch pauses while a model has this many jobs waiting (0 = no limit)
     max_failures: int = 50               # failed jobs (refunded) before the run aborts
     checkpoint_every: int = 4
     checkpoint_path: str | None = None
@@ -79,7 +84,7 @@ async def _expand_within(coro, timeout: float | None):
 
 
 class MomoRunner:
-    def __init__(self, pool: Pool, selector: ThompsonSelector, expanders: dict[str, Expander],
+    def __init__(self, pool: Pool, selector: TableSelector, expanders: dict[str, Expander],
                  slots: dict[str, int], cfg: RunConfig, *, completed_programs: int = 0, jobs_done: int = 0):
         missing = {a.model for a in selector.adapters} - set(expanders)
         if missing:
@@ -127,11 +132,15 @@ class MomoRunner:
         self.queues[adapter.model].put_nowait(job)
         return True
 
+    def _room(self) -> bool:
+        lim = self.cfg.max_waiting_per_model
+        return not lim or all(q.qsize() < lim for q in self.queues.values())
+
     async def _dispatcher(self):
         while True:
             if self.fatal:
                 raise self.fatal
-            while self.outstanding < self.cfg.max_outstanding and self._dispatch_one():
+            while self.outstanding < self.cfg.max_outstanding and self._room() and self._dispatch_one():
                 pass
             if self.outstanding == 0:
                 if self._remaining() < self.cfg.children:
@@ -147,6 +156,7 @@ class MomoRunner:
             job = await q.get()
             if job is None:
                 return
+            self.changed.set()      # a waiting slot freed up: the dispatcher may choose the next job now
             ids = [p['id'] for p in job.parents]
             try:
                 wait = self.backoff_until[model] - time.monotonic()
@@ -208,7 +218,10 @@ class MomoRunner:
             valid = [c.value for c in pr.children if c.value is not None]
             valid_per_parent.append(len(valid))
             children_per_parent.append(len(pr.children))
-            win = bool(valid) and pv is not None and max(valid) > float(pv) + self.cfg.eps
+            pcode = (parent or {}).get('code') or ''
+            # A child that re-emits the parent's code is a re-grade of the parent, not an improvement.
+            new = [c.value for c in pr.children if c.value is not None and not (pcode and c.code == pcode)]
+            win = bool(new) and pv is not None and max(new) > float(pv) + self.cfg.eps
             wins += win
             self.sel.record(job.adapter, self.pool.writer.get(pr.parent_id, '?'), win)
         self.completed_programs += job.programs
@@ -239,7 +252,7 @@ class MomoRunner:
                                      selector_rng=[version, list(internal), gauss]))
 
     @classmethod
-    def resume(cls, path: str, selector: ThompsonSelector, expanders, slots, cfg: RunConfig) -> 'MomoRunner':
+    def resume(cls, path: str, selector: TableSelector, expanders, slots, cfg: RunConfig) -> 'MomoRunner':
         """Restart from a checkpoint: jobs in flight at the crash are not in it, so their budget is simply not
         charged (refunded) and their parents carry no pending mark. The selector RNG continues where it stopped."""
         d = json.load(open(path))
@@ -284,5 +297,6 @@ class MomoRunner:
         return dict(best_value=self.pool._value(best), best_id=best['id'], best_writer=self.pool.writer.get(best['id']),
                     completed_programs=self.completed_programs, failed_jobs=self.failures,
                     jobs_done=self.jobs_done, max_pending_seen=self.max_pending_seen, records=self.sel.to_dict(),
+                    table=self.sel.table(),
                     model_jobs=dict(self.model_jobs),
                     model_share={m: n / self.jobs_done for m, n in sorted(self.model_jobs.items())} if self.jobs_done else {})
