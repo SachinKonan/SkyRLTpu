@@ -12,6 +12,15 @@ grades every candidate on the leased farms (no local grading pool).
 ``--driver simpletes`` runs the inference-only SimpleTES baseline instead of the
 bootstrap + frozen client, on the same ingress, leases and grading transport
 (tpu.simpletes.local_driver, imported from ``--simpletes-root``).
+
+``--driver ingress`` runs only the ingress, the farm lease loop and the reservation
+heartbeat for ONE (model, adapter): no bootstrap, no client child. With
+``--adapter-tar`` it uploads that adapter exactly as the frozen client does
+(same lora name ``frozen-<sha16>``, same retry rules), then writes
+``<run>/ingress-ready.json`` (url, instance, lora name, sha256) and the client
+environment a frozen client would get (``<run>/ingress-client-env.json``, mode
+0600) for an external driver (tpu.momo) to use, and blocks until SIGTERM. The
+reservation is closed (leases released) on exit and the ready file removed.
 """
 import argparse
 import json
@@ -482,6 +491,70 @@ class Run:
                 continue
             self.report('stray_child_killed', child_pid=pid)
 
+    def upload_adapter(self, deadline_seconds=1800.0):
+        """--driver ingress: commit the frozen adapter to this ingress as the frozen client does
+        (ttt_discover.rl.ensemble._frozen_adapter_client): lora name frozen-<sha16>, transport errors and 5xx
+        retry up to 30 min, any 4xx fails. Re-uploading the same adapter later (by the driver) is accepted."""
+        import hashlib
+        h = hashlib.sha256()
+        with open(self.args.adapter_tar, 'rb') as f:   # no hashlib.file_digest: the controller env may be < 3.11
+            for block in iter(lambda: f.read(1 << 20), b''):
+                h.update(block)
+        digest = h.hexdigest()
+        name = f'frozen-{digest[:16]}'
+        deadline, delay = time.monotonic() + deadline_seconds, 5.0
+        while True:
+            try:
+                with open(self.args.adapter_tar, 'rb') as stream:
+                    response = httpx.post(self.url + '/skyrl/v1/upload_lora_adapter', params={'lora_name': name},
+                                          headers={'X-Adapter-SHA256': digest, 'Content-Type': 'application/x-tar'},
+                                          content=stream, timeout=1800.0)
+                if response.status_code < 500:
+                    if response.status_code >= 400:
+                        raise RuntimeError(f'frozen adapter upload rejected {response.status_code}: '
+                                           f'{response.text[:300]}')
+                    break
+                reason = f'{response.status_code} {response.text[:200]}'
+            except httpx.TransportError as exc:
+                reason = f'{type(exc).__name__}: {exc}'
+            if time.monotonic() > deadline or self.stopping.is_set():
+                raise RuntimeError(f'frozen adapter upload kept failing: {reason}')
+            self.report('adapter_upload_retry', reason=reason[:300], delay=delay)
+            self.stopping.wait(delay)
+            delay = min(60.0, delay * 2)
+        receipt = response.json()
+        if receipt.get('sha256') != digest or receipt.get('lora_name') != name:
+            raise RuntimeError(f'ingress acknowledged {receipt!r}, expected {name} / {digest}')
+        self.report('adapter_committed', lora_name=name, sha256=digest, adapter_tar=str(self.args.adapter_tar))
+        return name, digest
+
+    def ingress_only(self):
+        """--driver ingress: publish the ready ingress for an external driver and hold it until SIGTERM."""
+        lora_name = digest = None
+        if self.args.adapter_tar:
+            lora_name, digest = self.upload_adapter()
+        env = child_environment(self.config, self.root, self.args, self.gcs)
+        env_path = self.run / 'ingress-client-env.json'
+        tmp = env_path.with_suffix('.tmp')
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump(env, f)
+        os.replace(tmp, env_path)
+        ready = dict(url=self.url, instance=self.instance, run_id=self.config.run_id, model=self.config.model,
+                     port=self.config.ports.inference, lora_name=lora_name, sha256=digest,
+                     adapter_tar=str(self.args.adapter_tar) if self.args.adapter_tar else None,
+                     client_env=str(env_path), pid=os.getpid(), time=time.time())
+        tmp = self.ready_path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(ready, indent=1))
+        os.replace(tmp, self.ready_path)
+        self.report('ingress_ready', **{k: v for k, v in ready.items() if k not in ('time', 'run_id', 'pid')})
+        while not self.stopping.wait(30):
+            pass
+
+    @property
+    def ready_path(self):
+        return self.run / 'ingress-ready.json'
+
     def main(self):
         signal.signal(signal.SIGTERM, self.stop)
         signal.signal(signal.SIGINT, self.stop)
@@ -492,7 +565,9 @@ class Run:
             threading.Thread(target=self.push_farms, name='farms', daemon=True).start()
             self.admit()
             threading.Thread(target=self.heartbeat, name='heartbeat', daemon=True).start()
-            if self.args.driver == 'simpletes':
+            if self.args.driver == 'ingress':
+                self.ingress_only()
+            elif self.args.driver == 'simpletes':
                 if not self.stopping.is_set():
                     threading.Thread(target=self.watch_progress, name='progress', daemon=True).start()
                     self.execute('simpletes', [str(self.args.python), '-m', 'tpu.simpletes.local_driver',
@@ -512,6 +587,9 @@ class Run:
         finally:
             self.stopping.set()
             self.reap_child()
+            if self.args.driver == 'ingress':
+                # A driver must never pick up a stale ready file for an ingress that is going away.
+                self.ready_path.unlink(missing_ok=True)
             if self.instance:
                 try:
                     self.reservation('close', self.config.inference.external_pool_release_timeout + 5)
@@ -556,8 +634,9 @@ def main():
                              'for the local ingress only)')
     parser.add_argument('--stall-seconds', type=float, default=3 * 3600,
                         help='Stop the client after this long holding a ready farm with no generation or grading')
-    parser.add_argument('--driver', choices=('ttd', 'simpletes'), default='ttd',
-                        help='ttd: bootstrap + frozen RQ4 client; simpletes: the SimpleTES baseline')
+    parser.add_argument('--driver', choices=('ttd', 'simpletes', 'ingress'), default='ttd',
+                        help='ttd: bootstrap + frozen RQ4 client; simpletes: the SimpleTES baseline; ingress: only '
+                             'the ingress + leases for one (model, adapter), for an external driver (tpu.momo)')
     parser.add_argument('--simpletes-spec', type=Path, help='SimpleTES spec JSON (--driver simpletes)')
     parser.add_argument('--simpletes-root', type=Path, help='Tree providing tpu/simpletes and third_party/simpletes')
     args = parser.parse_args()
