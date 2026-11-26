@@ -563,8 +563,7 @@ def main(argv=None) -> int:
     out = Path(spec['out_dir'])
     atomic_write_json(str(out / 'pool_final.json'), runner.pool.to_dict())
     summary.update(block=spec.get('block'), problem=spec['problem'], dry_run=args.dry_run,
-                   budget_programs=cfg.budget_programs, seconds=round(time.time() - t0, 1),
-                   model_share=runner.sel.model_share())
+                   budget_programs=cfg.budget_programs, seconds=round(time.time() - t0, 1))
     atomic_write_json(str(out / 'summary.json'), summary)
     print(json.dumps({k: v for k, v in summary.items() if k != 'records'}, indent=1))
     return 0

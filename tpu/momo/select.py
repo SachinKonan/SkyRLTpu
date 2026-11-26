@@ -69,11 +69,3 @@ class ThompsonSelector:
             name, kind = key.rsplit('|', 1)
             if (name, kind) in self.rec:
                 self.rec[(name, kind)] = list(v)
-
-    def model_share(self) -> dict[str, float]:
-        """Expected share of jobs per model under the current posteriors (Monte Carlo), for logging."""
-        counts: dict[str, int] = {}
-        for _ in range(2000):
-            a = self.choose([])
-            counts[a.model] = counts.get(a.model, 0) + 1
-        return {m: c / 2000 for m, c in counts.items()}

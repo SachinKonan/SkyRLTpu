@@ -95,6 +95,7 @@ class MomoRunner:
         self.changed = asyncio.Event()
         self._seq = jobs_done
         self.max_pending_seen = 0
+        self.model_jobs: dict[str, int] = {}     # completed jobs per model (summary model_share)
         # Per-model failure backoff. Jobs already in flight when a failure happens that fail too (a burst: ingress
         # down, farm lost) count once toward the streak and the identical-error stop.
         self.backoff_until = {m: 0.0 for m in expanders}
@@ -200,18 +201,24 @@ class MomoRunner:
         model = job.adapter.model
         added = self.pool.commit(results, writer_model=model, job_id=job.job_id)
         wins = 0
+        valid_per_parent, children_per_parent = [], []
         for pr in results:
             parent = self.pool.by_id.get(pr.parent_id)
             pv = parent.get('value') if parent else None
             valid = [c.value for c in pr.children if c.value is not None]
+            valid_per_parent.append(len(valid))
+            children_per_parent.append(len(pr.children))
             win = bool(valid) and pv is not None and max(valid) > float(pv) + self.cfg.eps
             wins += win
             self.sel.record(job.adapter, self.pool.writer.get(pr.parent_id, '?'), win)
         self.completed_programs += job.programs
         self.jobs_done += 1
+        self.model_jobs[model] = self.model_jobs.get(model, 0) + 1
         if self.cfg.log_path:
             row = dict(job=job.job_id, adapter=job.adapter.name, model=model, parents=[p['id'] for p in job.parents],
-                       writers=job.writers, wins=wins, added=len(added), best=self.pool._value(self.pool.best()),
+                       writers=job.writers, wins=wins, added=len(added),
+                       valid=sum(valid_per_parent), children=sum(children_per_parent),
+                       valid_per_parent=valid_per_parent, children_per_parent=children_per_parent, best=self.pool._value(self.pool.best()),
                        seconds=round(time.time() - job.dispatched_at, 1), completed_programs=self.completed_programs)
             with open(self.cfg.log_path, 'a') as f:
                 f.write(json.dumps(row) + '\n')
@@ -227,6 +234,7 @@ class MomoRunner:
         version, internal, gauss = self.sel.rng.getstate()
         atomic_write_json(path, dict(pool=pool, records=self.sel.to_dict(), completed_programs=self.completed_programs,
                                      jobs_done=self.jobs_done, failed_jobs=self.failures, dispatched_seq=self._seq,
+                                     model_jobs=self.model_jobs,
                                      budget_programs=self.cfg.budget_programs, saved_unix=time.time(),
                                      selector_rng=[version, list(internal), gauss]))
 
@@ -242,6 +250,7 @@ class MomoRunner:
             selector.rng.setstate((version, tuple(internal), gauss))
         r = cls(pool, selector, expanders, slots, cfg, completed_programs=d['completed_programs'], jobs_done=d['jobs_done'])
         r.failures = d.get('failed_jobs', 0)
+        r.model_jobs = dict(d.get('model_jobs') or {})
         # Job ids continue after every id dispatched before the checkpoint (jobs finish out of order, so jobs_done
         # can be below an id already committed to the pool).
         r._seq = max(r._seq, int(d.get('dispatched_seq', 0)))
@@ -274,4 +283,6 @@ class MomoRunner:
         best = self.pool.best()
         return dict(best_value=self.pool._value(best), best_id=best['id'], best_writer=self.pool.writer.get(best['id']),
                     completed_programs=self.completed_programs, failed_jobs=self.failures,
-                    jobs_done=self.jobs_done, max_pending_seen=self.max_pending_seen, records=self.sel.to_dict())
+                    jobs_done=self.jobs_done, max_pending_seen=self.max_pending_seen, records=self.sel.to_dict(),
+                    model_jobs=dict(self.model_jobs),
+                    model_share={m: n / self.jobs_done for m, n in sorted(self.model_jobs.items())} if self.jobs_done else {})

@@ -203,7 +203,19 @@ def test_dry_run_end_to_end(block):
     assert summary['jobs_done'] == b['jobs']
     assert summary['completed_programs'] == summary['budget_programs'] == b['jobs'] * b['parents_per_job'] * b['children']
     assert summary['dry_run'] is True and summary['failed_jobs'] == 0 and summary['max_pending_seen'] <= 1
+    # Smoke 2026-11-26: model_share was a Monte Carlo of choose([]) (reported qwen 1.0 for 4 gemma / 2 qwen jobs);
+    # it is now the completed jobs per model, matching jobs.jsonl.
+    per_model = {}
+    for r in rows:
+        per_model[r['model']] = per_model.get(r['model'], 0) + 1
+    assert summary['model_jobs'] == per_model
+    assert summary['model_share'] == {m: n / len(rows) for m, n in sorted(per_model.items())}
+    # valid counts per job and per parent, for the parity check against the freeze runs
+    for r in rows:
+        assert len(r['valid_per_parent']) == len(r['children_per_parent']) == len(r['parents'])
+        assert r['valid'] == sum(r['valid_per_parent']) <= r['children'] == sum(r['children_per_parent'])
     ck = json.loads((out / 'checkpoint.json').read_text())
+    assert ck['model_jobs'] == per_model
     assert ck['jobs_done'] == b['jobs'] and ck['completed_programs'] == summary['completed_programs']
     final = json.loads((out / 'pool_final.json').read_text())
     assert set(final['writer'].values()) == {'gemma', 'qwen'}
