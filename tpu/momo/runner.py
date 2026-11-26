@@ -33,6 +33,9 @@ class Expander:
     async def expand(self, adapter: Adapter, parents: list[dict], children: int) -> list[ParentResult]:
         raise NotImplementedError
 
+    async def aclose(self) -> None:
+        """Release what the expander holds (e.g. end its ingress phases); called when the run ends."""
+
 
 @dataclass
 class Job:
@@ -261,6 +264,8 @@ class MomoRunner:
                 if not w.done():
                     w.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
+            await asyncio.gather(*(e.aclose() for e in self.exp.values() if hasattr(e, 'aclose')),
+                                 return_exceptions=True)
             if self.cfg.checkpoint_path:
                 try:
                     self.checkpoint()

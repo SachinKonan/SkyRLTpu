@@ -1,0 +1,228 @@
+"""One MOMO farm adapter's ingress: its committed adapter and a refcounted borrowing phase.
+
+A remote-only ingress (local_notrain --driver ingress) routes /v1/completions to leased farms only inside a sampling
+phase that has the committed adapter published on the farm (run_borrowing.RunBorrower._eligible,
+multi_borrowing.MultiRunBorrower.begin), and it leases farms only while a phase is open (no admission lease in
+ingress mode). A frozen client opens one phase per sampling step through borrowing_phase.sampling_phase; MOMO jobs
+for one adapter overlap at random, so this session keeps ONE phase open while any job of the adapter is in flight:
+
+    first job in      -> check the adapter is committed (upload it only if not: an upload ends any open phase),
+                         end a stale phase of an earlier MOMO incarnation, then sampling_phase(begin + heartbeat)
+    while jobs > 0    -> every heartbeat interval check /status that the phase is still the open one; if the ingress
+                         lost it (restart, a concurrent upload) begin a new one
+    last job out      -> after `linger` seconds without a job, end the phase (the ingress releases its farms)
+
+Phase ids are '<prefix>-<cycle>' with prefix = momo-<hash(out_dir, adapter)>, stable across MOMO restarts, so a
+restarted MOMO recognises and ends a phase its previous incarnation left open.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+import time
+from contextlib import asynccontextmanager
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+UPLOAD_RETRY_STATUSES = (409, 429)       # plus every 5xx and transport errors
+
+
+def adapter_identity(tar_path: str) -> tuple[str, str]:
+    """(lora name, sha256) exactly as the frozen client and local_notrain name a saved adapter."""
+    h = hashlib.sha256()
+    with open(tar_path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    digest = h.hexdigest()
+    return f'frozen-{digest[:16]}', digest
+
+
+def phase_prefix(namespace: str, adapter_name: str) -> str:
+    return 'momo-' + hashlib.sha256(f'{namespace}|{adapter_name}'.encode()).hexdigest()[:12]
+
+
+class IngressSession:
+    def __init__(self, url: str, tar_path: str, *, prefix: str, expected_n: int, linger: float = 30.0,
+                 check_seconds: float | None = None, upload_deadline: float = 1800.0, status_timeout: float = 10.0,
+                 retry_delay: float = 5.0):
+        self.url = url.rstrip('/')
+        self.tar_path = tar_path
+        self.lora_name, self.digest = adapter_identity(tar_path)
+        self.prefix = prefix
+        self.expected_n = expected_n
+        self.linger = linger
+        self.check_seconds = check_seconds or float(os.environ.get('SKYRL_BORROWING_HEARTBEAT_SECONDS', '30'))
+        self.upload_deadline = upload_deadline
+        self.status_timeout = status_timeout
+        self.retry_delay = retry_delay
+        self.jobs = 0
+        self.cycle = 0
+        self.phase_id: str | None = None
+        self.phases_opened = 0
+        self.uploads = 0
+        self.holder: asyncio.Task | None = None
+        self.error: BaseException | None = None
+        self._opened: asyncio.Event | None = None
+        self._wake: asyncio.Event | None = None
+
+    # ------------------------------------------------------------------ jobs
+    @asynccontextmanager
+    async def job(self):
+        """Hold the adapter's phase open for one job. Raises if the adapter cannot be committed."""
+        if self._wake is None:
+            self._wake, self._opened = asyncio.Event(), asyncio.Event()
+        self.jobs += 1
+        try:
+            if self.holder is None or self.holder.done():
+                self.error = None
+                self._opened.clear()
+                self.holder = asyncio.create_task(self._hold(), name=f'momo-phase-{self.prefix}')
+            self._wake.set()
+            await self._opened.wait()
+            if self.error is not None:
+                raise RuntimeError(f'ingress {self.url}: {self.error}') from self.error
+            yield self.lora_name
+        finally:
+            self.jobs -= 1
+            self._wake.set()
+
+    async def aclose(self):
+        """End the phase now (run finished or stopped)."""
+        holder = self.holder
+        if holder is not None and not holder.done():
+            holder.cancel()
+            await asyncio.gather(holder, return_exceptions=True)
+
+    # ------------------------------------------------------------------ phase holder
+    async def _hold(self):
+        from tpu.swarm.ray_train.borrowing_phase import sampling_phase
+        try:
+            while True:
+                await self._ensure_adapter()
+                await self._end_stale_phase()
+                self.cycle += 1
+                phase_id = f'{self.prefix}-{self.cycle}'
+                async with sampling_phase(self.url, expected_n=self.expected_n, phase_id=phase_id):
+                    self.phase_id = phase_id
+                    self.phases_opened += 1
+                    logger.info('phase %s open on %s (%s, %d jobs)', phase_id, self.url, self.lora_name, self.jobs)
+                    self._opened.set()
+                    lost = await self._watch(phase_id)
+                self.phase_id = None
+                logger.info('phase %s %s on %s', phase_id, 'lost, reopening' if lost else 'ended', self.url)
+                if not lost and self.jobs == 0:
+                    return          # synchronous with the task becoming done: job() then starts a new holder
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning('ingress %s (%s): %s', self.url, self.lora_name, exc)
+            self.error = exc
+            self._opened.set()
+
+    async def _watch(self, phase_id: str) -> bool:
+        """Return False once no job has been in flight for `linger` s, True if the ingress no longer has the phase."""
+        idle_since = None
+        next_check = time.monotonic() + self.check_seconds
+        while True:
+            now = time.monotonic()
+            if self.jobs == 0:
+                idle_since = now if idle_since is None else idle_since
+                if now - idle_since >= self.linger:
+                    return False
+            else:
+                idle_since = None
+            if now >= next_check:
+                next_check = now + self.check_seconds
+                if self.jobs and not await self._phase_alive(phase_id):
+                    return True
+                continue
+            wait = next_check - now
+            if idle_since is not None:
+                wait = min(wait, idle_since + self.linger - now)
+            self._wake.clear()
+            try:
+                await asyncio.wait_for(self._wake.wait(), max(0.0, wait))
+            except asyncio.TimeoutError:
+                pass
+
+    async def _status(self) -> dict:
+        async with httpx.AsyncClient() as http:
+            r = await http.get(self.url + '/status', timeout=self.status_timeout)
+            r.raise_for_status()
+            return r.json()
+
+    async def _phase_alive(self, phase_id: str) -> bool:
+        try:
+            current = ((await self._status()).get('borrowing') or {}).get('phase')
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning('ingress %s status unavailable (%s); keeping phase %s', self.url, type(exc).__name__, phase_id)
+            return True
+        if current == phase_id:
+            return True
+        if current is None or current.startswith(self.prefix + '-'):
+            logger.warning('ingress %s lost phase %s (now %s)', self.url, phase_id, current)
+            return False
+        # Another driver's phase (its begin refused ours). Requests are still served if it is this adapter's.
+        logger.warning('ingress %s has foreign phase %s open; waiting for it to end', self.url, current)
+        return True
+
+    async def _end_stale_phase(self):
+        try:
+            current = ((await self._status()).get('borrowing') or {}).get('phase')
+        except (httpx.HTTPError, ValueError):
+            return
+        if current and current.startswith(self.prefix + '-'):
+            logger.warning('ending stale phase %s on %s (earlier MOMO incarnation)', current, self.url)
+            try:
+                async with httpx.AsyncClient() as http:
+                    await http.post(self.url + '/skyrl/v1/borrowing/end', json={'phase_id': current},
+                                    timeout=float(os.environ.get('SKYRL_BORROWING_RELEASE_TIMEOUT', '20')))
+            except httpx.HTTPError as exc:
+                logger.warning('ending stale phase %s failed: %s', current, type(exc).__name__)
+
+    # ------------------------------------------------------------------ adapter
+    async def _ensure_adapter(self):
+        """The ingress runner committed the adapter at start (--adapter-tar); upload only if it is not committed
+        (an upload ends the ingress's open phase and waits for in-flight generation). Transport errors, 409/429 and
+        5xx are retried with backoff up to `upload_deadline`; other 4xx fail."""
+        deadline, delay = time.monotonic() + self.upload_deadline, self.retry_delay
+        while True:
+            try:
+                status = await self._status()
+                committed = set(status.get('committed_adapters') or [])
+                if status.get('committed'):
+                    committed.add(status['committed'])
+                if self.lora_name in committed:
+                    return
+                self.uploads += 1
+                logger.info('uploading %s (%s) to %s', self.lora_name, self.tar_path, self.url)
+
+                async def chunks():
+                    with open(self.tar_path, 'rb') as stream:
+                        while chunk := await asyncio.to_thread(stream.read, 1024 ** 2):
+                            yield chunk
+                async with httpx.AsyncClient(timeout=1800.0) as http:
+                    r = await http.post(self.url + '/skyrl/v1/upload_lora_adapter', params={'lora_name': self.lora_name},
+                                        headers={'X-Adapter-SHA256': self.digest, 'Content-Type': 'application/x-tar'},
+                                        content=chunks())
+                if r.status_code < 400:
+                    receipt = r.json()
+                    if receipt.get('sha256') != self.digest or receipt.get('lora_name') != self.lora_name:
+                        raise RuntimeError(f'ingress acknowledged {receipt!r}, expected {self.lora_name} / {self.digest}')
+                    return
+                if r.status_code not in UPLOAD_RETRY_STATUSES and r.status_code < 500:
+                    raise RuntimeError(f'adapter upload {self.lora_name} rejected {r.status_code}: {r.text[:300]}')
+                reason = f'{r.status_code} {r.text[:200]}'
+            except httpx.HTTPStatusError as exc:
+                reason = f'status {exc.response.status_code}'
+            except (httpx.TransportError, ValueError) as exc:
+                reason = f'{type(exc).__name__}: {exc}'
+            if time.monotonic() + delay > deadline:
+                raise RuntimeError(f'adapter {self.lora_name} not committed on {self.url}: {reason}')
+            logger.warning('adapter %s on %s: %s; retrying in %.0f s', self.lora_name, self.url, reason, delay)
+            await asyncio.sleep(delay)
+            delay = min(60.0, delay * 2)

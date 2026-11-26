@@ -1,8 +1,9 @@
 """Expander backends: turn one MOMO job (adapter + parents) into graded children.
 
-FarmExpander  TPU models (Gemma / Qwen / Muse) through a remote-only ingress (the one local_notrain runs), exactly the
-              tvg frozen-adapter path: upload the HF-PEFT tar to /skyrl/v1/upload_lora_adapter, sample with
-              ttt_discover's DirectBaseSamplingClient, roll out + grade each parent's group with the client's own
+FarmExpander  TPU models (Gemma / Qwen / Muse) through one remote-only ingress per adapter (local_notrain --driver
+              ingress), the tvg frozen-adapter path: the ingress commits the HF-PEFT tar (frozen-<sha16>); MOMO keeps
+              a borrowing phase open while the adapter has jobs (ingress.IngressSession), samples with
+              ttt_discover's DirectBaseSamplingClient, rolls out + grades each parent's group with the client's own
               do_group_rollout_and_filter_constant_reward (per-model two-phase completer, env.step parsing, grading
               transport). Children are captured by a per-call sampler shim instead of a PUCT sampler.
 TinkerExpander Inkling-2-Mini on Tinker: calls a per-job sampling function supplied by the train-ink client
@@ -14,10 +15,8 @@ NOT YET RUN ON HARDWARE. See DESIGN.md for what each piece needs.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import os
-import time
 from dataclasses import dataclass, field
 
 from .pool import ChildResult, ParentResult
@@ -123,49 +122,65 @@ async def _rollout_parent(spec: ModelSpec, env_type, sampling_client, parent: di
     return ParentResult(parent['id'], _to_children(cap.children, n))
 
 
-class FarmExpander(Expander):
-    """One remote-only ingress per model; adapters uploaded once (lora_name frozen-<sha16>, as the tvg runs).
-    The ingress must allow as many adapters as this model has (inference.max_loras >= 3), or run one ingress per
-    adapter and pass urls per adapter (ingress_for)."""
+async def gather_or_cancel(coros) -> list:
+    """asyncio.gather that cancels (and awaits) the other tasks as soon as one fails or the caller is cancelled
+    (job timeout), so a failed job leaves no rollouts generating or grading behind; re-raises the first failure."""
+    tasks = [asyncio.ensure_future(c) for c in coros]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        for t in tasks:
+            if t.done() and not t.cancelled() and t.exception() is not None:
+                raise t.exception()
+        return [t.result() for t in tasks]
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
-    def __init__(self, spec: ModelSpec, ingress_for: dict[str, str]):
+
+class FarmExpander(Expander):
+    """One remote-only ingress per (model, adapter) (local_notrain --driver ingress; ingress_for: adapter.name ->
+    url). Per adapter an ingress.IngressSession checks the adapter is committed (lora name frozen-<sha16>, uploaded
+    only if missing) and keeps one borrowing phase open while any job of the adapter is in flight; without a phase the
+    ingress leases no farm and serves nothing. Each parent's group is rolled out and graded concurrently; one failure
+    cancels the job's other groups."""
+
+    def __init__(self, spec: ModelSpec, ingress_for: dict[str, str], *, phase_namespace: str = 'momo',
+                 linger: float = 30.0):
         self.spec = spec
         self.ingress_for = ingress_for          # adapter.name -> ingress base url
+        self.phase_namespace = phase_namespace  # the block's out_dir: phase ids stay stable across restarts
+        self.linger = linger
+        self.sessions: dict[str, object] = {}
         self.clients: dict[str, object] = {}
         self._env_type = None
-        self._lock = asyncio.Lock()
         self.step_idx = 12
 
-    async def _client(self, adapter: Adapter):
-        async with self._lock:
-            if adapter.name in self.clients:
-                return self.clients[adapter.name]
-            import httpx
-            from ttt_discover.rl.ensemble import DirectBaseSamplingClient
-            url = self.ingress_for[adapter.name].rstrip('/')
-            with open(adapter.ref, 'rb') as f:
-                digest = hashlib.file_digest(f, 'sha256').hexdigest()
-            name = f'frozen-{digest[:16]}'
+    def session(self, adapter: Adapter, children: int):
+        if adapter.name not in self.sessions:
+            from .ingress import IngressSession, phase_prefix
+            self.sessions[adapter.name] = IngressSession(
+                self.ingress_for[adapter.name], adapter.ref, prefix=phase_prefix(self.phase_namespace, adapter.name),
+                expected_n=children, linger=self.linger)
+        return self.sessions[adapter.name]
 
-            async def chunks():
-                with open(adapter.ref, 'rb') as stream:
-                    while chunk := await asyncio.to_thread(stream.read, 1024 ** 2):
-                        yield chunk
-            async with httpx.AsyncClient(timeout=1800.0) as http:
-                r = await http.post(url + '/skyrl/v1/upload_lora_adapter', params={'lora_name': name},
-                                    headers={'X-Adapter-SHA256': digest, 'Content-Type': 'application/x-tar'},
-                                    content=chunks())
-                if r.status_code >= 400:
-                    raise RuntimeError(f'adapter upload {adapter.name} -> {url}: {r.status_code} {r.text[:300]}')
-            self.clients[adapter.name] = DirectBaseSamplingClient(url, name)
-            return self.clients[adapter.name]
+    def _client(self, adapter: Adapter, lora_name: str):
+        if adapter.name not in self.clients:
+            from ttt_discover.rl.ensemble import DirectBaseSamplingClient
+            self.clients[adapter.name] = DirectBaseSamplingClient(self.ingress_for[adapter.name].rstrip('/'), lora_name)
+        return self.clients[adapter.name]
 
     async def expand(self, adapter, parents, children):
         if self._env_type is None:
             self._env_type = self.spec.env_type()
-        client = await self._client(adapter)
-        return list(await asyncio.gather(*[
-            _rollout_parent(self.spec, self._env_type, client, p, children, self.step_idx) for p in parents]))
+        async with self.session(adapter, children).job() as lora_name:
+            client = self._client(adapter, lora_name)
+            return await gather_or_cancel([
+                _rollout_parent(self.spec, self._env_type, client, p, children, self.step_idx) for p in parents])
+
+    async def aclose(self):
+        await asyncio.gather(*(s.aclose() for s in self.sessions.values()), return_exceptions=True)
 
 
 class TinkerExpander(Expander):

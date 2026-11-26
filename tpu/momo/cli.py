@@ -307,7 +307,8 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                 ms = model_spec_from_env(env, m, mc.get('overrides'), log_path=str(out / 'rollouts' / m))
                 families[m] = ms.answer_family
                 ingress_for = {a['name']: _ingress_url(a) for a in spec['adapters'] if a['model'] == m}
-                expanders[m] = FarmExpander(ms, ingress_for)
+                # Phase ids derive from the block's out_dir, so a resumed run recognises its own stale phases.
+                expanders[m] = FarmExpander(ms, ingress_for, phase_namespace=str(out.resolve()))
             else:
                 expanders[m] = HttpTinkerExpander(mc['shim_url'])
         check_answer_parsing(families)
