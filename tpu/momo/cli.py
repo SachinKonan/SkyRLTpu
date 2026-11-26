@@ -13,6 +13,8 @@ Block spec (JSON; unknown keys are rejected):
   "job_timeout_seconds": 10800,                # one job; a hung job is cancelled and refunded (0 = no limit)
   "failure_backoff_seconds": 30,               # a model's wait after a failure, doubling per further failure (max 30 min)
   "max_identical_failures": 8,                 # stop after this many consecutive identical failures of one model
+  "grading_model": "gemma",                    # farm model whose client_env supplies the process-wide routing
+                                               # (Ray cluster, grading URL + journal); default: first farm model
   "trees":    [{"tree_id": "circuit-gemma-s1", "owner": "gemma", "path": ".../puct_sampler_step_000012.json"}],
   "models": {                                  # one entry per model tag used by adapters
      "gemma":    {"kind": "farm", "slots": 4, "client_env": ".../ingress-client-env.json", "overrides": {}},
@@ -29,10 +31,29 @@ A farm model's rollout settings (HF model, renderer, env class, budgets, answer 
 client environment an ingress-only runner writes (local_notrain --driver ingress -> ingress-client-env.json), so they
 are exactly the freeze runs'; `overrides` may replace individual ModelSpec fields.
 
+Process environment (applied to os.environ before any env is built; see process_environment): env.step, the
+completers and the grading transport read their settings from os.environ, process-wide. So every key of the farm
+models' client environments must agree across models, except
+  - per-model keys MOMO handles itself: TTD_ENSEMBLE_MODELS and TTD_M0_* (read into each model's ModelSpec) and
+    TTD_ANSWER_MODEL_FAMILY (switched per env.step, backends.answer_family_env);
+  - routing keys naming one ingress run (RAY_ADDRESS/NAMESPACE/AUTH_*, SKYRL_GRADING_URL/EVENTS/JOURNAL, SKYRL_RUN_ID,
+    EXPERIMENT_NAME, TTD_RUN_DIR, TTD_SICK_MARKER): taken from `grading_model`'s client_env only. ALL grading of the
+    block (every model) therefore goes through that one ingress: its Ray cluster, its /skyrl/v1/grading/farms
+    directory (farms IT leases) and its journal; with SKYRL_OPEN_GRADING=1 (the tvg profiles) also open farms from
+    the registry. If that ingress restarts, grading stalls until it is back: stop MOMO (SIGTERM) and --resume.
+  - dropped: per-ingress sampling endpoints and trainer urls (SKYRL_BORROWING_URL, TTD_FROZEN_BASE_URL,
+    TTD_FROZEN_ADAPTER_TAR, TINKER_BASE_URL, TTD_M0_BASE_URL, SKYRL_BORROWING_BASE_MODEL) and PYTHONPATH: MOMO opens
+    each adapter's phases on that adapter's own ingress (tpu.momo.ingress).
+Client-env values replace ambient ones (logged by name); out_dir/process-env.json lists the keys (no values).
+Erdos: SKYRL_GRADER_HASH_FILES must come from the profile's client_env (local_notrain drops ambient SKYRL_*); a
+warning is printed when it is absent.
+
 --dry-run replaces every expander with a deterministic fake (no network): an end-to-end check of the spec, the pool,
-the selector and the output files on CPU. --validate-only checks the spec (keys, files, budget, and that every adapter
-model is a writer tag of the merged trees) and exits; add --static to skip the files that exist only while the ingress
-runners are up (models.*.client_env, adapters[].ingress_ready), e.g. to check a spec before launching them.
+the selector and the output files on CPU. --validate-only checks the spec (keys, files, budget, that every adapter
+model is a writer tag of the merged trees, and that the client environments agree) and exits; add --static to skip
+the files that exist only while the ingress runners are up (models.*.client_env, adapters[].ingress_ready), e.g. to
+check a spec before launching them. A real run also checks every ingress is alive: the ready file's pid runs and the
+ingress at its url answers /status with the ready file's instance.
 --resume continues from out_dir/checkpoint.json; jobs.jsonl rows written after that checkpoint (jobs whose results
 the checkpoint does not hold) are moved to jobs.orphaned.jsonl, so jobs.jsonl always matches the pool.
 """
@@ -57,7 +78,7 @@ logger = logging.getLogger('tpu.momo.cli')
 
 TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'thompson_K', 'seed', 'eps', 'max_outstanding',
             'checkpoint_every', 'max_failures', 'job_timeout_seconds', 'failure_backoff_seconds',
-            'max_identical_failures', 'trees', 'models', 'adapters'}
+            'max_identical_failures', 'grading_model', 'trees', 'models', 'adapters'}
 REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters'}
 BUDGET_KEYS = {'jobs', 'parents_per_job', 'children'}
 TREE_KEYS = {'tree_id', 'owner', 'path'}
@@ -171,6 +192,8 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
     unused = set(spec['models']) - {a['model'] for a in spec['adapters']}
     if unused:
         raise SpecError(f'models without adapters: {sorted(unused)}')
+    if 'grading_model' in spec and spec['models'].get(spec['grading_model'], {}).get('kind') != 'farm':
+        raise SpecError(f"grading_model {spec['grading_model']!r} is not a farm model")
     return spec
 
 
@@ -238,10 +261,97 @@ def check_answer_parsing(families: dict[str, str], environ=os.environ) -> None:
                         f"models' client environments need {want!r}: launch with the frozen runs' client environment")
 
 
-def _ingress_url(a: dict) -> str:
+# Keys of an ingress client env that name THAT ingress run; taken from the grading model's client_env only.
+ROUTING_KEYS = frozenset({'RAY_ADDRESS', 'RAY_NAMESPACE', 'RAY_AUTH_TOKEN', 'RAY_AUTH_MODE', 'SKYRL_GRADING_URL',
+                          'SKYRL_GRADING_EVENTS', 'SKYRL_GRADING_JOURNAL', 'SKYRL_RUN_ID', 'EXPERIMENT_NAME',
+                          'TTD_RUN_DIR', 'TTD_SICK_MARKER'})
+# Never applied: MOMO talks to each adapter's own ingress (tpu.momo.ingress); trainer urls are unused.
+DROPPED_KEYS = frozenset({'SKYRL_BORROWING_URL', 'TTD_FROZEN_BASE_URL', 'TTD_FROZEN_ADAPTER_TAR', 'TINKER_BASE_URL',
+                          'TTD_M0_BASE_URL', 'SKYRL_BORROWING_BASE_MODEL', 'PYTHONPATH'})
+# Per model, handled by MOMO: read into ModelSpec (model_spec_from_env) or switched per env.step (answer_family_env).
+PER_MODEL_KEYS = frozenset({'TTD_ENSEMBLE_MODELS', 'TTD_ANSWER_MODEL_FAMILY'})
+PER_MODEL_PREFIXES = ('TTD_M0_',)
+
+
+def _per_model(key: str) -> bool:
+    return key in PER_MODEL_KEYS or key.startswith(PER_MODEL_PREFIXES)
+
+
+def process_environment(spec: dict, envs: dict[str, dict] | None = None) -> tuple[dict, dict, list[str]]:
+    """(env to apply to os.environ, info for process-env.json, warnings) from the farm models' client envs.
+    Raises SpecError when a process-wide key differs between models (one process cannot honour both)."""
+    farm = [m for m, mc in spec['models'].items() if mc['kind'] == 'farm']
+    if not farm:
+        return {}, {}, []
+    if envs is None:
+        envs = {m: json.loads(Path(spec['models'][m]['client_env']).read_text()) for m in farm}
+    grading = spec.get('grading_model') or farm[0]
+    shared = {}
+    for key in sorted(set().union(*(envs[m] for m in farm))):
+        if key in ROUTING_KEYS or key in DROPPED_KEYS or _per_model(key):
+            continue
+        values = {m: envs[m].get(key) for m in farm}
+        if len(set(values.values())) > 1:
+            raise SpecError(f'client environments disagree on {key} ({values}); MOMO runs every model in one process '
+                            f'and this setting is process-wide')
+        shared[key] = values[farm[0]]
+    env = dict(shared)
+    env.update({k: v for k, v in envs[grading].items() if k in ROUTING_KEYS})
+    env['TTD_ANSWER_MODEL_FAMILY'] = envs[grading].get('TTD_ANSWER_MODEL_FAMILY', '')   # switched per step anyway
+    warnings = []
+    if env.get('SKYRL_OPEN_GRADING') != '1':
+        warnings.append(f'SKYRL_OPEN_GRADING is not 1: every grade of the block goes only to farms leased by the '
+                        f'{grading} ingress at {env.get("SKYRL_GRADING_URL")}, and those are leased only while that '
+                        f'adapter has a sampling phase open')
+    if spec['problem'] == 'erdos' and not env.get('SKYRL_GRADER_HASH_FILES'):
+        warnings.append('problem erdos but SKYRL_GRADER_HASH_FILES is not in the client environment: the local grader '
+                        'hash then covers all of tpu/science and will not match slim math-only farms. Set it in the '
+                        "profile's client_env (local_notrain drops ambient SKYRL_* settings)")
+    info = dict(grading_model=grading, routing_from=spec['models'][grading].get('client_env'),
+                grading_url=env.get('SKYRL_GRADING_URL'), applied_keys=sorted(env))
+    return env, info, warnings
+
+
+def apply_process_environment(env: dict, environ=os.environ) -> list[str]:
+    """Set `env` in this process; returns the keys whose ambient value it replaced."""
+    replaced = sorted(k for k, v in env.items() if k in environ and environ[k] != v)
+    environ.update(env)
+    return replaced
+
+
+def _status(url: str, timeout: float = 10.0) -> dict:
+    import httpx
+    r = httpx.get(url.rstrip('/') + '/status', timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+
+def check_ingress_alive(name: str, info: dict, status=None) -> None:
+    """A ready file outlives a SIGKILLed ingress runner: its pid must run and its url must answer /status with the
+    instance the file names."""
+    pid = info.get('pid')
+    if pid:
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            raise SpecError(f'adapter {name}: ingress runner pid {pid} is gone (stale ready file)') from None
+        except PermissionError:
+            pass
+    try:
+        st = (status or _status)(info["url"])
+    except Exception as exc:
+        raise SpecError(f"adapter {name}: ingress {info['url']} not answering ({type(exc).__name__}: {exc})") from None
+    if info.get('instance') and st.get('instance') != info['instance']:
+        raise SpecError(f"adapter {name}: ingress {info['url']} is instance {st.get('instance')}, the ready file names "
+                        f"{info['instance']} (restarted; wait for its new ready file)")
+
+
+def _ingress_url(a: dict, status=None) -> str:
     if 'ingress_url' in a:
+        check_ingress_alive(a['name'], {'url': a['ingress_url']}, status)
         return a['ingress_url']
     info = json.loads(Path(a['ingress_ready']).read_text())
+    check_ingress_alive(a['name'], info, status)
     if info.get('sha256'):
         import hashlib
         h = hashlib.sha256()
@@ -300,10 +410,22 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
         expanders = {m: FakeExpander((spec.get('seed') or 0) + i) for i, m in enumerate(sorted(spec['models']))}
     else:
         from .backends import FarmExpander, HttpTinkerExpander
+        envs = {m: json.loads(Path(mc['client_env']).read_text()) for m, mc in spec['models'].items()
+                if mc['kind'] == 'farm'}
+        penv, info, warnings = process_environment(spec, envs)
+        for w in warnings:
+            logger.warning('%s', w)
+        replaced = apply_process_environment(penv)
+        if replaced:
+            logger.warning('client environment replaced ambient %s', replaced)
+        if info:
+            atomic_write_json(str(out / 'process-env.json'), dict(info, replaced_ambient=replaced, warnings=warnings))
+            logger.info('process environment from %s (grading via %s): %d keys', info['routing_from'],
+                        info['grading_url'], len(info['applied_keys']))
         expanders, families = {}, {}
         for m, mc in spec['models'].items():
             if mc['kind'] == 'farm':
-                env = json.loads(Path(mc['client_env']).read_text())
+                env = envs[m]
                 ms = model_spec_from_env(env, m, mc.get('overrides'), log_path=str(out / 'rollouts' / m))
                 families[m] = ms.answer_family
                 ingress_for = {a['name']: _ingress_url(a) for a in spec['adapters'] if a['model'] == m}
@@ -359,6 +481,9 @@ def main(argv=None) -> int:
     spec = load_spec(args.spec, runtime_files=not args.static)
     if args.validate_only:
         pool = load_pool(spec)
+        if not args.static:
+            for w in process_environment(spec)[2]:
+                print(f'warning: {w}')
         b = spec['budget']
         programs = b['jobs'] * b.get('parents_per_job', 8) * b.get('children', 32)
         print(f"spec ok{' (static: ingress files not checked)' if args.static else ''}: {len(spec['trees'])} trees "
