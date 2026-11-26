@@ -83,7 +83,7 @@ def ingress_run(problem, ftag, seed):
     return f'{R}/runs/{name}/runs/{name}'
 
 
-def spec(problem, block, priors, jobs, local, tag=''):
+def spec(problem, block, priors, jobs, local, tag='', smoke=False):
     name = f'{problem}-{block.lower()}{tag}'
     farm = farm_members(problem, block)
     trees = [{'tree_id': f'{problem}-{ftag}-{seed}', 'owner': w,
@@ -116,8 +116,9 @@ def spec(problem, block, priors, jobs, local, tag=''):
     return {
         'block': name, 'problem': problem, 'out_dir': f'{R}/momo/out/{name}',
         'budget': {'jobs': jobs, 'parents_per_job': 8, 'children': 32},
-        'pending_cap': 1, 'seed': 0, 'eps': EPS[problem],
-        'selection': {'rule': 'table', 'home_prior': {m: v['rate'] for m, v in hp.items()},
+        # smoke: uniform model choice, seed 10 = exactly 2 of the 6 jobs per model (plumbing test of every path)
+        'pending_cap': 1, 'seed': 10 if smoke else 0, 'eps': EPS[problem],
+        'selection': {'rule': 'uniform' if smoke else 'table', 'home_prior': {m: v['rate'] for m, v in hp.items()},
                       'rho': 0.5, 'k_own': 20, 'k_off': 8},
         'max_outstanding': 12, 'max_waiting_per_model': 1, 'checkpoint_every': 2 if jobs < 10 else 4,
         'max_failures': 50, 'grading_model': 'gemma' if problem == 'circuit' else 'qwen',
@@ -142,7 +143,7 @@ def main():
                 continue
             try:
                 specs = [(spec(problem, block, priors, 78, a.local), ''),
-                         (spec(problem, block, priors, a.smoke_jobs, a.local, tag='-smoke'), '-smoke')]
+                         (spec(problem, block, priors, a.smoke_jobs, a.local, tag='-smoke', smoke=True), '-smoke')]
             except SystemExit as e:
                 print(f'skip: {e}')
                 continue
