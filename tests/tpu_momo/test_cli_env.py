@@ -10,7 +10,10 @@ from pathlib import Path
 import pytest
 
 from tpu.momo import cli
-from tests.tpu_momo.test_cli import _copy, block  # noqa: F401  (fixture)
+from tests.tpu_momo import test_cli
+
+_copy = test_cli._copy
+block = test_cli.block          # the block-spec fixture
 
 
 def _client_env(model, family, port, **extra):

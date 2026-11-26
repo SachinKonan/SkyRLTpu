@@ -13,36 +13,90 @@ programs per block, charged at dispatch, failed jobs refunded.
 | load trees | snapshot format of `ttt_discover.tinker_utils.sampler.PUCTSampler._save` (states, initial_states, puct_n, puct_m, puct_T) | `pool.Pool.from_trees`: union of states, n summed, m max, T summed; writer = `state.origin` (set by the ensemble's member_tag: 'gemma' / 'qwen' / 'muse'), else the tree owner |
 | select parents | PUCTSampler.sample_states score, rank prior, scale, elite slot, full-lineage blocking — reimplemented line for line on dicts | virtual loss (`n + pending`, `T + pending total`), pending cap, `reserve` / `release` |
 | choose adapter | — | `select.ThompsonSelector` |
-| sample | `ttt_discover.rl.ensemble.DirectBaseSamplingClient` (remote-only ingress `/v1/completions`, thinking budget audit) + the frozen-adapter upload of `_frozen_adapter_client` (`/skyrl/v1/upload_lora_adapter`, name `frozen-<sha16>`) | `backends.FarmExpander` |
-| rollout + parse + grade | `ttt_discover.rl.train.do_group_rollout_and_filter_constant_reward` (per-model two-phase completers: Gemma / Muse / Qwen), `SingleProblemDataset._make_env_group_builder`, env.step (answer-only code parsing via TTD_ANSWER_ONLY_CODE / TTD_ANSWER_MODEL_FAMILY, grading transport incl. open grading), `state_from_dict` | `backends.CaptureSampler` (env writes children to it instead of a PUCT sampler) |
-| commit | PUCTSampler.update_states semantics: m = max child, n += 1 for parent + listed ancestors, T += 1, top-k (2) children per parent, dedup by code, buffer trim by value | `Pool.commit` (+ writer/tree tags on new states) |
-| Inkling | train-ink's Tinker client (`TTD_FROZEN_SAMPLER_PATH`, tml_v0, InklingTwoPhaseTokenCompleter, answer_only_code 'inkling') | `backends.TinkerExpander` around a per-job `inkling_sample` wrapper |
-| run / resume | — | `runner.MomoRunner`: dispatcher + one worker per model slot, per-model queues, checkpoint (pool + records + counters) every N jobs, `resume` |
+| sample | `ttt_discover.rl.ensemble.DirectBaseSamplingClient` (remote-only ingress `/v1/completions`, thinking budget audit); the sampling phase of `borrowing_phase.sampling_phase` (begin / heartbeat / end), as `borrowing_phase.install` wraps every frozen-client sampling step | `ingress.IngressSession` (one refcounted phase per adapter ingress), `backends.FarmExpander` |
+| rollout + parse + grade | `ttt_discover.rl.train.do_group_rollout_and_filter_constant_reward` (per-model two-phase completers: Gemma / Muse / Qwen), `SingleProblemDataset._make_env_group_builder`, env.step (answer-only code parsing via TTD_ANSWER_ONLY_CODE / TTD_ANSWER_MODEL_FAMILY, grading transport incl. open grading), `state_from_dict` | `backends.CaptureSampler` (env writes children to it instead of a PUCT sampler); `backends.gather_or_cancel` (a job's 8 groups; one failure cancels the rest) |
+| commit | PUCTSampler.update_states semantics: m = max child, n += 1 for parent + listed ancestors, T += 1, top-k (2) children per parent, dedup by code, buffer trim by value | `Pool.check_results` (before any mutation), `Pool.commit` (+ writer/tree tags on new states) |
+| Inkling | train-ink's HTTP shim (`inkling_sample.py serve`) | `backends.HttpTinkerExpander` |
+| run / resume | — | `runner.MomoRunner`: dispatcher + one worker per model slot, per-model queues, job timeout, per-model failure backoff, checkpoint (pool + records + counters + selector RNG) every N jobs and on every exit, `resume` |
 
-## Multi-model / multi-adapter in one process — cheapest path
+## Launch layout (built: Option A)
 
-The live runner (local_notrain) serves ONE model and ONE adapter per run: one ingress, one farm target, one
-`TTD_FROZEN_ADAPTER_TAR`. The ingress refuses a second adapter unless `inference.max_loras` > 1
-(serving.py upload_adapter: "adapter capacity reached"); all tvg profiles leave max_loras at the default.
+One ingress per (model, adapter): `local_notrain --driver ingress --adapter-tar T` per adapter (6 for a circuit
+block), each its own small Ray controller, farm target and run id; `python -m tpu.momo.cli SPEC` on the same host
+reads each runner's `ingress-ready.json` (url, instance, pid, lora name, sha256) and one `ingress-client-env.json` per
+model. (Option B, one ingress per model with `inference.max_loras = 3`, was not built: it changes the farm config.)
 
-Option A (recommended, no change to live code): one ingress per (model, adapter) — 3 Gemma/Muse + 3 Qwen ingresses for
-a block — each started by local_notrain in an "ingress only" mode (start_ingress + the farm lease loop, no client
-child), each with its own farm target. MOMO's FarmExpander gets `ingress_for[adapter] = url`. Cost: 6 small Ray
-controller processes on the gen host; farm leases split per adapter (Thompson shifts load between adapters, so a lease
-policy that lends idle farms between a model's ingresses helps; first version: equal static split).
+## Farm path: borrowing phases (tpu/momo/ingress.py)
 
-Option B: one ingress per model with `inference.max_loras = 3` (farms must also serve 3 LoRAs at once; multi-LoRA
-n=8 was proven on v5p/v6e farms in Nov). Fewer processes, shared leases, but changes the farm launch config.
+A remote-only ingress serves `/v1/completions` only from farms leased inside a sampling phase with the committed
+adapter published (run_borrowing `_eligible`, multi_borrowing `begin`); without a phase `DirectBaseSamplingClient`
+retries forever. Per adapter, `IngressSession`:
+- first in-flight job: checks `/status` that `frozen-<sha16>` is committed (the ingress runner commits it at start;
+  MOMO uploads only if it is missing, retrying transport errors, 409/429 and 5xx with backoff for 30 min, because an
+  upload ends the ingress's open phase and waits for drain); ends a stale phase of an earlier MOMO incarnation; then
+  holds `sampling_phase(url, expected_n=children, phase_id='momo-<hash(out_dir, adapter)>-<cycle>')` (begin +
+  heartbeat, exactly the frozen client's helper);
+- while jobs are in flight: every heartbeat interval checks `/status` still shows the phase; if the ingress lost it
+  (restart, concurrent upload) a new phase is begun; a foreign phase is left alone (logged);
+- after the last job: ends the phase after `linger` (30 s), so a job dispatched right after does not cycle the farms;
+  `run()` ending (done, fatal, SIGTERM) ends every phase at once (`Expander.aclose`).
+
+Farm holding: `--driver ingress` turns `inference.external_pool_admission_lease` off on its local ingress (the profile
+and bootstrap hashes are unchanged: the key is serialized only when off) and does not wait for a first farm, so
+`MultiRunBorrower.wanted()` is 0 outside a phase. An adapter holds farms only while MOMO has jobs for it, and inside
+a phase the existing demand rules apply (one farm before the first group, farms for the outstanding groups, idle
+farms released once generation is done; grading never needs a lease). A SIGKILLed MOMO can leave a phase open; its
+ingress then keeps at most one farm until the next MOMO start ends that phase (or the ingress unit is stopped).
+
+## Process environment and grading routing (tpu/momo/cli.py process_environment)
+
+env.step, the completers and the grading transport read os.environ (process-wide). `build()` applies the farm models'
+client environments before any env is built: keys must agree across models (else SpecError), except
+- per-model keys MOMO handles: TTD_ENSEMBLE_MODELS and TTD_M0_* (into each model's ModelSpec), TTD_ANSWER_MODEL_FAMILY
+  (switched per env.step, `backends.answer_family_env`);
+- routing keys of one ingress run (RAY_ADDRESS / NAMESPACE / AUTH_*, SKYRL_GRADING_URL / EVENTS / JOURNAL,
+  SKYRL_RUN_ID, EXPERIMENT_NAME, TTD_RUN_DIR, TTD_SICK_MARKER), from the spec's `grading_model` (default: first farm
+  model), i.e. from the ingress whose client env that model's `client_env` names;
+- dropped: SKYRL_BORROWING_URL, TTD_FROZEN_BASE_URL / ADAPTER_TAR, TINKER_BASE_URL, TTD_M0_BASE_URL,
+  SKYRL_BORROWING_BASE_MODEL, PYTHONPATH (MOMO talks to each adapter's own ingress).
+`out_dir/process-env.json` records the key names (no values), the source file and the ambient keys replaced.
+
+Grading routing (review finding 9, documented, not changed): the grading transport is a process singleton
+(`GradingTransport.instance()`, from os.environ), so ALL grading of a block, every model, goes through the grading
+ingress: its Ray cluster, its `/skyrl/v1/grading/farms` directory (only the farms IT leases, and only while its
+adapter has a phase) and its journal, plus open-grading farms from the registry when SKYRL_OPEN_GRADING=1 (the tvg
+profiles set it; the CLI warns otherwise). Per-adapter routing would need a per-call transport in
+tpu/science/grading_transport.py (shared live code), so it was not done. If the grading ingress restarts, grading of
+in-flight jobs fails or stalls (job timeout): stop MOMO (SIGTERM) and `--resume`.
+
+Erdős: `SKYRL_GRADER_HASH_FILES` must be in the profile's client_env: local_notrain builds the client env with
+`environment.workload_environment`, which drops ambient SKYRL_* settings. Without it the local grader hash covers all
+of tpu/science and does not match slim math-only farms; the CLI warns (run and `--validate-only`) when problem=erdos
+and it is absent. Circuit does not need it.
+
+Ingress liveness: before use, every ready file's pid must run and its url must answer `/status` with the ready file's
+instance (a SIGKILLed runner leaves its ready file; a restarted one has a new instance).
+
+## Failure handling (runner.py)
+
+- `job_timeout_seconds` (default 3 h): a hung job is cancelled (its 8 groups with it), refunded, parents released.
+  The Inkling shim call runs in a thread and cannot be interrupted; its result is discarded.
+- A failed job (exception, timeout, results not matching the job's parents) is refunded; nothing was committed.
+- Per model: exponential backoff (`failure_backoff_seconds` 30, doubling, max 30 min) before the model's next job;
+  failures of jobs already in flight when a failure happened count once. `max_identical_failures` (8) consecutive
+  identical errors (digits ignored) of one model stop the run with that error; `max_failures` (50) bounds the total.
+- After the commit, a failure (jobs.jsonl or checkpoint write) stops the run without a refund (never commit + refund).
+- Checkpoint every `checkpoint_every` jobs and whenever `run()` exits; the CLI cancels `run()` on SIGTERM/SIGINT and
+  exits 143. The Thompson RNG state is in the checkpoint, so a resumed run continues the same stream.
 
 ## Needs from other sessions
-- train-faster: (1) an ingress-only mode for local_notrain (or confirm Option B farm config), (2) a pkg bundle built
-  from pinned submodules including tpu/momo, installed as a separate pkg dir on the gen host, (3) a launcher unit that
-  runs `python -m tpu.momo.cli` (to be written) with the same client environment as a frozen run (PYTHONPATH, HF_HOME,
-  SKYRL_OPEN_GRADING / SKYRL_GRADING_REGISTRY, SKYRL_GRADER_HASH_FILES, TTD_* answer parsing), (4) placement /
-  math grading capacity for the block.
-- train-ink: the per-job `inkling_sample(parent_states, sampler_path, api_key, n)` wrapper (interface in backends.py).
+- train-faster: the gen-host pkg bundle (tpu/momo/*.py ship in every code bundle since 97803431; rebuild after these
+  changes), launcher units for the 6 ingress runners + `python -m tpu.momo.cli`, placement / math grading capacity.
+- train-ink: the Inkling shim (HttpTinkerExpander contract in backends.py).
 
-## Not yet done
-- `tpu/momo/cli.py` (load block spec: tree paths + owners, adapter tars / sampler paths, model specs from the tvg
-  profiles' client_env; build the expanders; run; write outputs) — straightforward once the launch mode is agreed.
-- Hardware smoke test: 1 block, 2 jobs per model, checking that rollouts parse and grade exactly like the freeze runs.
+## Verified only on CPU (fakes); needs hardware
+- Phase begin / heartbeat / end against a real ingress: farms acquired on begin, adapter published to them, released
+  after the phase; no farm held between jobs (`external_pool_admission_lease` off on the real Ingress / Ray Serve).
+- Rollouts parse and grade exactly like the freeze runs with the applied process environment (Ray connect, grading
+  transport through the grading ingress, open grading), for Gemma and Qwen in one process.
+- Hardware smoke test: 1 block, 2 jobs per model (examples/momo/circuit-b1-smoke.json).
