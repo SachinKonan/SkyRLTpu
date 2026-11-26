@@ -12,14 +12,16 @@ log = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def sampling_phase(url=None, *, bootstrap=False, expected_n=None, metrics=None):
+async def sampling_phase(url=None, *, bootstrap=False, expected_n=None, metrics=None, phase_id=None):
+    """begin / heartbeat / end one sampling phase on the ingress at ``url``. ``phase_id`` (default: a fresh
+    uuid) lets an external driver (tpu.momo) recognise and end its own phase after a restart."""
     url = url or os.environ.get('SKYRL_BORROWING_URL', '')
     if not url:
         yield
         return
     # A no-LoRA client samples the base model: own the farms without an adapter.
     bootstrap = bootstrap or os.environ.get('SKYRL_BORROWING_BASE_MODEL') == '1'
-    phase = uuid.uuid4().hex
+    phase = phase_id or uuid.uuid4().hex
     prepare = float(os.environ.get('SKYRL_BORROWING_PREPARE_TIMEOUT', '130'))
     release = float(os.environ.get('SKYRL_BORROWING_RELEASE_TIMEOUT', '20'))
     interval = float(os.environ.get('SKYRL_BORROWING_HEARTBEAT_SECONDS', '30'))

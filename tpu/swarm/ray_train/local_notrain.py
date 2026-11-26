@@ -21,6 +21,10 @@ heartbeat for ONE (model, adapter): no bootstrap, no client child. With
 environment a frozen client would get (``<run>/ingress-client-env.json``, mode
 0600) for an external driver (tpu.momo) to use, and blocks until SIGTERM. The
 reservation is closed (leases released) on exit and the ready file removed.
+It does not wait for a first farm, and its ingress takes no admission lease
+(external_pool_admission_lease off): farms are leased only inside the sampling
+phases the driver opens (/skyrl/v1/borrowing/begin ... end), i.e. only while the
+driver has jobs for this adapter.
 """
 import argparse
 import json
@@ -198,6 +202,26 @@ class Run:
     def report(self, event, **fields):
         emit(self.log, event, run_id=self.config.run_id, **fields)
 
+    def ingress_config(self):
+        """The profile config with this runner's ingress-only overrides (never the bootstrap contract)."""
+        raw = self.config.to_dict()
+        if self.args.farm_group_cap:
+            # Ingress-only: groups in flight per leased farm. The bootstrap
+            # contract hashes the profile config, so the profile keeps its value.
+            raw['inference']['external_pool_max_concurrent_requests'] = self.args.farm_group_cap
+            self.report('farm_group_cap', groups_per_farm=self.args.farm_group_cap,
+                        profile=self.config.inference.external_pool_max_concurrent_requests)
+        if self.args.driver == 'ingress':
+            # The external driver opens a sampling phase only while it has jobs for this adapter: hold no farm
+            # outside one (no admission lease), so an adapter MOMO is not using leaves its farms to others.
+            raw['inference']['external_pool_admission_lease'] = False
+        if self.args.farm_target:
+            # Ingress-only, like the group cap: farms this run may lease at once.
+            raw['inference']['external_pool_target_leases'] = self.args.farm_target
+            self.report('farm_target_override', leases=self.args.farm_target,
+                        profile=self.config.inference.external_pool_target_leases)
+        return raw
+
     def start_ingress(self):
         # This host is shared: the run's Ray cluster accepts only its own token,
         # which the bootstrap and client inherit through the environment.
@@ -218,18 +242,7 @@ class Run:
         self.gcs = ray.get_runtime_context().gcs_address
         catalog = Catalog.options(name='inference-catalog').remote([], self.config.inference.restart_limit)
         serve.start(proxy_location='HeadOnly', http_options={'host': '127.0.0.1', 'port': self.config.ports.inference})
-        raw = self.config.to_dict()
-        if self.args.farm_group_cap:
-            # Ingress-only: groups in flight per leased farm. The bootstrap
-            # contract hashes the profile config, so the profile keeps its value.
-            raw['inference']['external_pool_max_concurrent_requests'] = self.args.farm_group_cap
-            self.report('farm_group_cap', groups_per_farm=self.args.farm_group_cap,
-                        profile=self.config.inference.external_pool_max_concurrent_requests)
-        if self.args.farm_target:
-            # Ingress-only, like the group cap: farms this run may lease at once.
-            raw['inference']['external_pool_target_leases'] = self.args.farm_target
-            self.report('farm_target_override', leases=self.args.farm_target,
-                        profile=self.config.inference.external_pool_target_leases)
+        raw = self.ingress_config()
         serve.run_many([serve.RunTarget(target=Ingress.bind(raw, [], catalog, []),
                                         name='skyrl-training')],
                        wait_for_ingress_deployment_creation=False, wait_for_applications_running=False)
@@ -341,6 +354,19 @@ class Run:
                 self.report('farm_admission_pending', reason=type(exc).__name__)
             self.stopping.wait(5)
         raise RuntimeError('farm admission interrupted')
+
+    def open_reservation(self):
+        """--driver ingress: start the run reservation (run watchdog + lease reconcile loop) without waiting for a
+        farm. With no admission lease nothing is leased until the driver begins a sampling phase."""
+        while not self.stopping.is_set():
+            try:
+                status = self.reservation('acquire', self.config.inference.external_pool_prepare_timeout + 5)
+                self.report('reservation_opened', held=status.get('held', []), target=status.get('target'))
+                return
+            except (httpx.HTTPError, ValueError) as exc:
+                self.report('reservation_open_pending', reason=type(exc).__name__)
+            self.stopping.wait(5)
+        raise RuntimeError('reservation interrupted')
 
     def heartbeat(self):
         last_report = 0.0
@@ -563,7 +589,10 @@ class Run:
             self.reap_strays()
             self.start_ingress()
             threading.Thread(target=self.push_farms, name='farms', daemon=True).start()
-            self.admit()
+            if self.args.driver == 'ingress':
+                self.open_reservation()
+            else:
+                self.admit()
             threading.Thread(target=self.heartbeat, name='heartbeat', daemon=True).start()
             if self.args.driver == 'ingress':
                 self.ingress_only()

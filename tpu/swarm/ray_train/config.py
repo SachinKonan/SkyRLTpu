@@ -309,6 +309,10 @@ class Inference:
     # single-lease borrower and the two-URL candidate cap.
     remote_only: bool = False
     external_pool_target_leases: int = 1
+    # Hold one farm for admission before the first sampling phase (trainers and frozen clients start generating at
+    # once). False (local_notrain --driver ingress, set on the local ingress only): no lease outside a sampling
+    # phase, so an ingress whose external driver has no work for it holds no farm.
+    external_pool_admission_lease: bool = True
     # Hybrid jobs may borrow attested farms with different engine counts.
     external_pool_dynamic_engines: bool = False
     external_pool_candidate_limit: int = 2
@@ -895,6 +899,8 @@ class Config:
         # readers of a serialized profile must not see a new key.
         if raw["inference"].get("serving_runtime") == "v0.23":
             del raw["inference"]["serving_runtime"]
+        if raw["inference"].get("external_pool_admission_lease") is True:
+            del raw["inference"]["external_pool_admission_lease"]  # likewise: absent unless turned off
         return raw
 
     def _validate_single_bucket(self):

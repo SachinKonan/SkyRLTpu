@@ -23,7 +23,7 @@ Invariants:
   * ``close()`` releases every lease; tokens are never serialized.
 
 Nothing is acquired outside a sampling phase except the one admission lease
-``reserve()`` takes at startup. Once a phase has generated at
+``reserve()`` takes at startup (none with ``external_pool_admission_lease`` off). Once a phase has generated at
 least one group and no generation is outstanding, idle leases are released at
 once (grading never needs a lease), and every lease is released at phase end.
 A farm that returns or appears mid-phase is acquired as soon as demand exceeds
@@ -395,10 +395,12 @@ class MultiRunBorrower:
         return self.completed() - self.phase_completed_at_begin if self.completed else 0
 
     def wanted(self):
-        """Leases to hold now: one for admission before the first phase, none between phases,
-        and inside a phase enough for the outstanding groups."""
+        """Leases to hold now: one for admission before the first phase (unless
+        external_pool_admission_lease is off), none between phases, and inside a phase enough for the
+        outstanding groups."""
         if self.phase is None:
-            return 0 if self.phases_begun else 1
+            admission = getattr(self.settings, 'external_pool_admission_lease', True)
+            return 0 if self.phases_begun or not admission else 1
         outstanding = self.outstanding()
         if outstanding is None:
             return self.target

@@ -1,5 +1,6 @@
 """--driver ingress (for tpu.momo): ingress + leases only, no bootstrap or client child, ready file + client env,
 adapter committed exactly as the frozen client does, leases released and ready file removed on stop."""
+import asyncio
 import hashlib
 import json
 import sys
@@ -55,7 +56,8 @@ def make_run(tmp_path, adapter_tar=None):
     run.child = None
     run.config = SimpleNamespace(run_id='momo-gemma-s1', model='google/gemma-4-31B-it',
                                  ports=SimpleNamespace(inference=12345),
-                                 inference=SimpleNamespace(external_pool_release_timeout=5))
+                                 inference=SimpleNamespace(external_pool_release_timeout=5,
+                                                           external_pool_prepare_timeout=5))
     return run
 
 
@@ -97,8 +99,12 @@ def test_ingress_driver_publishes_ready_then_cleans_up(tmp_path, monkeypatch):
     monkeypatch.setattr(httpx, 'post', lambda url, params=None, **k: Resp(200, {'sha256': digest,
                                                                                  'lora_name': params['lora_name']}))
     monkeypatch.setattr(local_notrain, 'child_environment', lambda *a, **k: {'TTD_FROZEN_BASE_URL': run.url, 'X': '1'})
-    for name in ('reap_strays', 'start_ingress', 'push_farms', 'admit', 'heartbeat'):
+    for name in ('reap_strays', 'start_ingress', 'push_farms', 'heartbeat'):
         monkeypatch.setattr(run, name, lambda: None)
+
+    def admit():
+        raise AssertionError('ingress mode must not wait for a farm')
+    monkeypatch.setattr(run, 'admit', admit)
     monkeypatch.setattr(run, 'reservation', lambda action, timeout=10: closed.append(action) or {})
     monkeypatch.setattr(run, 'execute', lambda *a, **k: started_children.append(a))
     monkeypatch.setattr(run, 'bootstrap', lambda: started_children.append('bootstrap'))
@@ -120,4 +126,78 @@ def test_ingress_driver_publishes_ready_then_cleans_up(tmp_path, monkeypatch):
     t.join(40)
     assert result.get('code') == 0
     assert not ready.exists(), 'ready file must be removed on exit'
-    assert closed == ['close'] and started_children == [], 'no bootstrap or client child in ingress mode'
+    # the reservation is opened once without waiting for a farm, and closed on exit
+    assert closed == ['acquire', 'close'] and started_children == [], 'no bootstrap or client child in ingress mode'
+
+
+# ---------------------------------------------------------------- no admission lease (MOMO finding 4)
+
+def test_ingress_config_turns_the_admission_lease_off_only_in_ingress_mode(tmp_path):
+    from tests.tpu_swarm.test_inference_borrowing import config as borrowing_config
+    from tpu.swarm.ray_train.config import Config
+    cfg = borrowing_config(tmp_path)
+    assert 'external_pool_admission_lease' not in cfg.to_dict()['inference']     # profile hashes unchanged
+    for driver, want in (('ingress', False), ('ttd', True), ('simpletes', True)):
+        run = make_run(tmp_path)
+        run.config = cfg
+        run.args = SimpleNamespace(driver=driver, farm_group_cap=None, farm_target=None)
+        raw = run.ingress_config()
+        assert Config.from_dict(raw).inference.external_pool_admission_lease is want
+        assert ('external_pool_admission_lease' in raw['inference']) is (not want)
+
+
+def test_without_admission_lease_farms_are_held_only_inside_phases(tmp_path):
+    from tests.tpu_swarm.test_remote_only import held, multi_case, until
+
+    async def operation(borrower, farm, archive, events):
+        work = {'outstanding': 0, 'completed': 0}
+        borrower.demand = lambda: work['outstanding']
+        borrower.completed = lambda: work['completed']
+        snapshot = await borrower.reserve()          # local_notrain --driver ingress: open_reservation()
+        assert not snapshot['reserved'] and held(borrower) == [] and borrower.wanted() == 0
+        borrower.wake.set()
+        await asyncio.sleep(0.3)                     # reconcile ticks: still nothing leased
+        assert held(borrower) == [] and not farm.owners
+        await borrower.begin('momo-abc-1', 'Qwen/Qwen3.5-27B', archive, expected_n=2)
+        await until(lambda: len(held(borrower)) == 1)      # one farm ready before the first group
+        work['outstanding'] = 8
+        borrower.wake.set()
+        await until(lambda: len(held(borrower)) == 2)
+        work['outstanding'], work['completed'] = 0, 8
+        borrower.wake.set()
+        await until(lambda: held(borrower) == [])
+        await borrower.end('momo-abc-1')
+        assert held(borrower) == [] and borrower.wanted() == 0 and not farm.owners
+    multi_case(tmp_path, operation, external_pool_max_concurrent_requests=4, external_pool_admission_lease=False)
+
+
+def test_default_still_takes_one_admission_lease(tmp_path):
+    from tests.tpu_swarm.test_remote_only import held, multi_case
+
+    async def operation(borrower, farm, archive, events):
+        snapshot = await borrower.reserve()
+        assert snapshot['reserved'] and len(held(borrower)) == 1
+    multi_case(tmp_path, operation)
+
+
+def test_sampling_phase_uses_a_given_phase_id(monkeypatch):
+    from tpu.swarm.ray_train import borrowing_phase
+    seen = []
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, timeout=None):
+            seen.append((url.rsplit('/', 1)[1], json['phase_id']))
+            return httpx.Response(200, json={}, request=httpx.Request('POST', url))
+    monkeypatch.setattr(borrowing_phase.httpx, 'AsyncClient', Client)
+
+    async def run():
+        async with borrowing_phase.sampling_phase('http://ingress', expected_n=32, phase_id='momo-abc-3'):
+            pass
+    asyncio.run(run())
+    assert seen == [('begin', 'momo-abc-3'), ('end', 'momo-abc-3')]
