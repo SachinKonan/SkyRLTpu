@@ -216,6 +216,20 @@ def model_spec_from_env(env: dict, model_tag: str, overrides: dict | None = None
     return ModelSpec(**fields)
 
 
+def check_answer_parsing(families: dict[str, str], environ=os.environ) -> None:
+    """env.step chooses answer-only parsing from THIS process's TTD_ANSWER_ONLY_CODE (process-wide), and only the
+    family is switched per model (backends.answer_family_env). So the farm models must agree on answer-only parsing,
+    and the process environment must match them; a model with no family would otherwise parse with whichever family
+    another model's step last set."""
+    on = {m for m, f in families.items() if f}
+    if on and on != set(families):
+        raise SpecError(f'answer-only parsing on for {sorted(on)} but off for {sorted(set(families) - on)}')
+    want = '1' if on else '0'
+    if environ.get('TTD_ANSWER_ONLY_CODE', '0') != want:
+        raise SpecError(f"TTD_ANSWER_ONLY_CODE={environ.get('TTD_ANSWER_ONLY_CODE')!r} in this process, but the "
+                        f"models' client environments need {want!r}: launch with the frozen runs' client environment")
+
+
 def _ingress_url(a: dict) -> str:
     if 'ingress_url' in a:
         return a['ingress_url']
@@ -276,15 +290,17 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
         expanders = {m: FakeExpander((spec.get('seed') or 0) + i) for i, m in enumerate(sorted(spec['models']))}
     else:
         from .backends import FarmExpander, HttpTinkerExpander
-        expanders = {}
+        expanders, families = {}, {}
         for m, mc in spec['models'].items():
             if mc['kind'] == 'farm':
                 env = json.loads(Path(mc['client_env']).read_text())
                 ms = model_spec_from_env(env, m, mc.get('overrides'), log_path=str(out / 'rollouts' / m))
+                families[m] = ms.answer_family
                 ingress_for = {a['name']: _ingress_url(a) for a in spec['adapters'] if a['model'] == m}
                 expanders[m] = FarmExpander(ms, ingress_for)
             else:
                 expanders[m] = HttpTinkerExpander(mc['shim_url'])
+        check_answer_parsing(families)
     if resume and Path(cfg.checkpoint_path).exists():
         runner = MomoRunner.resume(cfg.checkpoint_path, selector, expanders, slots, cfg)
         runner.pool.pending_cap = int(spec.get('pending_cap', 1))

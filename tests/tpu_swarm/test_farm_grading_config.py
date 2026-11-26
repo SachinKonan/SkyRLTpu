@@ -176,7 +176,8 @@ def test_generic_build_bundles_grading_modules_and_worker_root(tmp_path):
         names = set(bundle.getnames())
     for name in ('tpu/science/math_grade.py', 'tpu/science/math_runner.py', 'tpu/science/farm_resources.py',
                  'tpu/science/worker.py', 'tpu/science/cgroup_limits.py', 'tpu/swarm/select_v4_32_topology.py',
-                 'tpu/swarm/ray_train/grading_service.py', 'tpu/swarm/ray_train/multi_borrowing.py'):
+                 'tpu/swarm/ray_train/grading_service.py', 'tpu/swarm/ray_train/multi_borrowing.py',
+                 'tpu/momo/cli.py', 'tpu/momo/backends.py', 'tpu/swarm/ray_train/local_notrain.py'):
         assert name in names, name
     doc = yaml.safe_load(task.read_text())
     assert 'export SCIENCE_WORKER_ROOT="$code"' in doc['run']

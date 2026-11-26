@@ -271,6 +271,26 @@ def test_resume_after_crash_finishes_exact_budget(block, hang_at, stall_first):
     assert len(_rows(out)) == b['jobs']
 
 
+def test_answer_parsing_must_match_process_env():
+    cli.check_answer_parsing({'gemma': 'gemma', 'qwen': 'qwen'}, {'TTD_ANSWER_ONLY_CODE': '1'})
+    cli.check_answer_parsing({'gemma': '', 'qwen': ''}, {})
+    with pytest.raises(cli.SpecError, match='TTD_ANSWER_ONLY_CODE'):
+        cli.check_answer_parsing({'gemma': 'gemma', 'qwen': 'qwen'}, {})
+    with pytest.raises(cli.SpecError, match='TTD_ANSWER_ONLY_CODE'):
+        cli.check_answer_parsing({'gemma': ''}, {'TTD_ANSWER_ONLY_CODE': '1'})
+    with pytest.raises(cli.SpecError, match=r"off for \['qwen'\]"):
+        cli.check_answer_parsing({'gemma': 'gemma', 'qwen': ''}, {'TTD_ANSWER_ONLY_CODE': '1'})
+
+
+def test_model_spec_from_client_env():
+    env = {'TTD_ENSEMBLE_MODELS': 'google/gemma-4-31B-it:gemma4,other:x', 'TTD_ENV': 'science_placement',
+           'TTD_ANSWER_ONLY_CODE': '1', 'TTD_ANSWER_MODEL_FAMILY': 'gemma', 'EVAL_TIMEOUT': '900'}
+    ms = cli.model_spec_from_env(env, 'gemma', {'temperature': 0.7})
+    assert (ms.model_name, ms.renderer_name, ms.env_class) == ('google/gemma-4-31B-it', 'gemma4', 'PlacementTrainingEnv')
+    assert (ms.answer_family, ms.eval_timeout, ms.temperature) == ('gemma', 900, 0.7)
+    assert cli.model_spec_from_env(dict(env, TTD_ANSWER_ONLY_CODE='0'), 'gemma').answer_family == ''
+
+
 # ---------------------------------------------------------------- example spec
 
 def test_example_circuit_block1_static():
