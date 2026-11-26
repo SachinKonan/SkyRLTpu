@@ -60,6 +60,7 @@ class ModelSpec:
     eval_timeout: int = 1100
     num_cpus_per_task: int = 2
     log_path: str = '/tmp/momo'
+    answer_family: str = ''         # TTD_ANSWER_MODEL_FAMILY of this model ('gemma' | 'qwen' | 'muse')
     extra: dict = field(default_factory=dict)
 
     def env_type(self):
@@ -68,7 +69,27 @@ class ModelSpec:
         if self.env_module == 'tpu.science.training_env':
             from tpu.science.training_env import connect
             connect()
-        return getattr(mod, self.env_class)
+        return answer_family_env(getattr(mod, self.env_class), self.answer_family)
+
+
+def answer_family_env(base, family: str):
+    """Env subclass whose step() parses answers with THIS model's family.
+
+    ttt_discover's env.step reads TTD_ANSWER_MODEL_FAMILY from os.environ (answer_only_code), a process-wide
+    setting, but one MOMO process steps envs of several models. Setting the variable right before awaiting the
+    base step is safe in single-threaded asyncio: the base step reads it in its first synchronous segment
+    (renderer.parse_response -> answer_only_code), before any await could switch to another model's step."""
+    if not family:
+        return base
+
+    class FamilyEnv(base):
+        async def step(self, action, step_idx):
+            os.environ['TTD_ANSWER_MODEL_FAMILY'] = family
+            return await super().step(action, step_idx)
+
+    FamilyEnv.__name__ = f'{base.__name__}[{family}]'
+    FamilyEnv.__qualname__ = FamilyEnv.__name__
+    return FamilyEnv
 
 
 def _to_children(captured, n_samples: int) -> list[ChildResult]:

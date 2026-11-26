@@ -1,0 +1,286 @@
+"""Run one MOMO block: `python -m tpu.momo.cli BLOCK_SPEC.json [--resume] [--dry-run] [--validate-only]`.
+
+Block spec (JSON; unknown keys are rejected):
+{
+  "block": "circuit-b1",                       # name, used in logs
+  "problem": "circuit" | "erdos",
+  "out_dir": "/path/out",                      # checkpoint.json, jobs.jsonl, pool_final.json, summary.json
+  "budget": {"jobs": 78, "parents_per_job": 8, "children": 32},   # programs = jobs x parents x children
+  "pending_cap": 1,                            # max jobs in flight per state
+  "thompson_K": 20, "seed": 0,                 # prior strength; selector RNG seed
+  "eps": 0.0,                                  # win margin on the tree value scale (circuit: grading noise)
+  "max_outstanding": 16, "checkpoint_every": 4, "max_failures": 50,
+  "trees":    [{"tree_id": "circuit-gemma-s1", "owner": "gemma", "path": ".../puct_sampler_step_000012.json"}],
+  "models": {                                  # one entry per model tag used by adapters
+     "gemma":    {"kind": "farm", "slots": 4, "client_env": ".../ingress-client-env.json", "overrides": {}},
+     "inkling":  {"kind": "tinker", "slots": 4, "shim_url": "http://127.0.0.1:8791"}
+  },
+  "adapters": [
+     {"name": "gemma-s1-a12", "model": "gemma", "tar": ".../circuit-gemma-s1-a12.tar",
+      "ingress_ready": ".../runs/<ingress run>/ingress-ready.json"}       # or "ingress_url": "http://127.0.0.1:PORT"
+     {"name": "mini-s1-a12", "model": "inkling", "sampler_path": "tinker://...", "key_name": "TAI"}
+  ]
+}
+Model tags must match the trees' writer tags (the snapshots' `origin`: gemma, qwen, muse, inkling).
+A farm model's rollout settings (HF model, renderer, env class, budgets, answer family, timeouts) are read from the
+client environment an ingress-only runner writes (local_notrain --driver ingress -> ingress-client-env.json), so they
+are exactly the freeze runs'; `overrides` may replace individual ModelSpec fields.
+
+--dry-run replaces every expander with a deterministic fake (no network): an end-to-end check of the spec, the pool,
+the selector and the output files on CPU. --validate-only checks the spec and exits.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import random
+import sys
+import time
+from pathlib import Path
+
+from .pool import ChildResult, ParentResult, Pool, TreeSource, atomic_write_json
+from .runner import Expander, MomoRunner, RunConfig
+from .select import Adapter, ThompsonSelector
+
+logger = logging.getLogger('tpu.momo.cli')
+
+TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'thompson_K', 'seed', 'eps', 'max_outstanding',
+            'checkpoint_every', 'max_failures', 'trees', 'models', 'adapters'}
+REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters'}
+BUDGET_KEYS = {'jobs', 'parents_per_job', 'children'}
+TREE_KEYS = {'tree_id', 'owner', 'path'}
+MODEL_KEYS = {'farm': {'kind', 'slots', 'client_env', 'overrides'}, 'tinker': {'kind', 'slots', 'shim_url'}}
+ADAPTER_KEYS = {'farm': {'name', 'model', 'tar', 'ingress_ready', 'ingress_url'},
+                'tinker': {'name', 'model', 'sampler_path', 'key_name'}}
+PROBLEM_ENV = {'circuit': 'science_placement', 'erdos': 'erdos_min_overlap'}
+
+# TTD_ENV -> (module, class): the same map as tpu/run_ttd_ensemble.py for the problems MOMO runs.
+ENV_CLASSES = {
+    'erdos_min_overlap': ('examples.erdos_min_overlap.env', 'ErdosMinOverlapEnv'),
+    'ac_inequalities': ('examples.ac_inequalities.env', 'AutoCorrInequalityEnv'),
+    'science_placement': ('tpu.science.training_env', 'PlacementTrainingEnv'),
+    'science_routing': ('tpu.science.training_env', 'RoutingTrainingEnv'),
+}
+
+
+class SpecError(ValueError):
+    pass
+
+
+def _check_keys(obj, allowed, required, where):
+    if not isinstance(obj, dict):
+        raise SpecError(f'{where}: expected an object')
+    unknown = set(obj) - allowed
+    if unknown:
+        raise SpecError(f'{where}: unknown keys {sorted(unknown)}')
+    missing = required - set(obj)
+    if missing:
+        raise SpecError(f'{where}: missing keys {sorted(missing)}')
+
+
+def _no_tbd(value, where):
+    if isinstance(value, str) and ('TBD' in value or not value.strip()):
+        raise SpecError(f'{where}: not filled in ({value!r})')
+
+
+def load_spec(path: str) -> dict:
+    spec = json.loads(Path(path).read_text())
+    _check_keys(spec, TOP_KEYS, REQUIRED_TOP, 'spec')
+    if spec['problem'] not in PROBLEM_ENV:
+        raise SpecError(f"problem must be one of {sorted(PROBLEM_ENV)}, got {spec['problem']!r}")
+    _check_keys(spec['budget'], BUDGET_KEYS, {'jobs'}, 'budget')
+    b = spec['budget']
+    for k in ('jobs', 'parents_per_job', 'children'):
+        if k in b and (not isinstance(b[k], int) or b[k] <= 0):
+            raise SpecError(f'budget.{k} must be a positive integer')
+    if not spec['trees']:
+        raise SpecError('trees: empty')
+    ids, owners = set(), set()
+    for i, t in enumerate(spec['trees']):
+        _check_keys(t, TREE_KEYS, TREE_KEYS, f'trees[{i}]')
+        if t['tree_id'] in ids:
+            raise SpecError(f"trees[{i}]: duplicate tree_id {t['tree_id']}")
+        ids.add(t['tree_id'])
+        owners.add(t['owner'])
+        if not Path(t['path']).is_file():
+            raise SpecError(f"trees[{i}]: missing file {t['path']}")
+    for m, mc in spec['models'].items():
+        kind = mc.get('kind') if isinstance(mc, dict) else None
+        if kind not in MODEL_KEYS:
+            raise SpecError(f'models.{m}: kind must be farm or tinker')
+        _check_keys(mc, MODEL_KEYS[kind], {'kind', 'slots'} | ({'client_env'} if kind == 'farm' else {'shim_url'}),
+                    f'models.{m}')
+        if not isinstance(mc['slots'], int) or mc['slots'] <= 0:
+            raise SpecError(f'models.{m}.slots must be a positive integer')
+        if kind == 'farm':
+            _no_tbd(mc['client_env'], f'models.{m}.client_env')
+            if not Path(mc['client_env']).is_file():
+                raise SpecError(f"models.{m}: missing client_env {mc['client_env']}")
+            if 'overrides' in mc and not isinstance(mc['overrides'], dict):
+                raise SpecError(f'models.{m}.overrides must be an object')
+        else:
+            _no_tbd(mc['shim_url'], f'models.{m}.shim_url')
+    names = set()
+    for i, a in enumerate(spec['adapters']):
+        m = a.get('model') if isinstance(a, dict) else None
+        if m not in spec['models']:
+            raise SpecError(f'adapters[{i}]: model {m!r} has no models entry')
+        kind = spec['models'][m]['kind']
+        _check_keys(a, ADAPTER_KEYS[kind], {'name', 'model'} | ({'tar'} if kind == 'farm' else {'sampler_path', 'key_name'}),
+                    f'adapters[{i}]')
+        if a['name'] in names:
+            raise SpecError(f"adapters[{i}]: duplicate name {a['name']}")
+        names.add(a['name'])
+        if kind == 'farm':
+            if not Path(a['tar']).is_file():
+                raise SpecError(f"adapters[{i}]: missing adapter tar {a['tar']}")
+            if ('ingress_ready' in a) == ('ingress_url' in a):
+                raise SpecError(f'adapters[{i}]: give exactly one of ingress_ready / ingress_url')
+            _no_tbd(a.get('ingress_ready') or a.get('ingress_url'), f'adapters[{i}] ingress')
+        else:
+            _no_tbd(a['sampler_path'], f'adapters[{i}].sampler_path')
+            _no_tbd(a['key_name'], f'adapters[{i}].key_name')
+    if not spec['adapters']:
+        raise SpecError('adapters: empty')
+    unused = set(spec['models']) - {a['model'] for a in spec['adapters']}
+    if unused:
+        raise SpecError(f'models without adapters: {sorted(unused)}')
+    return spec
+
+
+def model_spec_from_env(env: dict, model_tag: str, overrides: dict | None = None, log_path: str = '/tmp/momo'):
+    """ModelSpec for a farm model from the client environment of its frozen run (ingress-client-env.json)."""
+    from .backends import ModelSpec
+    member = env['TTD_ENSEMBLE_MODELS'].split(',')[0].split(':')
+    ttd_env = env.get('TTD_ENV', 'erdos_min_overlap')
+    if ttd_env not in ENV_CLASSES:
+        raise SpecError(f'{model_tag}: TTD_ENV {ttd_env!r} not supported by MOMO')
+    mod, cls = ENV_CLASSES[ttd_env]
+    fields = dict(model_name=member[0], renderer_name=member[1], env_module=mod, env_class=cls,
+                  problem_type=env.get('TTD_PROBLEM_TYPE', ''),
+                  phase1_max_tokens=int(env.get('TTD_M0_PHASE1_MAX_TOKENS') or env.get('PHASE1_MAX_TOKENS') or 26000),
+                  context_window=int(env.get('TTD_M0_CONTEXT_WINDOW') or env.get('CONTEXT_WINDOW') or 32768),
+                  temperature=float(env.get('TEMPERATURE', '1.0')), eval_timeout=int(env.get('EVAL_TIMEOUT', '1100')),
+                  num_cpus_per_task=int(env.get('NUM_CPUS_PER_TASK', '1')), log_path=log_path,
+                  answer_family=env.get('TTD_ANSWER_MODEL_FAMILY', '') if env.get('TTD_ANSWER_ONLY_CODE') == '1' else '')
+    fields.update(overrides or {})
+    return ModelSpec(**fields)
+
+
+def _ingress_url(a: dict) -> str:
+    if 'ingress_url' in a:
+        return a['ingress_url']
+    info = json.loads(Path(a['ingress_ready']).read_text())
+    if info.get('sha256'):
+        import hashlib
+        h = hashlib.sha256()
+        with open(a['tar'], 'rb') as f:
+            for block in iter(lambda: f.read(1 << 20), b''):
+                h.update(block)
+        if h.hexdigest() != info['sha256']:
+            raise SpecError(f"adapter {a['name']}: tar {a['tar']} is not the adapter committed on {info['url']}")
+    return info['url']
+
+
+class FakeExpander(Expander):
+    """--dry-run: deterministic children around the parent's value; ~20 % beat their parent, ~30 % invalid."""
+    def __init__(self, seed: int, delay: float = 0.0):
+        self.rng, self.delay = random.Random(seed), delay
+
+    async def expand(self, adapter, parents, children):
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        out = []
+        for p in parents:
+            pv = float(p.get('value') or 0.0)
+            kids = []
+            for i in range(children):
+                r = self.rng.random()
+                if r < 0.3:
+                    kids.append(ChildResult(code='', value=None))
+                else:
+                    v = pv + (abs(pv) * 1e-3 + 1e-6) * (self.rng.random() - 0.8)
+                    kids.append(ChildResult(code=f'# dry {adapter.name} {p["id"][:8]} {i} {r:.6f}', value=v))
+            out.append(ParentResult(p['id'], kids))
+        return out
+
+
+def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
+    out = Path(spec['out_dir'])
+    out.mkdir(parents=True, exist_ok=True)
+    b = spec['budget']
+    ppj, ch = b.get('parents_per_job', 8), b.get('children', 32)
+    cfg = RunConfig(budget_programs=b['jobs'] * ppj * ch, parents_per_job=ppj, children=ch, eps=float(spec.get('eps', 0.0)),
+                    max_outstanding=int(spec.get('max_outstanding', 16)), max_failures=int(spec.get('max_failures', 50)),
+                    checkpoint_every=int(spec.get('checkpoint_every', 4)), checkpoint_path=str(out / 'checkpoint.json'),
+                    log_path=str(out / 'jobs.jsonl'))
+    adapters = []
+    for a in spec['adapters']:
+        kind = spec['models'][a['model']]['kind']
+        if kind == 'farm':
+            adapters.append(Adapter(a['name'], a['model'], a['tar'], {}))
+        else:
+            adapters.append(Adapter(a['name'], a['model'], a['sampler_path'], {'key_name': a['key_name']}))
+    selector = ThompsonSelector(adapters, K=float(spec.get('thompson_K', 20.0)), seed=spec.get('seed'))
+    slots = {m: mc['slots'] for m, mc in spec['models'].items()}
+    if dry_run:
+        expanders = {m: FakeExpander((spec.get('seed') or 0) + i) for i, m in enumerate(sorted(spec['models']))}
+    else:
+        from .backends import FarmExpander, HttpTinkerExpander
+        expanders = {}
+        for m, mc in spec['models'].items():
+            if mc['kind'] == 'farm':
+                env = json.loads(Path(mc['client_env']).read_text())
+                ms = model_spec_from_env(env, m, mc.get('overrides'), log_path=str(out / 'rollouts' / m))
+                ingress_for = {a['name']: _ingress_url(a) for a in spec['adapters'] if a['model'] == m}
+                expanders[m] = FarmExpander(ms, ingress_for)
+            else:
+                expanders[m] = HttpTinkerExpander(mc['shim_url'])
+    if resume and Path(cfg.checkpoint_path).exists():
+        runner = MomoRunner.resume(cfg.checkpoint_path, selector, expanders, slots, cfg)
+        runner.pool.pending_cap = int(spec.get('pending_cap', 1))
+    else:
+        if resume:
+            logger.warning('--resume: no checkpoint at %s, starting fresh', cfg.checkpoint_path)
+        if Path(cfg.log_path).exists() and not resume:
+            raise SpecError(f'{cfg.log_path} exists: use --resume or a fresh out_dir')
+        pool = Pool.from_trees([TreeSource(t['path'], t['tree_id'], t['owner']) for t in spec['trees']],
+                               pending_cap=int(spec.get('pending_cap', 1)))
+        tags = set(pool.writer.values())
+        stray = {a.model for a in adapters} - tags
+        if stray:
+            raise SpecError(f'adapter models {sorted(stray)} match no writer tag in the trees ({sorted(tags)})')
+        runner = MomoRunner(pool, selector, expanders, slots, cfg)
+    return runner, cfg
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('spec')
+    p.add_argument('--resume', action='store_true', help='continue from out_dir/checkpoint.json')
+    p.add_argument('--dry-run', action='store_true', help='fake expanders, no network (CPU end-to-end check)')
+    p.add_argument('--validate-only', action='store_true')
+    args = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+    spec = load_spec(args.spec)
+    if args.validate_only:
+        print(f"spec ok: {len(spec['trees'])} trees, {len(spec['adapters'])} adapters, models {sorted(spec['models'])}")
+        return 0
+    runner, cfg = build(spec, dry_run=args.dry_run, resume=args.resume)
+    t0 = time.time()
+    summary = asyncio.run(runner.run())
+    out = Path(spec['out_dir'])
+    atomic_write_json(str(out / 'pool_final.json'), runner.pool.to_dict())
+    summary.update(block=spec.get('block'), problem=spec['problem'], dry_run=args.dry_run,
+                   budget_programs=cfg.budget_programs, seconds=round(time.time() - t0, 1),
+                   model_share=runner.sel.model_share())
+    atomic_write_json(str(out / 'summary.json'), summary)
+    print(json.dumps({k: v for k, v in summary.items() if k != 'records'}, indent=1))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
