@@ -123,7 +123,7 @@ def spec(problem, block, priors, jobs, local, tag='', smoke=False):
         'pending_cap': 2, 'seed': 10 if smoke else 0, 'eps': EPS[problem],   # user 2026-11-26: up to 2 jobs per state
         'selection': {'rule': 'uniform' if smoke else 'table', 'home_prior': {m: v['rate'] for m, v in hp.items()},
                       'rho': 0.5, 'k_own': 20, 'k_off': 8},
-        'max_outstanding': 12, 'max_waiting_per_model': 1, 'checkpoint_every': 2 if jobs < 10 else 4,
+        'max_outstanding': sum(mc['slots'] for mc in models.values()) + 1,   # every worker busy + one waiting 'max_waiting_per_model': 1, 'checkpoint_every': 2 if jobs < 10 else 4,
         'max_failures': 50, 'grading_model': 'gemma' if problem == 'circuit' else 'qwen',
         'trees': trees, 'models': models, 'adapters': adapters,
     }
