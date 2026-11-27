@@ -441,7 +441,7 @@ class HttpTinkerExpander(Expander):
     POSTs {adapter, job_ids, base_sampler_path, expected_update} to train_url + '/train' and reads {update,
     sampler_path, state_path, n_groups, n_datums, n_dropped, seconds}. The shim is idempotent per job_ids, so a lost
     reply (transport error, 5xx, 429) is retried IN PLACE with the same job ids for up to train_retry_seconds; any
-    other 4xx (409: base_sampler_path / expected_update mismatch) is fatal. A reply with 0 groups is a skipped update
+    other 4xx (409 guards, 404 unknown jobs, 400 bad body) is fatal. skipped: true or 0 groups = a skipped update
     (sampler and version kept)."""
 
     def __init__(self, url: str, timeout: float = 3 * 3600.0 + 300, *, train_url: str | None = None,
@@ -509,9 +509,9 @@ class HttpTinkerExpander(Expander):
                                delay)
                 await asyncio.sleep(delay)
                 delay = min(60.0, delay * 2)
-        if not out.get('n_groups'):
-            return dict(skipped='shim trained on 0 groups', n_groups=0, n_datums=out.get('n_datums'),
-                        shim_update=out.get('update'), version=self.version)
+        if out.get('skipped') or not out.get('n_groups'):   # no step, no new version (n_groups may be > 0 on a skip)
+            return dict(skipped=str(out.get('reason') or 'shim trained on 0 groups'), n_groups=out.get('n_groups', 0),
+                        n_datums=out.get('n_datums'), shim_update=out.get('update'), version=self.version)
         if not out.get('sampler_path'):
             raise RuntimeError(f'inkling /train returned no sampler_path: {str(out)[:300]}')
         self.sampler_path = out['sampler_path']

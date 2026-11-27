@@ -147,7 +147,7 @@ def test_http_tinker_job_id_train_and_sampler_swap():
 
 def scripted_shim(script):
     """/train answers per call from `script`: 'drop' (close the connection, no reply), an int status, or 'ok'
-    (the reply), 'zero' (a reply with 0 groups); /sample answers one valid child per parent."""
+    (the reply), 'zero' (a reply with 0 groups), 'skip' (skipped: true with 16 groups); /sample answers one valid child per parent."""
     posts = []
 
     class H(BaseHTTPRequestHandler):
@@ -166,6 +166,9 @@ def scripted_shim(script):
                 out = {'update': 1, 'sampler_path': 'tinker://x/s/momo-000013', 'state_path': 'tinker://x/w/13',
                        'n_groups': 0 if what == 'zero' else 16, 'n_datums': 0 if what == 'zero' else 500,
                        'n_dropped': 0, 'seconds': 1.0} if code == 200 else {'detail': 'base_sampler_path mismatch'}
+                if what == 'skip':          # the real shim's skip: groups kept but the estimator refused, no new version
+                    out.update(update=0, sampler_path='tinker://x/s/000012', n_datums=0, skipped=True,
+                               reason='estimator: boom')
             data = json.dumps(out).encode()
             self.send_response(code)
             self.send_header('Content-Length', str(len(data)))
@@ -194,7 +197,7 @@ def test_http_tinker_train_retries_a_lost_reply_in_place_with_the_same_jobs():
 
 
 def test_http_tinker_train_mismatch_is_fatal_and_zero_groups_is_skipped():
-    srv, base, posts = scripted_shim([409, 'zero'])
+    srv, base, posts = scripted_shim([409, 'zero', 'skip'])
     try:
         ex = HttpTinkerExpander(base, train_url=base, train_adapter='mini', train_ref='tinker://x/s/000012',
                                 retry_delay=0.01)
@@ -205,10 +208,12 @@ def test_http_tinker_train_mismatch_is_fatal_and_zero_groups_is_skipped():
         else:
             raise AssertionError('a 409 (base mismatch) must not be retried or ignored')
         info = asyncio.run(ex.train(['b:1:j1'], []))
+        info2 = asyncio.run(ex.train(['b:1:j2'], []))
     finally:
         srv.shutdown()
-    assert len([p for p, _ in posts if p == '/train']) == 2
+    assert len([p for p, _ in posts if p == '/train']) == 3
     assert info['skipped'] and ex.version == 0 and ex.sampler_path is None             # adapter kept
+    assert 'estimator' in info2['skipped'] and ex.version == 0 and ex.sampler_path is None
 
 
 def test_http_tinker_job_id_only_for_trainable_adapters():
