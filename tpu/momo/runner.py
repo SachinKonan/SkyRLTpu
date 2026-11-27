@@ -24,8 +24,15 @@ MOMO-train (train_every_jobs > 0; off = the behaviour above, unchanged):
     parallel); models below the minimum carry their jobs to the next barrier (their adapter did not change, so
     those groups stay on-policy). train_frozen: the same barrier path, updates skipped (the clean control).
     No update at the barrier that ends the budget (nothing would sample from it). Groups are persisted per job
-    (groups_dir/<job>.pkl) before the commit; the checkpoint holds per model the update index, the expander's
+    (groups_dir/<ext id>.pkl) before the commit; the checkpoint holds per model the update index, the expander's
     train state (state / sampler paths) and the committed job ids not yet trained on.
+    Each update first checkpoints a train intent (its job ids, expected update index, base state); the checkpoint
+    after the update clears it. A run stopped inside train() (lost reply, kill) replays the intent with the SAME
+    job ids on --resume before any dispatch (the Inkling shim is idempotent per job_ids; a TPU update restarts from
+    the recorded base state). An update the expander reports as skipped (no trainable datum) drops its jobs and
+    keeps the adapter.
+    Job ids: external ids '<block>:<incarnation>:<job>' (incarnation +1 at every start, persisted at once), so a job
+    id is never reused after a hard kill (the in-run counter restarts from the last checkpoint).
 """
 from __future__ import annotations
 
@@ -83,6 +90,7 @@ class Job:
     dispatched_at: float = field(default_factory=time.time)
     aborted: bool = False                # cancelled by the barrier timeout
     task: asyncio.Future | None = None   # the running expand()
+    ext: str = ''                        # external id '<block>:<incarnation>:<job>' (JOB_ID, groups, train())
 
 
 def save_groups(path: str, groups: list) -> None:
@@ -170,9 +178,12 @@ class MomoRunner:
         self.barriers = 0
         self.inflight: dict[str, Job] = {}
         self.mem_groups: dict[str, list] = {}
+        self.incarnation = 1                     # +1 per resume (MOMO-train checkpoints persist it)
+        self.barrier_cancelled = 0               # jobs cancelled + refunded by the barrier timeout (not failures)
 
     def ext_id(self, job_id: str) -> str:
-        return f'{self.cfg.job_prefix}:{job_id}' if self.cfg.job_prefix else job_id
+        base = f'{self.incarnation}:{job_id}'
+        return f'{self.cfg.job_prefix}:{base}' if self.cfg.job_prefix else base
 
     # ------------------------------------------------------------------ dispatch
     def _remaining(self) -> int:
@@ -214,6 +225,7 @@ class MomoRunner:
         self.charged += programs
         self._seq += 1
         job = Job(f'j{self._seq:05d}', adapter, parents, writers, programs)
+        job.ext = self.ext_id(job.job_id)
         self.outstanding += 1
         self.since_barrier += 1
         self.inflight[job.job_id] = job
@@ -284,60 +296,80 @@ class MomoRunner:
         carried = {m: len(self.train[m]['pending']) for m in self.trainable if m not in due}
         logger.info('barrier %d: updating %s%s', self.barriers, due or 'no model',
                     f'; carried (< {self.cfg.train_min_jobs} jobs): {carried}' if carried else '')
-        if not due:
+        await self._run_updates(due, f'barrier {self.barriers}')
+
+    async def _replay_intents(self):
+        """--resume: finish the updates a previous incarnation started (train intent in the checkpoint) before any
+        job is dispatched, with the same job ids, so no job samples an adapter the trainer has already replaced."""
+        todo = [m for m in self.trainable if self.train[m].get('intent')]
+        if todo:
+            logger.warning('replaying interrupted updates of %s before any dispatch', todo)
+            await self._run_updates(todo, 'replay')
+
+    async def _run_updates(self, models: list[str], label: str):
+        if not models:
             return
-        out = await asyncio.gather(*(self._update(m) for m in due), return_exceptions=True)
-        errors = [(m, r) for m, r in zip(due, out) if isinstance(r, BaseException)]
+        out = await asyncio.gather(*(self._update(m) for m in models), return_exceptions=True)
+        errors = [(m, r) for m, r in zip(models, out) if isinstance(r, BaseException)]
         for m, exc in errors:
             logger.error('update of %s failed: %r', m, exc)
         if errors:
-            # Successful updates are recorded (the checkpoint on exit holds them); a failed model keeps its pending
-            # jobs, so --resume retrains it from its last recorded state.
-            self.fatal = RuntimeError(f'barrier {self.barriers}: update failed for '
+            # Successful updates are checkpointed as each finishes; a failed model keeps its pending jobs and its
+            # train intent, so --resume replays the same update before dispatching.
+            self.fatal = RuntimeError(f'{label}: update failed for '
                                       + ', '.join(f'{m}: {error_signature(e)}' for m, e in errors))
             raise self.fatal
 
     async def _update(self, model: str):
         st = self.train[model]
-        jobs = list(st['pending'])
+        jobs = list(st['intent']['jobs']) if st.get('intent') else list(st['pending'])
         t0 = time.time()
         if self.cfg.train_frozen:
             info = dict(frozen=True)
         else:
+            st['intent'] = dict(jobs=jobs, expected_update=st['update'] + 1, base=dict(st['state']))
+            self.checkpoint()          # before train(): a lost reply or a kill replays these job ids on --resume
             groups = []
             for j in jobs:
-                groups += self.mem_groups.get(j, []) if not self.cfg.groups_dir else load_groups(self._groups_path(j))
-            info = await self.exp[model].train([self.ext_id(j) for j in jobs], groups) or {}
+                groups += (self.mem_groups.get(j, []) if not self.cfg.groups_dir
+                           else await asyncio.to_thread(load_groups, self._groups_path(j)))
+            info = await self.exp[model].train(jobs, groups) or {}
             info = json.loads(json.dumps(info, default=str))     # goes into the JSON checkpoint
-            if not info.get('skipped'):
+            if info.get('skipped'):
+                logger.warning('update of %s skipped (%s): its %d jobs are dropped, the adapter is kept', model,
+                               info['skipped'], len(jobs))
+            else:
                 st['update'] += 1
             st['state'] = self.exp[model].train_state()
         row = dict(model=model, update=st['update'], barrier=self.barriers, jobs=jobs,
                    seconds=round(time.time() - t0, 1), **info)
         row.setdefault('n_groups', None)
         st['updates'].append(row)
-        st['pending'] = []
+        done = set(jobs)
+        st['pending'] = [j for j in st['pending'] if j not in done]
+        st.pop('intent', None)
         for j in jobs:
             self.mem_groups.pop(j, None)
+        self.checkpoint()              # each model's update is durable as soon as it finishes
         if self.cfg.updates_path:
             with open(self.cfg.updates_path, 'a') as f:
                 f.write(json.dumps(row, default=str) + '\n')
         logger.info('update %s #%d on %d jobs: %s', model, st['update'], len(jobs),
                     {k: v for k, v in info.items() if k != 'metrics'})
 
-    def _groups_path(self, job_id: str) -> str:
-        return os.path.join(self.cfg.groups_dir, f'{job_id}.pkl')
+    def _groups_path(self, ext: str) -> str:
+        return os.path.join(self.cfg.groups_dir, ext.replace(':', '_') + '.pkl')
 
-    def _save_groups(self, job: Job, results: list[ParentResult]):
+    async def _save_groups(self, job: Job, results: list[ParentResult]):
         """Persist the job's trajectory groups BEFORE the commit (a failure here is refunded like a failed job)."""
         if job.adapter.model not in self.train or self.cfg.train_frozen:
             return
         groups = [r.trajectory for r in results if r.trajectory is not None]
         if self.cfg.groups_dir:
             os.makedirs(self.cfg.groups_dir, exist_ok=True)
-            save_groups(self._groups_path(job.job_id), groups)
+            await asyncio.to_thread(save_groups, self._groups_path(job.ext), groups)
         else:
-            self.mem_groups[job.job_id] = groups
+            self.mem_groups[job.ext] = groups
 
     # ------------------------------------------------------------------ workers
     async def _worker(self, model: str):
@@ -356,7 +388,7 @@ class MomoRunner:
                 try:
                     if job.aborted:
                         raise TimeoutError('cancelled at the barrier (barrier_timeout) before it started')
-                    token = JOB_ID.set(self.ext_id(job.job_id))
+                    token = JOB_ID.set(job.ext)
                     try:
                         job.task = asyncio.ensure_future(
                             self.exp[model].expand(job.adapter, job.parents, self.cfg.children))
@@ -369,9 +401,15 @@ class MomoRunner:
                             raise
                         raise TimeoutError('job exceeded barrier_timeout and was cancelled') from None
                     self.pool.check_results(results, ids)      # nothing is mutated before this passes
-                    self._save_groups(job, results)
+                    await self._save_groups(job, results)
                 except Exception as exc:   # generation/grading failure, timeout or bad results: refund, re-select later
-                    self._failed(job, model, exc, started)
+                    if job.aborted:        # the barrier timeout, not a model failure: no backoff / streak / count
+                        self.charged -= job.programs
+                        self.barrier_cancelled += 1
+                        logger.warning('job %s (%s) cancelled at the barrier and refunded: %s', job.job_id,
+                                       job.adapter.name, exc)
+                    else:
+                        self._failed(job, model, exc, started)
                     continue
                 try:
                     self._finish(job, results)
@@ -433,7 +471,7 @@ class MomoRunner:
         self.jobs_done += 1
         self.model_jobs[model] = self.model_jobs.get(model, 0) + 1
         if model in self.train:
-            self.train[model]['pending'].append(job.job_id)
+            self.train[model]['pending'].append(job.ext)
         if self.cfg.log_path:
             row = dict(job=job.job_id, adapter=job.adapter.name, model=model, parents=[p['id'] for p in job.parents],
                        writers=job.writers, wins=wins, added=len(added),
@@ -442,6 +480,7 @@ class MomoRunner:
                        seconds=round(time.time() - job.dispatched_at, 1), completed_programs=self.completed_programs)
             if model in self.train:
                 row['update'] = self.train[model]['update']      # the adapter version that sampled this job
+                row['job_ext'] = job.ext
             with open(self.cfg.log_path, 'a') as f:
                 f.write(json.dumps(row) + '\n')
         if self.cfg.checkpoint_path and self.jobs_done % self.cfg.checkpoint_every == 0:
@@ -457,7 +496,8 @@ class MomoRunner:
         atomic_write_json(path, dict(pool=pool, records=self.sel.to_dict(), completed_programs=self.completed_programs,
                                      jobs_done=self.jobs_done, failed_jobs=self.failures, dispatched_seq=self._seq,
                                      model_jobs=self.model_jobs,
-                                     **(dict(train=self.train, barriers=self.barriers, train_frozen=self.cfg.train_frozen)
+                                     **(dict(train=self.train, barriers=self.barriers, train_frozen=self.cfg.train_frozen,
+                                             incarnation=self.incarnation, barrier_cancelled=self.barrier_cancelled)
                                         if self.cfg.train_every_jobs else {}),
                                      budget_programs=self.cfg.budget_programs, saved_unix=time.time(),
                                      selector_rng=[version, list(internal), gauss]))
@@ -495,11 +535,15 @@ class MomoRunner:
         if lost:
             raise ValueError(f'models {lost} were trained in the checkpoint but are not trainable in this spec')
         self.barriers = int(d.get('barriers', 0))
+        self.incarnation = int(d.get('incarnation', 0)) + 1
+        self.barrier_cancelled = int(d.get('barrier_cancelled', 0))
         for m, st in saved.items():
             if m not in self.train:
                 continue
             self.train[m] = dict(update=int(st['update']), pending=list(st['pending']), updates=list(st['updates']),
                                  state=dict(st.get('state') or {}))
+            if st.get('intent'):
+                self.train[m]['intent'] = dict(st['intent'])
             if self.train[m]['state']:
                 self.exp[m].restore_train_state(self.train[m]['state'])
             if not self.cfg.train_frozen:
@@ -507,7 +551,9 @@ class MomoRunner:
                     logger.warning('%s: %d pending jobs have no saved groups (no groups_dir); dropped', m,
                                    len(st['pending']))
                     self.train[m]['pending'] = []
-                missing = [j for j in self.train[m]['pending'] if not os.path.exists(self._groups_path(j))]
+                    self.train[m].pop('intent', None)
+                need = set(self.train[m]['pending']) | set((self.train[m].get('intent') or {}).get('jobs', []))
+                missing = sorted(j for j in need if self.cfg.groups_dir and not os.path.exists(self._groups_path(j)))
                 if missing:
                     raise ValueError(f'{m}: groups of pending jobs {missing} missing in {self.cfg.groups_dir}')
 
@@ -517,6 +563,9 @@ class MomoRunner:
         (refunded: they are not in the checkpoint) and a final checkpoint is written."""
         workers = [asyncio.create_task(self._worker(m)) for m, n in self.slots.items() if m in self.exp for _ in range(n)]
         try:
+            if self.cfg.train_every_jobs:
+                self.checkpoint()                  # persist this incarnation before any job id is handed out
+                await self._replay_intents()
             await self._dispatcher()
             for m, n in self.slots.items():
                 if m in self.exp:
@@ -547,5 +596,6 @@ class MomoRunner:
                     table=self.sel.table(),
                     model_jobs=dict(self.model_jobs),
                     **(dict(barriers=self.barriers, updates={m: st['updates'] for m, st in self.train.items()},
-                            train_frozen=self.cfg.train_frozen) if self.cfg.train_every_jobs else {}),
+                            train_frozen=self.cfg.train_frozen, barrier_cancelled=self.barrier_cancelled,
+                            incarnation=self.incarnation) if self.cfg.train_every_jobs else {}),
                     model_share={m: n / self.jobs_done for m, n in sorted(self.model_jobs.items())} if self.jobs_done else {})
