@@ -478,3 +478,54 @@ def test_train_dry_run_end_to_end_and_frozen_control(block):
     assert all(u['frozen'] and u['update'] == 0 for u in summary['updates']['gemma'])
     with pytest.raises(SystemExit):
         cli.main([write(spec, 'v2b.json'), '--dry-run', '--frozen-control'])       # needs a train block
+
+
+TRAIN_ENV = {'TTD_ENSEMBLE_MODELS': 'org/gemma:gemma_renderer', 'TTD_ENV': 'science_placement',
+             'TTD_EVAL_BACKEND': 'local', 'NUM_CPUS_PER_TASK': '4', 'TTD_REJECT_TRUNCATED': '1',
+             'TTD_ADV_ESTIMATOR': 'piecewise_valid_entropic_centered_adaptive', 'TTD_ADV_PIECEWISE_RHO': '0.5',
+             'TTD_SAMPLING_PROGRESS_TIMEOUT': '7200', 'LEARNING_RATE': '4e-5'}
+
+
+def test_farm_train_client_env_must_carry_the_trained_run_settings():
+    mc = {'client_env': 'x.json', 'learning_rate': 4e-5}
+    assert cli.check_train_env('gemma', dict(TRAIN_ENV), mc) == []
+    assert cli.check_train_env('gemma', dict(TRAIN_ENV, TTD_SAMPLING_PROGRESS_TIMEOUT='-1'), mc) == []   # no deadline
+    for key in ('TTD_REJECT_TRUNCATED', 'TTD_ADV_ESTIMATOR', 'TTD_ADV_PIECEWISE_RHO'):
+        env = dict(TRAIN_ENV)
+        env.pop(key)
+        with pytest.raises(cli.SpecError, match=key):
+            cli.check_train_env('gemma', env, mc)
+    for bad in ('900', '0', None, 'x'):
+        env = dict(TRAIN_ENV, TTD_SAMPLING_PROGRESS_TIMEOUT=bad)
+        if bad is None:
+            env.pop('TTD_SAMPLING_PROGRESS_TIMEOUT')
+        with pytest.raises(cli.SpecError, match='TTD_SAMPLING_PROGRESS_TIMEOUT'):
+            cli.check_train_env('gemma', env, mc)
+    with pytest.raises(cli.SpecError, match='adv_estimator'):
+        cli.check_train_env('gemma', dict(TRAIN_ENV), dict(mc, adv_estimator='entropic_adaptive_beta'))
+    assert 'LEARNING_RATE' in cli.check_train_env('gemma', dict(TRAIN_ENV), dict(mc, learning_rate=1.5e-4))[0]
+
+
+def test_per_model_trainer_keys_do_not_trip_the_agreement_check(block):
+    spec, _ = block
+    s = train_spec(spec)
+    q = s['models']['qwen']
+    q.update(kind='farm_train', trainer_url='http://127.0.0.1:9002', state_path='gs://b/qwen-s1/000012',
+             learning_rate=1.5e-4)
+    envs = {'gemma': dict(TRAIN_ENV), 'qwen': dict(TRAIN_ENV, LEARNING_RATE='1.5e-4', LORA_RANK='32',
+                                                    TTD_ENSEMBLE_MODELS='org/qwen:qwen_renderer')}
+    env, info, warnings = cli.process_environment(s, envs)
+    assert 'LEARNING_RATE' not in env and env['TTD_ADV_PIECEWISE_RHO'] == '0.5' and warnings
+    with pytest.raises(cli.SpecError, match='TTD_ADV_PIECEWISE_RHO'):        # still process-wide: must agree
+        cli.process_environment(s, {'gemma': dict(TRAIN_ENV), 'qwen': dict(envs['qwen'], TTD_ADV_PIECEWISE_RHO='0.3')})
+
+
+def test_updates_jsonl_trimmed_to_the_checkpoint_on_resume(tmp_path):
+    rows = [dict(model='gemma', update=1, barrier=1, jobs=['b:1:j1', 'b:1:j2']),
+            dict(model='qwen', update=1, barrier=1, jobs=['b:1:j3', 'b:1:j4'])]
+    path = tmp_path / 'updates.jsonl'
+    stray = dict(model='gemma', update=2, barrier=2, jobs=['b:1:j5', 'b:1:j6'])      # written, then the process died
+    path.write_text(''.join(json.dumps(r) + '\n' for r in [rows[0], stray]))          # and qwen's row was never written
+    assert cli._trim_updates(path, rows) == 1
+    assert [json.loads(x) for x in path.read_text().splitlines()] == rows
+    assert json.loads((tmp_path / 'updates.orphaned.jsonl').read_text()) == stray

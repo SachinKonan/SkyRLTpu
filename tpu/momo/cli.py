@@ -339,6 +339,22 @@ def _trim_log(log_path: Path, keep: int) -> int:
     return len(rows) - keep
 
 
+def _trim_updates(path: Path, rows: list[dict]) -> int:
+    """Rewrite updates.jsonl as the checkpoint's update rows (barrier order); rows the checkpoint does not hold
+    (written after it, then the process died) go to updates.orphaned.jsonl. Returns rows moved."""
+    canon = lambda r: json.dumps(r, sort_keys=True, default=str)
+    keep = {canon(r) for r in rows}
+    old = path.read_text().splitlines() if path.exists() else []
+    orphans = [line for line in old if line.strip() and canon(json.loads(line)) not in keep]
+    if orphans:
+        with open(path.with_name('updates.orphaned.jsonl'), 'a') as f:
+            f.writelines(line + '\n' for line in orphans)
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(''.join(json.dumps(r, default=str) + '\n' for r in sorted(rows, key=lambda r: (r['barrier'], r['model']))))
+    os.replace(tmp, path)
+    return len(orphans)
+
+
 def model_spec_from_env(env: dict, model_tag: str, overrides: dict | None = None, log_path: str = '/tmp/momo'):
     """ModelSpec for a farm model from the client environment of its frozen run (ingress-client-env.json)."""
     from .backends import ModelSpec
@@ -392,7 +408,42 @@ DROPPED_KEYS = frozenset({'SKYRL_BORROWING_URL', 'TTD_FROZEN_BASE_URL', 'TTD_FRO
                           'TTD_M0_BASE_URL', 'SKYRL_BORROWING_BASE_MODEL', 'PYTHONPATH',
                           'TTD_INIT_STATE_SEED'}) | SYSTEMD_KEYS   # init seed: MOMO starts from the step-12 trees
 # Per model, handled by MOMO: read into ModelSpec (model_spec_from_env) or switched per env.step (answer_family_env).
-PER_MODEL_KEYS = frozenset({'TTD_ENSEMBLE_MODELS', 'TTD_ANSWER_MODEL_FAMILY'})
+PER_MODEL_KEYS = frozenset({'TTD_ENSEMBLE_MODELS', 'TTD_ANSWER_MODEL_FAMILY'}) | frozenset({
+    # trainer settings of a model's own run: MOMO passes them per model (TrainSettings / Config), never via os.environ
+    'LEARNING_RATE', 'LORA_RANK', 'KL_PENALTY_COEF', 'LOSS_FN', 'SAVE_EVERY', 'TTD_TRAIN_MAX_SEQ',
+    'TTD_ADV_ESTIMATOR', 'TTD_ADV_ESTIMATOR_BETA'})
+# MOMO-train: a farm_train model's client env must carry the trained runs' estimator settings (compute_advantages /
+# prepare_minibatch read the rho, invalid reward and truncation switch from os.environ) and a sampling progress
+# timeout that survives a farm hand-off (the 900 s default kills a sampling batch that waits for a farm).
+TRAIN_ENV_KEYS = ('TTD_REJECT_TRUNCATED', 'TTD_ADV_ESTIMATOR', 'TTD_ADV_PIECEWISE_RHO')
+MIN_SAMPLING_PROGRESS_TIMEOUT = 3600.0
+
+
+def check_train_env(model: str, env: dict, mc: dict) -> list[str]:
+    """SpecError if a farm_train model's client env lacks the trained-run settings; returns warnings."""
+    missing = [k for k in TRAIN_ENV_KEYS if not str(env.get(k, '')).strip()]
+    if missing:
+        raise SpecError(f'models.{model}: client_env {mc.get("client_env")} lacks {missing} (the trained runs\' '
+                        f'estimator settings); add them to the profile client_env')
+    try:
+        timeout = float(env.get('TTD_SAMPLING_PROGRESS_TIMEOUT', 'x'))
+    except ValueError:
+        timeout = None
+    if timeout is None or 0 <= timeout < MIN_SAMPLING_PROGRESS_TIMEOUT:
+        raise SpecError(f'models.{model}: TTD_SAMPLING_PROGRESS_TIMEOUT must be >= {MIN_SAMPLING_PROGRESS_TIMEOUT:.0f} '
+                        f'(or negative = no stuck detection), got {env.get("TTD_SAMPLING_PROGRESS_TIMEOUT")!r}')
+    if 'adv_estimator' in mc and mc['adv_estimator'] != env['TTD_ADV_ESTIMATOR']:
+        raise SpecError(f"models.{model}: adv_estimator {mc['adv_estimator']!r} differs from its client env's "
+                        f"TTD_ADV_ESTIMATOR {env['TTD_ADV_ESTIMATOR']!r}")
+    warnings = []
+    lr = env.get('LEARNING_RATE')
+    try:
+        if lr is not None and not math.isclose(float(lr), float(mc['learning_rate']), rel_tol=1e-9):
+            warnings.append(f'models.{model}: learning_rate {mc["learning_rate"]} differs from its client env\'s '
+                            f'LEARNING_RATE {lr} (the spec value is used)')
+    except ValueError:
+        pass
+    return warnings
 PER_MODEL_PREFIXES = ('TTD_M0_',)
 
 
@@ -422,6 +473,9 @@ def process_environment(spec: dict, envs: dict[str, dict] | None = None) -> tupl
     env.update({k: v for k, v in envs[grading].items() if k in ROUTING_KEYS})
     env['TTD_ANSWER_MODEL_FAMILY'] = envs[grading].get('TTD_ANSWER_MODEL_FAMILY', '')   # switched per step anyway
     warnings = []
+    for m in farm:
+        if spec['models'][m]['kind'] == 'farm_train':
+            warnings += check_train_env(m, envs[m], spec['models'][m])
     if env.get('SKYRL_OPEN_GRADING') != '1':
         warnings.append(f'SKYRL_OPEN_GRADING is not 1: every grade of the block goes only to farms leased by the '
                         f'{grading} ingress at {env.get("SKYRL_GRADING_URL")}, and those are leased only while that '
@@ -578,8 +632,9 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                 ms = model_spec_from_env(env, m, mc.get('overrides'), log_path=str(out / 'rollouts' / m))
                 families[m] = ms.answer_family
                 if mc['kind'] == 'farm_train':
-                    settings = TrainSettings(**{k: mc[k] for k in TRAIN_SETTING_KEYS if k in mc},
-                                             log_path=str(out / 'train' / m))
+                    fields = {k: mc[k] for k in TRAIN_SETTING_KEYS if k in mc}
+                    fields.setdefault('adv_estimator', env['TTD_ADV_ESTIMATOR'])   # checked by process_environment
+                    settings = TrainSettings(**fields, log_path=str(out / 'train' / m))
                     check_ingress_alive(m, {'url': settings.ingress_url or settings.trainer_url})
                     name = next(a['name'] for a in spec['adapters'] if a['model'] == m)
                     expanders[m] = TrainableFarmExpander(ms, settings, name, phase_namespace=str(out.resolve()))
@@ -591,9 +646,9 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                 # SIGTERM handler must be in place BEFORE run_until_signal installs MOMO's, not mid-run.
                 expanders[m].prepare()
             else:
-                expanders[m] = HttpTinkerExpander(
-                    mc['shim_url'], train_url=mc.get('train_url'),
-                    train_adapter=next(a['name'] for a in spec['adapters'] if a['model'] == m) if mc.get('train_url') else None)
+                ad = next(a for a in spec['adapters'] if a['model'] == m) if mc.get('train_url') else {}
+                expanders[m] = HttpTinkerExpander(mc['shim_url'], train_url=mc.get('train_url'),
+                                                  train_adapter=ad.get('name'), train_ref=ad.get('sampler_path'))
         check_answer_parsing(families)
     if resume and Path(cfg.checkpoint_path).exists():
         try:
@@ -605,6 +660,11 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
         moved = _trim_log(Path(cfg.log_path), runner.jobs_done)
         if moved:
             logger.warning('--resume: %d jobs.jsonl rows after the checkpoint moved to jobs.orphaned.jsonl', moved)
+        if cfg.train_every_jobs:
+            moved = _trim_updates(Path(cfg.updates_path), [u for st in runner.train.values() for u in st['updates']])
+            if moved:
+                logger.warning('--resume: %d updates.jsonl rows not in the checkpoint moved to updates.orphaned.jsonl',
+                               moved)
     else:
         if resume:
             logger.warning('--resume: no checkpoint at %s, starting fresh', cfg.checkpoint_path)
