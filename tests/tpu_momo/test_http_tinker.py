@@ -48,3 +48,37 @@ def test_http_tinker_expander_requires_key_name():
     except ValueError:
         return
     raise AssertionError('missing key_name must raise')
+
+
+def test_http_tinker_call_is_cancellable():
+    # 11-27: SIGTERM waited for an in-flight shim call (urllib in a thread) until SIGKILL. The call must cancel.
+    import time
+
+    class Slow(BaseHTTPRequestHandler):
+        def do_POST(self):
+            time.sleep(3)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(('127.0.0.1', 0), Slow)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        ex = HttpTinkerExpander(f'http://127.0.0.1:{srv.server_address[1]}')
+        ad = Adapter(name='mini', model='inkling', ref='tinker://x', extra={'key_name': '2'})
+
+        async def main():
+            task = asyncio.create_task(ex.expand(ad, [{'id': 'p'}], 1))
+            await asyncio.sleep(0.2)
+            t0 = time.monotonic()
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            return time.monotonic() - t0
+        assert asyncio.run(main()) < 1.0
+    finally:
+        srv.shutdown()

@@ -230,20 +230,18 @@ class HttpTinkerExpander(Expander):
         self.url = url.rstrip('/') + '/sample'
         self.timeout = timeout
 
-    def _post(self, payload: dict) -> dict:
-        import json
-        import urllib.request
-        req = urllib.request.Request(self.url, data=json.dumps(payload).encode(),
-                                     headers={'Content-Type': 'application/json'})
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            return json.loads(r.read())
-
     async def expand(self, adapter, parents, children):
+        # An async client, so a job timeout or SIGTERM cancels the call at once (closing the connection). The earlier
+        # urllib-in-a-thread call could not be cancelled: on SIGTERM the run waited for it and was SIGKILLed (11-27).
+        import httpx
         key_name = adapter.extra.get('key_name')
         if not key_name:
             raise ValueError(f'adapter {adapter.name}: extra.key_name (Tinker org key name) is required')
-        out = await asyncio.to_thread(self._post, {'parent_states': parents, 'sampler_path': adapter.ref,
-                                                   'api_key': key_name, 'n': children})
+        payload = {'parent_states': parents, 'sampler_path': adapter.ref, 'api_key': key_name, 'n': children}
+        async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=30.0)) as http:
+            r = await http.post(self.url, json=payload)
+            r.raise_for_status()
+            out = r.json()
         rows = out['children']
         if len(rows) != len(parents):
             raise RuntimeError(f'inkling shim returned {len(rows)} rows for {len(parents)} parents')
