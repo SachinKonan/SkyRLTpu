@@ -105,10 +105,10 @@ def test_trainable_expander_samples_the_current_adapter_and_swaps_after_train(in
     info = asyncio.run(main())
     assert log[0] == ('open', 'gs://b/000012')
     assert log[1] == ('save_for_sampler', 0, None)                 # saved once, before the first phase
-    assert log[2] == ('count', 2)                                  # datums counted before the fb
-    assert log[3] == ('train', 12, 2, None)                        # phase ended before the update
+    assert log[2] == ('count', 1)                                  # only the group with a reward spread
+    assert log[3] == ('train', 12, 1, None)                        # phase ended before the update
     assert len(log) == 4                                           # no second load / save_for_sampler
-    assert info['n_datums'] == 4
+    assert info['n_datums'] == 2
     assert [c for c, _ in clients] == [('sampler', 0)] * 2 + [('sampler', 1)]
     assert [s for _, s in clients] == [12, 12, 13]
     assert len(fake.calls('begin')) == 2 and fake.calls('upload') == []

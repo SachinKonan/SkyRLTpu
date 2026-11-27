@@ -416,12 +416,14 @@ class TrainableFarmExpander(FarmExpander):
         await asyncio.gather(*(s.aclose() for s in self.sessions.values()), return_exceptions=True)
         t0 = _time.monotonic()
         n_traj = sum(len(getattr(g.group, 'trajectories_G', ()) or ()) for g in groups)
+        # Only groups with a reward spread are trained, as in the tvg runs (EnsembleConfig.remove_constant_reward_groups
+        # = True): constant groups have zero centered advantage, cost forward_backward time and dilute the mean loss.
         live = [g for g in groups if len(set(g.group.get_total_rewards())) > 1] if groups and \
             hasattr(groups[0].group, 'get_total_rewards') else groups
         if not live:
             return dict(skipped='no group with a reward spread', n_groups=len(groups), n_trajectories=n_traj)
         try:
-            n_datums, _ = await self._count_datums(groups)
+            n_datums, _ = await self._count_datums(live)
         except ValueError as exc:      # deterministic estimator failure on these groups: retrying cannot help
             logger.warning('%s: advantage estimator refused the batch: %s', self.adapter_name, exc)
             return dict(skipped=f'estimator: {exc}'[:300], n_groups=len(groups), n_trajectories=n_traj)
@@ -429,7 +431,7 @@ class TrainableFarmExpander(FarmExpander):
             return dict(skipped='no datum left (truncation / train_max_seq / constant groups)', n_groups=len(groups),
                         n_trajectories=n_traj, n_datums=0)
         i_batch = self.settings.start_step + self.version
-        sampling, metrics, ckpt = await self._train_step(i_batch, groups)
+        sampling, metrics, ckpt = await self._train_step(i_batch, live)
         if not ckpt.get('state_path'):
             raise RuntimeError(f'{self.adapter_name}: update saved no state (checkpoints.jsonl in '
                                f'{self.settings.log_path})')
