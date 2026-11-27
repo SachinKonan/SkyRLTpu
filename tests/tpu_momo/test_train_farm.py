@@ -197,3 +197,16 @@ def test_writeback_wait_needs_two_uploads_after_the_save():
     assert out['writeback_timeout'] is True
     assert asyncio.run(TrainableFarmExpander(spec, TrainSettings(trainer_url=URL, state_path='s', learning_rate=1.0),
                                              'g')._wait_for_writeback()) == {}   # no backup_db -> no wait
+
+
+def test_writeback_wait_survives_a_missing_gcloud(monkeypatch):
+    spec = ModelSpec(model_name='google/gemma-4-31B-it', renderer_name='gemma4', env_module='x', env_class='y')
+    exp = TrainableFarmExpander(spec, TrainSettings(trainer_url=URL, state_path='s', learning_rate=1.0,
+                                                    backup_db='gs://b/r/tinker-backup.db', writeback_timeout=0.05,
+                                                    writeback_poll=0.0), 'g')
+
+    async def no_exec(*a, **k):
+        raise PermissionError(13, 'Permission denied', 'gcloud')
+    monkeypatch.setattr(backends.asyncio, 'create_subprocess_exec', no_exec)
+    assert asyncio.run(exp._backup_generation()) is None
+    assert asyncio.run(exp._wait_for_writeback())['writeback_timeout'] is True     # warns, never raises

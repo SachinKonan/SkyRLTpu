@@ -338,9 +338,13 @@ class TrainableFarmExpander(FarmExpander):
 
     async def _backup_generation(self) -> str | None:
         """GCS generation of settings.backup_db (changes on every upload); None if it cannot be read."""
-        proc = await asyncio.create_subprocess_exec(
-            'gcloud', 'storage', 'objects', 'describe', self.settings.backup_db, '--format=value(generation)',
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                'gcloud', 'storage', 'objects', 'describe', self.settings.backup_db, '--format=value(generation)',
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        except OSError as exc:      # gcloud missing / not executable (PATH): the wait warns and goes on, never fails
+            logger.warning('%s: cannot run gcloud for %s: %s', self.adapter_name, self.settings.backup_db, exc)
+            return None
         try:
             out, err = await asyncio.wait_for(proc.communicate(), 60)
         except asyncio.TimeoutError:
