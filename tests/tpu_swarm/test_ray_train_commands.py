@@ -588,3 +588,14 @@ def test_serve_trainer_only_is_absent_unless_set_and_validates():
     for bad in (dict(training_smoke=True), dict(checkpoint_resume=False), dict(bootstrap_layers=1)):
         with pytest.raises(ValueError):
             Config.from_dict(dict(profile, serve_trainer_only=True, **bad)).validate()
+
+
+def test_serve_trainer_only_guard_ignores_db_created_by_api(tmp_path):
+    """The Tinker API creates an empty tinker.db at start-up, so the guard must use restore_run's verdict, not the file."""
+    from tpu.swarm.ray_train.host import Host
+    host = Host.__new__(Host)
+    host.run = tmp_path
+    (tmp_path / "tinker.db").write_bytes(b"")          # created by the API after setup
+    assert host.tinker_db_present() is False             # restore_run never saw a database
+    host.db_restored = True                               # restore_run found / restored it before services
+    assert host.tinker_db_present() is True

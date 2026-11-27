@@ -609,8 +609,9 @@ class Host:
         return start_sampling(self)
 
     def tinker_db_present(self):
-        """serve_trainer_only guard: the restored run database exists (restore_run skips a missing backup)."""
-        return (self.run / "tinker.db").exists()
+        """serve_trainer_only guard: restore_run found or restored the run database before the Tinker API started.
+        A file check here would always pass: the API creates an empty tinker.db at start-up (skyrl/tinker/api.py)."""
+        return bool(getattr(self, "db_restored", False))
 
     def trainer_ready(self):
         import re
@@ -668,6 +669,10 @@ class Host:
                 self.gcs.transfer(["cp", self.config.run_gcs + "/tinker-backup.db", str(downloaded)], "restore-database", self.run)
                 restore_snapshot(downloaded, db, self.run / "future-blobs")
                 downloaded.unlink()
+        if self.rank == self.trainer_leader:
+            # serve_trainer_only guard: the run database existed or was restored BEFORE the Tinker API starts (the API
+            # creates an empty tinker.db on start-up, so a later existence check cannot tell a missing seed apart).
+            self.db_restored = db.exists()
         if self.rank == self.trainer_leader and db.exists() and getattr(self.config, 'checkpoint_resume', False):
             from .database_snapshot import abandon_pending_for_checkpoint_resume, reconcile_checkpoint_manifest
             # On a trainer-only worker the client and database snapshots are
