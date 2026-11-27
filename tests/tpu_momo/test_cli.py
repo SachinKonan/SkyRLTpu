@@ -413,3 +413,68 @@ def test_eps_must_be_a_positive_finite_noise_floor(block, eps):
     s['eps'] = eps
     with pytest.raises(cli.SpecError, match='eps must be > 0'):
         cli.load_spec(write(s))
+
+
+# ---------------------------------------------------------------- MOMO-train spec
+
+def train_spec(spec):
+    """gemma -> farm_train with one adapter (seed 1), plus a train block."""
+    s = _copy(spec)
+    g = s['models']['gemma']
+    g.update(kind='farm_train', trainer_url='http://127.0.0.1:9001', state_path='gs://b/gemma-s1/000012',
+             learning_rate=4e-5, train_max_seq=22528)
+    s['adapters'] = [a for a in s['adapters'] if a['model'] != 'gemma'] + [{'name': 'gemma-s1-train', 'model': 'gemma'}]
+    s['train'] = {'every_jobs': 4, 'min_jobs': 2, 'barrier_timeout_seconds': 600}
+    return s
+
+
+def test_train_spec_validates_and_v2_specs_stay_valid(block):
+    spec, write = block
+    s = train_spec(spec)
+    assert cli.load_spec(write(s))['train']['every_jobs'] == 4
+    assert cli.trainable_models(s) == ['gemma']
+    assert 'train' not in cli.load_spec(write(spec, 'v2.json'))        # no train block: unchanged
+    bad = [
+        (lambda x: x.pop('train'), 'no train block'),
+        (lambda x: x['train'].update(every_jobs=0), 'train.every_jobs'),
+        (lambda x: x['train'].update(nope=1), 'unknown keys'),
+        (lambda x: x['train'].update(frozen='yes'), 'train.frozen'),
+        (lambda x: x['models']['gemma'].pop('state_path'), 'state_path'),
+        (lambda x: x['models']['gemma'].update(learning_rate=0), 'learning_rate'),
+        (lambda x: x['models']['gemma'].update(train_max_seq=1.5), 'train_max_seq'),
+        (lambda x: x['models']['gemma'].update(state_path='TBD'), 'not filled in'),
+        (lambda x: x['adapters'].append({'name': 'gemma-s2-train', 'model': 'gemma'}), 'exactly one adapter'),
+        (lambda x: x['adapters'][-1].update(tar='/x.tar'), 'unknown keys'),
+    ]
+    for i, (edit, msg) in enumerate(bad):
+        x = train_spec(spec)
+        edit(x)
+        with pytest.raises(cli.SpecError, match=msg):
+            cli.load_spec(write(x, f'bad{i}.json'))
+
+
+def test_train_dry_run_end_to_end_and_frozen_control(block):
+    spec, write = block
+    s = train_spec(spec)
+    s['budget']['jobs'] = 12
+    out = Path(s['out_dir'])
+    assert cli.main([write(s), '--dry-run']) == 0
+    summary = json.loads((out / 'summary.json').read_text())
+    ck = json.loads((out / 'checkpoint.json').read_text())
+    assert summary['jobs_done'] == 12 and summary['barriers'] >= 2 and summary['train_frozen'] is False
+    assert ck['train']['gemma']['update'] == len(summary['updates']['gemma']) >= 1
+    assert all(len(u['jobs']) >= 2 for u in summary['updates']['gemma'])
+    assert (out / 'updates.jsonl').is_file() and (out / 'groups').is_dir()
+    rows = _rows(out)
+    assert all('update' in r for r in rows if r['model'] == 'gemma') and all('update' not in r for r in rows
+                                                                           if r['model'] == 'qwen')
+
+    s2 = train_spec(spec)
+    s2['out_dir'] = str(out) + '-frozen'
+    s2['budget']['jobs'] = 12
+    assert cli.main([write(s2, 'frozen.json'), '--dry-run', '--frozen-control']) == 0
+    summary = json.loads((Path(s2['out_dir']) / 'summary.json').read_text())
+    assert summary['train_frozen'] is True and summary['barriers'] >= 2
+    assert all(u['frozen'] and u['update'] == 0 for u in summary['updates']['gemma'])
+    with pytest.raises(SystemExit):
+        cli.main([write(spec, 'v2b.json'), '--dry-run', '--frozen-control'])       # needs a train block

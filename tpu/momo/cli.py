@@ -32,8 +32,22 @@ Block spec (JSON; unknown keys are rejected):
      {"name": "gemma-s1-a12", "model": "gemma", "tar": ".../circuit-gemma-s1-a12.tar",
       "ingress_ready": ".../runs/<ingress run>/ingress-ready.json"}       # or "ingress_url": "http://127.0.0.1:PORT"
      {"name": "mini-s1-a12", "model": "inkling", "sampler_path": "tinker://...", "key_name": "TAI"}
-  ]
+  ],
+  "train": {"every_jobs": 4, "min_jobs": 2,    # MOMO-train (optional; absent = frozen MOMO as above): barrier after
+            "barrier_timeout_seconds": 5400,   # every_jobs dispatched jobs, update models with >= min_jobs jobs
+            "frozen": false}                   # true (or --frozen-control): same barriers, updates skipped
 }
+MOMO-train model kinds (exactly one adapter each: {"name", "model"}, plus "sampler_path" + "key_name" for tinker):
+  "gemma": {"kind": "farm_train", "slots": 4, "client_env": ".../client-env.json",   # rollout settings as for farm
+            "trainer_url": "http://127.0.0.1:PORT",      # the model's trainer (Tinker API); its ingress serves farms
+            "ingress_url": "...",                        # optional, borrowing phases (default trainer_url)
+            "state_path": "<step-12 training state>",    # opaque trainer path, loaded WITH the optimizer
+            "learning_rate": 4e-5, "loss_fn": "importance_sampling",
+            "adv_estimator": "piecewise_valid_entropic_centered_adaptive", "adv_estimator_beta": 2.0,
+            "kl_penalty_coef": 0.0, "lora_rank": 32, "train_max_seq": 22528, "start_step": 12}
+  "inkling": {"kind": "tinker", ..., "train_url": "http://127.0.0.1:PORT"}   # shim /train; makes Inkling trainable
+Estimator parameters ttt_discover reads from os.environ (TTD_ADV_PIECEWISE_RHO / _INVALID_REWARD,
+TTD_REJECT_TRUNCATED) come from the client environments like every process-wide key.
 Model tags must match the trees' writer tags (the snapshots' `origin`: gemma, qwen, muse, inkling).
 A farm model's rollout settings (HF model, renderer, env class, budgets, answer family, timeouts) are read from the
 client environment an ingress-only runner writes (local_notrain --driver ingress -> ingress-client-env.json), so they
@@ -88,14 +102,20 @@ logger = logging.getLogger('tpu.momo.cli')
 TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'selection', 'seed', 'eps', 'max_outstanding',
             'max_waiting_per_model',
             'checkpoint_every', 'max_failures', 'job_timeout_seconds', 'failure_backoff_seconds',
-            'max_identical_failures', 'grading_model', 'trees', 'models', 'adapters'}
+            'max_identical_failures', 'grading_model', 'trees', 'models', 'adapters', 'train'}
 REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters', 'selection', 'eps'}
 SELECTION_KEYS = {'rule', 'home_prior', 'rho', 'k_own', 'k_off'}
 BUDGET_KEYS = {'jobs', 'parents_per_job', 'children'}
 TREE_KEYS = {'tree_id', 'owner', 'path'}
-MODEL_KEYS = {'farm': {'kind', 'slots', 'client_env', 'overrides'}, 'tinker': {'kind', 'slots', 'shim_url'}}
+TRAIN_SETTING_KEYS = {'trainer_url', 'ingress_url', 'state_path', 'learning_rate', 'loss_fn', 'adv_estimator',
+                      'adv_estimator_beta', 'kl_penalty_coef', 'lora_rank', 'train_max_seq', 'start_step'}
+MODEL_KEYS = {'farm': {'kind', 'slots', 'client_env', 'overrides'}, 'tinker': {'kind', 'slots', 'shim_url', 'train_url'},
+              'farm_train': {'kind', 'slots', 'client_env', 'overrides'} | TRAIN_SETTING_KEYS}
 ADAPTER_KEYS = {'farm': {'name', 'model', 'tar', 'ingress_ready', 'ingress_url'},
-                'tinker': {'name', 'model', 'sampler_path', 'key_name'}}
+                'tinker': {'name', 'model', 'sampler_path', 'key_name'},
+                'farm_train': {'name', 'model'}}
+FARM_KINDS = ('farm', 'farm_train')          # rollouts + grading in this process (client_env, ModelSpec)
+TRAIN_KEYS = {'every_jobs', 'min_jobs', 'barrier_timeout_seconds', 'frozen'}
 PROBLEM_ENV = {'circuit': 'science_placement', 'erdos': 'erdos_min_overlap'}
 
 # TTD_ENV -> (module, class): the same map as tpu/run_ttd_ensemble.py for the problems MOMO runs.
@@ -129,6 +149,54 @@ def _check_keys(obj, allowed, required, where):
 def _no_tbd(value, where):
     if isinstance(value, str) and ('TBD' in value or not value.strip()):
         raise SpecError(f'{where}: not filled in ({value!r})')
+
+
+def trainable_models(spec: dict) -> list[str]:
+    return sorted(m for m, mc in spec['models'].items()
+                  if mc['kind'] == 'farm_train' or (mc['kind'] == 'tinker' and mc.get('train_url')))
+
+
+def _number(v, where, *, positive=True):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 \
+            or (positive and v == 0):
+        raise SpecError(f'{where} must be a finite {"positive" if positive else "non-negative"} number')
+
+
+def _check_train(spec: dict) -> None:
+    trainable = trainable_models(spec)
+    if 'train' not in spec:
+        if trainable:
+            raise SpecError(f'models {trainable} are trainable (farm_train / train_url) but the spec has no train block')
+        return
+    t = spec['train']
+    _check_keys(t, TRAIN_KEYS, {'every_jobs'}, 'train')
+    for k in ('every_jobs', 'min_jobs'):
+        if k in t and not _pos_int(t[k]):
+            raise SpecError(f'train.{k} must be a positive integer')
+    if 'barrier_timeout_seconds' in t:
+        _number(t['barrier_timeout_seconds'], 'train.barrier_timeout_seconds', positive=False)
+    if 'frozen' in t and not isinstance(t['frozen'], bool):
+        raise SpecError('train.frozen must be true or false')
+    for m in trainable:
+        n = sum(1 for a in spec['adapters'] if a['model'] == m)
+        if n != 1:
+            raise SpecError(f'trainable model {m} needs exactly one adapter, got {n}')
+        mc = spec['models'][m]
+        if mc['kind'] == 'farm_train':
+            _number(mc['learning_rate'], f'models.{m}.learning_rate')
+            for k in ('adv_estimator_beta', 'kl_penalty_coef'):
+                if k in mc:
+                    _number(mc[k], f'models.{m}.{k}', positive=False)
+            for k in ('lora_rank', 'train_max_seq', 'start_step'):
+                if k in mc and not _pos_int(mc[k]):
+                    raise SpecError(f'models.{m}.{k} must be a positive integer')
+            for k in ('trainer_url', 'state_path', 'ingress_url', 'loss_fn', 'adv_estimator'):
+                if k in mc:
+                    if not isinstance(mc[k], str):
+                        raise SpecError(f'models.{m}.{k} must be a string')
+                    _no_tbd(mc[k], f'models.{m}.{k}')
+        else:
+            _no_tbd(mc['train_url'], f'models.{m}.train_url')
 
 
 def load_spec(path: str, *, runtime_files: bool = True) -> dict:
@@ -188,12 +256,14 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
     for m, mc in spec['models'].items():
         kind = mc.get('kind') if isinstance(mc, dict) else None
         if kind not in MODEL_KEYS:
-            raise SpecError(f'models.{m}: kind must be farm or tinker')
-        _check_keys(mc, MODEL_KEYS[kind], {'kind', 'slots'} | ({'client_env'} if kind == 'farm' else {'shim_url'}),
-                    f'models.{m}')
+            raise SpecError(f'models.{m}: kind must be farm, farm_train or tinker')
+        need = {'kind', 'slots'} | ({'client_env'} if kind in FARM_KINDS else {'shim_url'})
+        if kind == 'farm_train':
+            need |= {'trainer_url', 'state_path', 'learning_rate'}
+        _check_keys(mc, MODEL_KEYS[kind], need, f'models.{m}')
         if not _pos_int(mc['slots']):
             raise SpecError(f'models.{m}.slots must be a positive integer')
-        if kind == 'farm':
+        if kind in FARM_KINDS:
             _no_tbd(mc['client_env'], f'models.{m}.client_env')
             if runtime_files and not Path(mc['client_env']).is_file():
                 raise SpecError(f"models.{m}: missing client_env {mc['client_env']}")
@@ -207,8 +277,8 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
         if m not in spec['models']:
             raise SpecError(f'adapters[{i}]: model {m!r} has no models entry')
         kind = spec['models'][m]['kind']
-        _check_keys(a, ADAPTER_KEYS[kind], {'name', 'model'} | ({'tar'} if kind == 'farm' else {'sampler_path', 'key_name'}),
-                    f'adapters[{i}]')
+        need = {'name', 'model'} | {'farm': {'tar'}, 'tinker': {'sampler_path', 'key_name'}, 'farm_train': set()}[kind]
+        _check_keys(a, ADAPTER_KEYS[kind], need, f'adapters[{i}]')
         if a['name'] in names:
             raise SpecError(f"adapters[{i}]: duplicate name {a['name']}")
         names.add(a['name'])
@@ -220,7 +290,7 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
             _no_tbd(a.get('ingress_ready') or a.get('ingress_url'), f'adapters[{i}] ingress')
             if runtime_files and 'ingress_ready' in a and not Path(a['ingress_ready']).is_file():
                 raise SpecError(f"adapters[{i}]: missing ingress_ready {a['ingress_ready']} (ingress runner not up?)")
-        else:
+        elif kind == 'tinker':
             _no_tbd(a['sampler_path'], f'adapters[{i}].sampler_path')
             _no_tbd(a['key_name'], f'adapters[{i}].key_name')
     unused = set(spec['models']) - {a['model'] for a in spec['adapters']}
@@ -232,8 +302,9 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
     extra = sorted(set(spec['selection']['home_prior']) - set(spec['models']))
     if extra:
         raise SpecError(f'selection.home_prior names models not in the spec: {extra} (misspelled?)')
-    if 'grading_model' in spec and spec['models'].get(spec['grading_model'], {}).get('kind') != 'farm':
+    if 'grading_model' in spec and spec['models'].get(spec['grading_model'], {}).get('kind') not in FARM_KINDS:
         raise SpecError(f"grading_model {spec['grading_model']!r} is not a farm model")
+    _check_train(spec)
     return spec
 
 
@@ -332,7 +403,7 @@ def _per_model(key: str) -> bool:
 def process_environment(spec: dict, envs: dict[str, dict] | None = None) -> tuple[dict, dict, list[str]]:
     """(env to apply to os.environ, info for process-env.json, warnings) from the farm models' client envs.
     Raises SpecError when a process-wide key differs between models (one process cannot honour both)."""
-    farm = [m for m, mc in spec['models'].items() if mc['kind'] == 'farm']
+    farm = [m for m, mc in spec['models'].items() if mc['kind'] in FARM_KINDS]
     if not farm:
         return {}, {}, []
     if envs is None:
@@ -416,9 +487,21 @@ def _ingress_url(a: dict, status=None) -> str:
 
 
 class FakeExpander(Expander):
-    """--dry-run: deterministic children around the parent's value; ~20 % beat their parent, ~30 % invalid."""
-    def __init__(self, seed: int, delay: float = 0.0):
-        self.rng, self.delay = random.Random(seed), delay
+    """--dry-run: deterministic children around the parent's value; ~20 % beat their parent, ~30 % invalid.
+    trainable: train() only counts (MOMO-train barrier / checkpoint path end to end on CPU)."""
+    def __init__(self, seed: int, delay: float = 0.0, trainable: bool = False):
+        self.rng, self.delay, self.trainable = random.Random(seed), delay, trainable
+        self.version = 0
+
+    async def train(self, job_ids, groups):
+        self.version += 1
+        return dict(n_groups=len(groups), dry_run=True, version=self.version)
+
+    def train_state(self):
+        return dict(version=self.version)
+
+    def restore_train_state(self, state):
+        self.version = int(state.get('version', 0))
 
     async def expand(self, adapter, parents, children):
         if self.delay:
@@ -444,18 +527,26 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
     lock = lock_out_dir(out)
     b = spec['budget']
     ppj, ch = b.get('parents_per_job', 8), b.get('children', 32)
+    tr = spec.get('train') or {}
+    trainable = set(trainable_models(spec))
     cfg = RunConfig(budget_programs=b['jobs'] * ppj * ch, parents_per_job=ppj, children=ch, eps=float(spec.get('eps', 0.0)),
                     max_outstanding=int(spec.get('max_outstanding', 16)),
                     max_waiting_per_model=int(spec.get('max_waiting_per_model', 1)), max_failures=int(spec.get('max_failures', 50)),
                     checkpoint_every=int(spec.get('checkpoint_every', 4)), checkpoint_path=str(out / 'checkpoint.json'),
                     log_path=str(out / 'jobs.jsonl'), job_timeout=float(spec.get('job_timeout_seconds', 3 * 3600)) or None,
                     backoff_base=float(spec.get('failure_backoff_seconds', 30)),
-                    max_identical_failures=int(spec.get('max_identical_failures', 8)))
+                    max_identical_failures=int(spec.get('max_identical_failures', 8)),
+                    train_every_jobs=int(tr.get('every_jobs', 0)), train_min_jobs=int(tr.get('min_jobs', 2)),
+                    barrier_timeout=float(tr.get('barrier_timeout_seconds', 0)) or None,
+                    train_frozen=bool(tr.get('frozen', False)), groups_dir=str(out / 'groups'),
+                    job_prefix=spec.get('block') or '', updates_path=str(out / 'updates.jsonl'))
     adapters = []
     for a in spec['adapters']:
         kind = spec['models'][a['model']]['kind']
         if kind == 'farm':
             adapters.append(Adapter(a['name'], a['model'], a['tar'], {}))
+        elif kind == 'farm_train':
+            adapters.append(Adapter(a['name'], a['model'], spec['models'][a['model']]['state_path'], {}))
         else:
             adapters.append(Adapter(a['name'], a['model'], a['sampler_path'], {'key_name': a['key_name']}))
     sel = spec['selection']
@@ -464,11 +555,12 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                              seed=spec.get('seed'), uniform=sel.get('rule', 'table') == 'uniform')
     slots = {m: mc['slots'] for m, mc in spec['models'].items()}
     if dry_run:
-        expanders = {m: FakeExpander((spec.get('seed') or 0) + i) for i, m in enumerate(sorted(spec['models']))}
+        expanders = {m: FakeExpander((spec.get('seed') or 0) + i, trainable=m in trainable)
+                     for i, m in enumerate(sorted(spec['models']))}
     else:
-        from .backends import FarmExpander, HttpTinkerExpander
+        from .backends import FarmExpander, HttpTinkerExpander, TrainableFarmExpander, TrainSettings
         envs = {m: json.loads(Path(mc['client_env']).read_text()) for m, mc in spec['models'].items()
-                if mc['kind'] == 'farm'}
+                if mc['kind'] in FARM_KINDS}
         penv, info, warnings = process_environment(spec, envs)
         for w in warnings:
             logger.warning('%s', w)
@@ -481,18 +573,27 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                         info['grading_url'], len(info['applied_keys']))
         expanders, families = {}, {}
         for m, mc in spec['models'].items():
-            if mc['kind'] == 'farm':
+            if mc['kind'] in FARM_KINDS:
                 env = envs[m]
                 ms = model_spec_from_env(env, m, mc.get('overrides'), log_path=str(out / 'rollouts' / m))
                 families[m] = ms.answer_family
-                ingress_for = {a['name']: _ingress_url(a) for a in spec['adapters'] if a['model'] == m}
-                # Phase ids derive from the block's out_dir, so a resumed run recognises its own stale phases.
-                expanders[m] = FarmExpander(ms, ingress_for, phase_namespace=str(out.resolve()))
+                if mc['kind'] == 'farm_train':
+                    settings = TrainSettings(**{k: mc[k] for k in TRAIN_SETTING_KEYS if k in mc},
+                                             log_path=str(out / 'train' / m))
+                    check_ingress_alive(m, {'url': settings.ingress_url or settings.trainer_url})
+                    name = next(a['name'] for a in spec['adapters'] if a['model'] == m)
+                    expanders[m] = TrainableFarmExpander(ms, settings, name, phase_namespace=str(out.resolve()))
+                else:
+                    ingress_for = {a['name']: _ingress_url(a) for a in spec['adapters'] if a['model'] == m}
+                    # Phase ids derive from the block's out_dir, so a resumed run recognises its own stale phases.
+                    expanders[m] = FarmExpander(ms, ingress_for, phase_namespace=str(out.resolve()))
                 # Build the env class now: for science envs this runs ray.init (training_env.connect), whose driver
                 # SIGTERM handler must be in place BEFORE run_until_signal installs MOMO's, not mid-run.
                 expanders[m].prepare()
             else:
-                expanders[m] = HttpTinkerExpander(mc['shim_url'])
+                expanders[m] = HttpTinkerExpander(
+                    mc['shim_url'], train_url=mc.get('train_url'),
+                    train_adapter=next(a['name'] for a in spec['adapters'] if a['model'] == m) if mc.get('train_url') else None)
         check_answer_parsing(families)
     if resume and Path(cfg.checkpoint_path).exists():
         try:
@@ -590,11 +691,17 @@ def main(argv=None) -> int:
     p.add_argument('--validate-only', action='store_true', help='check the spec and the merged trees, then exit')
     p.add_argument('--static', action='store_true',
                    help='with --validate-only: skip client_env / ingress_ready (written by the running ingresses)')
+    p.add_argument('--frozen-control', action='store_true',
+                   help='MOMO-train control: the spec\'s barriers with every update skipped (sets train.frozen)')
     args = p.parse_args(argv)
     if args.static and not args.validate_only:
         p.error('--static only applies to --validate-only')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
     spec = load_spec(args.spec, runtime_files=not args.static)
+    if args.frozen_control:
+        if 'train' not in spec:
+            p.error('--frozen-control needs a spec with a train block')
+        spec['train']['frozen'] = True
     if args.validate_only:
         pool = load_pool(spec)
         if not args.static:
@@ -604,7 +711,9 @@ def main(argv=None) -> int:
         programs = b['jobs'] * b.get('parents_per_job', 8) * b.get('children', 32)
         print(f"spec ok{' (static: ingress files not checked)' if args.static else ''}: {len(spec['trees'])} trees "
               f"({len(pool.states)} states, writers {sorted(set(pool.writer.values()))}), {len(spec['adapters'])} "
-              f"adapters, models {sorted(spec['models'])}, budget {programs} programs")
+              f"adapters, models {sorted(spec['models'])}, budget {programs} programs"
+              + (f", train every {spec['train']['every_jobs']} jobs (trainable {trainable_models(spec)}"
+                 f"{', FROZEN control' if spec['train'].get('frozen') else ''})" if 'train' in spec else ''))
         return 0
     runner, cfg = build(spec, dry_run=args.dry_run, resume=args.resume)
     t0 = time.time()
