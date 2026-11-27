@@ -398,3 +398,16 @@ def test_real_circuit_block_merge():
     for p in parents:
         assert not ((pool.lineage(p) - {p['id']}) & ids)
     assert parents[0]['id'] == pool.best()['id'] or pool.best()['id'] in pool.initial_ids or parents[0]['value'] == pool.best()['value']
+
+
+def test_commit_counts_one_visit_per_rollout(pool_sources):
+    # Pre-launch review: the step-12 trees count one visit per rollout (32 per parent group); MOMO must use the
+    # same unit, else its expansions barely move PUCT compared with the trees' history.
+    pool = Pool.from_trees(pool_sources)
+    p = pool.select(1)[0]
+    anc = [x['id'] for x in (p.get('parents') or []) if x.get('id')]
+    n0, a0, T0 = pool.n.get(p['id'], 0), [pool.n.get(a, 0) for a in anc], pool.T
+    kids = [ChildResult(code=f'new {i}', value=None if i % 4 == 0 else float(p['value']) - 0.01) for i in range(32)]
+    pool.commit([ParentResult(p['id'], kids)], writer_model='gemma', job_id='j1')
+    assert pool.n[p['id']] == n0 + 32 and pool.T == T0 + 32
+    assert [pool.n.get(a, 0) for a in anc] == [x + 32 for x in a0]

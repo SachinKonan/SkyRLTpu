@@ -117,9 +117,18 @@ async def _rollout_parent(spec: ModelSpec, env_type, sampling_client, parent: di
     ds = SingleProblemDataset(config=cfg, renderer=renderer, sampler=cap)
     state = state_from_dict(parent, state_type=env_type.state_type)
     builder = ds._make_env_group_builder(state, n)
-    await do_group_rollout_and_filter_constant_reward(
-        sampling_client, builder, spec.temperature, False, step_idx=step_idx, model_name=spec.model_name,
-        phase1_max_tokens=spec.phase1_max_tokens, context_window=spec.context_window)
+    try:
+        await do_group_rollout_and_filter_constant_reward(
+            sampling_client, builder, spec.temperature, False, step_idx=step_idx, model_name=spec.model_name,
+            phase1_max_tokens=spec.phase1_max_tokens, context_window=spec.context_window)
+    except ValueError as exc:
+        # The parent's prompt does not fit this model's context (e.g. a long Inkling-written circuit program for
+        # Gemma/Qwen at 22.5k context): the model cannot expand this state. Count its n children as invalid (a loss
+        # for cell (model, writer)) instead of failing the whole job, which would be refunded and re-picked unchanged.
+        if not str(exc).startswith('Prompt length'):
+            raise
+        logger.warning('%s cannot expand parent %s: %s', spec.model_name, parent.get('id'), exc)
+        return ParentResult(parent['id'], _to_children([], n))
     return ParentResult(parent['id'], _to_children(cap.children, n))
 
 
@@ -217,7 +226,7 @@ class HttpTinkerExpander(Expander):
     Adapter.ref = tinker sampler_path; Adapter.extra['key_name'] = the org that trained the adapter.
     Values follow the tree convention (higher = better; None = invalid); children come back graded."""
 
-    def __init__(self, url: str, timeout: float = 7200.0):
+    def __init__(self, url: str, timeout: float = 3 * 3600.0 + 300):   # >= the runner's job timeout
         self.url = url.rstrip('/') + '/sample'
         self.timeout = timeout
 

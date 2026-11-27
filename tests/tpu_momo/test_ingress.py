@@ -416,3 +416,40 @@ def test_strict_begin_needs_the_phase_opened(ingress, tar):
             assert fake.phase == s.phase_id
         await s.aclose()
     asyncio.run(main())
+
+
+@pytest.mark.parametrize('msg,fails', [('Prompt length 30000 exceeds phase1_max_tokens 16384.', False),
+                                       ('some other ValueError', True)])
+def test_prompt_too_long_is_a_loss_not_a_job_failure(monkeypatch, msg, fails):
+    # Pre-launch review: long Inkling-written circuit parents exceed Gemma/Qwen's 22.5k context. That parent's
+    # children count as invalid (a loss for the cell) instead of failing, refunding and re-picking the whole job.
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    async def rollout(*a, **k):
+        raise ValueError(msg)
+    mods = {
+        'ttt_discover': types.ModuleType('ttt_discover'),
+        'ttt_discover.tinker_utils': types.ModuleType('ttt_discover.tinker_utils'),
+        'ttt_discover.tinker_utils.dataset_builder': SimpleNamespace(
+            DatasetConfig=lambda **k: SimpleNamespace(**k),
+            SingleProblemDataset=lambda **k: SimpleNamespace(_make_env_group_builder=lambda st, n: None)),
+        'ttt_discover.tinker_utils.renderers': SimpleNamespace(get_renderer=lambda *a, **k: None),
+        'ttt_discover.tinker_utils.misc_utils': SimpleNamespace(get_tokenizer=lambda *a: None),
+        'ttt_discover.tinker_utils.state': SimpleNamespace(state_from_dict=lambda d, state_type=None: d),
+        'ttt_discover.rl': types.ModuleType('ttt_discover.rl'),
+        'ttt_discover.rl.train': SimpleNamespace(do_group_rollout_and_filter_constant_reward=rollout),
+    }
+    mods['ttt_discover.tinker_utils'].renderers = mods['ttt_discover.tinker_utils.renderers']
+    for k, v in mods.items():
+        monkeypatch.setitem(sys.modules, k, v)
+    spec = ModelSpec(model_name='g', renderer_name='r', env_module='m', env_class='E')
+    env = SimpleNamespace(state_type=None)
+    coro = backends._rollout_parent(spec, env, None, {'id': 'p1', 'code': 'x'}, 32, 12)
+    if fails:
+        with pytest.raises(ValueError):
+            asyncio.run(coro)
+    else:
+        res = asyncio.run(coro)
+        assert res.parent_id == 'p1' and len(res.children) == 32 and all(c.value is None for c in res.children)

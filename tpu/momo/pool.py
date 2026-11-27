@@ -190,9 +190,12 @@ class Pool:
             if valid:
                 best = max(c.value for c in valid)
                 self.m[parent['id']] = max(self.m.get(parent['id'], best), best)
+            # The sampler counts one visit per rollout (update_states per valid child, record_failed_rollout per
+            # failed one), so a parent group of 32 adds 32 to the parent, its ancestors and T, as in the step-12 trees.
+            k = max(1, len(pr.children))
             for a in anc:
-                self.n[a] = self.n.get(a, 0) + 1
-            self.T += 1
+                self.n[a] = self.n.get(a, 0) + k
+            self.T += k
             valid.sort(key=lambda c: c.value, reverse=True)
             for c in valid[:self.topk_children] if self.topk_children > 0 else valid:
                 if c.code and c.code in self._codes:
