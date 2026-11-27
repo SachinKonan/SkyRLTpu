@@ -125,11 +125,44 @@ Differences vs v2 that are not "training": one adapter per model instead of 3, a
   (no groups written).
 
 ### Deviations / not done
-- TPU `n_datums` is not exposed by do_train_step_and_get_sampling_client; the update row has n_trajectories,
-  n_groups, n_live_groups, dropped_too_long, dropped_oov and the numeric train metrics instead.
+- TPU `n_datums` comes from a prepare_minibatch pass before the train step (KL pass off), since
+  do_train_step_and_get_sampling_client does not return it; the step itself runs prepare_minibatch again.
 - Untested against hardware: the real training client (state_path format, @scope outside the train loop,
   save_checkpoint_async naming in a fresh model id), the trainer ingress /status shape assumed equal to the frozen
   ingress's (`committed` / `committed_adapters`, `borrowing.phase`), and the pickled TrajectoryGroup size (likely
   tens of MB per job; ~78 files per block).
 - farm_train models still need a `client_env` (rollout settings + the process-wide grading routing); with no frozen
   ingress runners, it must come from the trainer run's client env or a hand-written one.
+
+## Fable review of the build -> fixes (2026-11-27)
+1. Lost Inkling /train reply: each update first checkpoints a train intent (job ids, expected update index, base
+   state) and the checkpoint after the update clears it. HttpTinkerExpander retries /train IN PLACE with the same
+   job ids on transport errors / 5xx / 429 (up to 30 min) and sends `base_sampler_path` + `expected_update`, so the
+   shim can refuse a mismatch (a 409, or any other 4xx, is fatal, not retried). A run stopped inside an update (any
+   model) replays the intent on --resume BEFORE any dispatch, with the same job ids (TPU: retrains from the base state).
+2. Each model's update is checkpointed as soon as it finishes (not after the whole barrier).
+3. Job ids are unique across hard kills: external ids '<block>:<incarnation>:<job>'; the incarnation is +1 on every
+   resume and written to the checkpoint at run start, before any id is handed out. Pending lists, group files
+   (groups/<block>_<inc>_<job>.pkl), /sample job_id and /train job_ids all use the external id.
+4. Skipped updates: TPU counts the datums prepare_minibatch would train on first; 0 datums (REJECT_TRUNCATED,
+   train_max_seq, constant groups) or a ValueError from the estimator -> `skipped` (logged, jobs dropped, adapter and
+   update index kept). An Inkling reply with 0 groups is skipped the same way.
+5. A failed first save_weights_for_sampler no longer opens a second training client on the retry (lock held, the
+   existing client reused).
+7. /sample sends job_id only for trainable Inkling adapters: v1/v2 payloads are byte-identical to before.
+Nits: a barrier-timeout cancel is refunded without backoff / failure streak / max_failures (counted in
+`barrier_cancelled`); a farm_train client env must have TTD_REJECT_TRUNCATED, TTD_ADV_ESTIMATOR,
+TTD_ADV_PIECEWISE_RHO and TTD_SAMPLING_PROGRESS_TIMEOUT >= 3600 (or < 0 = no stuck detection), else SpecError at
+validation / build; spec adv_estimator must equal TTD_ADV_ESTIMATOR (default from it); per-model trainer keys
+(LEARNING_RATE, LORA_RANK, KL_PENALTY_COEF, LOSS_FN, SAVE_EVERY, TTD_TRAIN_MAX_SEQ, TTD_ADV_ESTIMATOR(_BETA)) no
+longer have to agree across models (MOMO passes them per model; a LEARNING_RATE different from the spec is warned);
+group pickles are written / read in a thread; updates.jsonl is rewritten from the checkpoint on --resume (extra rows
+-> updates.orphaned.jsonl).
+
+6 (not changed): the update is one monolithic train_step (all of a model's window datums in one forward_backward,
+then one optim_step), not the tvg pipelined forward_backward per group. Checked in the snapshot's
+skyrl/backends/tunix_backend.py: the loss is token-mean per sequence, SUMMED over sequences ("Sum (not mean)"), and
+optim_step divides the accumulated gradient by `accum_count` (the accumulated example count). So the gradient is the
+mean over all rows of the step however many forward_backward calls carry them: monolithic vs pipelined gives the
+same mean, and a 2-job update has the same expected step size as a 4-job one, with ~sqrt(2) more noise. The hardware
+smoke must still compare a 2-job and a 4-job update (grad norm, step time, train_max_seq drops).

@@ -117,9 +117,11 @@ after the barrier), then one RL update per trainable model with >= `min_jobs` co
 (`backends.TrainableFarmExpander`: training client from the step-12 state with optimizer, sampling client of the
 trainer through the trainer's own ingress in a no-upload phase, `do_train_step_and_get_sampling_client`) and
 `tinker` with `train_url` (`HttpTinkerExpander.train` -> shim /train). Trajectory groups: `ParentResult.trajectory`
--> `out_dir/groups/<job>.pkl`; per-update rows in `updates.jsonl`, the checkpoint's `train` and summary.json;
-`jobs.jsonl` rows of trainable models carry the sampling adapter version (`update`). External job ids
-'<block>:<job>' (`runner.JOB_ID`) reach the Inkling shim.
+-> `out_dir/groups/<block>_<incarnation>_<job>.pkl`; per-update rows in `updates.jsonl`, the checkpoint's `train`
+and summary.json; `jobs.jsonl` rows of trainable models carry the sampling adapter version (`update`) and `job_ext`.
+External job ids '<block>:<incarnation>:<job>' (`runner.JOB_ID`, incarnation +1 per resume) reach the Inkling shim
+(trainable adapters only). Each update is bracketed by a checkpointed train intent; --resume replays an interrupted
+update with the same job ids before dispatching.
 
 ## Needs from other sessions
 - train-faster: the gen-host pkg bundle (tpu/momo/*.py ship in every code bundle since 97803431; rebuild after these
