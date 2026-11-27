@@ -14,6 +14,11 @@ for one adapter overlap at random, so this session keeps ONE phase open while an
 
 Phase ids are '<prefix>-<cycle>' with prefix = momo-<hash(out_dir, adapter)>, stable across MOMO restarts, so a
 restarted MOMO recognises and ends a phase its previous incarnation left open.
+
+No-upload mode (tar_path None; MOMO-train's trainable adapters on a trainer's own ingress): the trainer commits the
+adapter itself (save_weights_for_sampler pushes it to the farms), and an upload would retire it on a max_loras == 1
+ingress. The session never uploads: it waits (up to upload_deadline) for /status to show a committed adapter, and a
+refused first begin (409 while the trainer is updating) is retried within the same deadline while jobs wait.
 """
 from __future__ import annotations
 
@@ -46,12 +51,13 @@ def phase_prefix(namespace: str, adapter_name: str) -> str:
 
 
 class IngressSession:
-    def __init__(self, url: str, tar_path: str, *, prefix: str, expected_n: int, linger: float = 120.0,
+    def __init__(self, url: str, tar_path: str | None, *, prefix: str, expected_n: int, linger: float = 120.0,
                  check_seconds: float | None = None, upload_deadline: float = 1800.0, status_timeout: float = 10.0,
                  retry_delay: float = 5.0):
         self.url = url.rstrip('/')
         self.tar_path = tar_path
-        self.lora_name, self.digest = adapter_identity(tar_path)
+        self.no_upload = tar_path is None
+        self.lora_name, self.digest = (None, None) if self.no_upload else adapter_identity(tar_path)
         self.prefix = prefix
         self.expected_n = expected_n
         self.linger = linger
@@ -104,6 +110,7 @@ class IngressSession:
     async def _hold(self):
         from tpu.swarm.ray_train.borrowing_phase import sampling_phase
         reopening, delay = False, self.retry_delay
+        first_until = time.monotonic() + self.upload_deadline     # no-upload mode: retry a refused first begin
         while True:
             try:
                 await self._ensure_adapter()
@@ -129,7 +136,7 @@ class IngressSession:
             except Exception as exc:
                 self._opened.clear()
                 self.phase_id = None
-                if reopening and self.jobs > 0:
+                if self.jobs > 0 and (reopening or (self.no_upload and time.monotonic() + delay < first_until)):
                     # Jobs already running on this adapter need a phase to be served: keep trying (their job
                     # timeout still bounds the wait) rather than leave them with none until the next job arrives.
                     logger.warning('ingress %s (%s): reopening failed (%s); %d jobs in flight, retrying in %.0f s',
@@ -228,8 +235,10 @@ class IngressSession:
                 committed = set(status.get('committed_adapters') or [])
                 if status.get('committed'):
                     committed.add(status['committed'])
-                if self.lora_name in committed:
+                if self.lora_name in committed or (self.no_upload and committed):
                     return
+                if self.no_upload:
+                    raise ValueError('no committed adapter yet (the trainer saves it for the sampler)')
                 self.uploads += 1
                 logger.info('uploading %s (%s) to %s', self.lora_name, self.tar_path, self.url)
 

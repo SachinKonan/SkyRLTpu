@@ -233,6 +233,157 @@ class FarmExpander(Expander):
         await asyncio.gather(*(s.aclose() for s in self.sessions.values()), return_exceptions=True)
 
 
+@dataclass
+class TrainSettings:
+    """A trainable farm model's trainer and optimizer settings (spec models.<m> of kind 'farm_train')."""
+    trainer_url: str                 # the model's trainer (Tinker-compatible API, TINKER_BASE_URL of a tvg trainer)
+    state_path: str                  # step-12 TRAINING state, loaded WITH the optimizer (opaque trainer path)
+    learning_rate: float             # per model (tvg profiles: Gemma 4e-5, Qwen 1.5e-4)
+    ingress_url: str = ''            # borrowing phases (/skyrl/v1/borrowing/*); default trainer_url
+    loss_fn: str = 'importance_sampling'
+    adv_estimator: str = 'piecewise_valid_entropic_centered_adaptive'
+    adv_estimator_beta: float = 2.0
+    kl_penalty_coef: float = 0.0
+    lora_rank: int = 32
+    train_max_seq: int = 22528       # trainer fb ceiling: longer datums leave the gradient only
+    start_step: int = 12             # the state's step; update k saves checkpoint start_step + k
+    log_path: str = '/tmp/momo-train'   # checkpoints.jsonl of this model's updates
+
+
+class TrainableFarmExpander(FarmExpander):
+    """MOMO-train, one trainable adapter of a TPU model, served by its trainer's own remote-only ingress
+    (inference.routing=ingress, external_pool_updates): a training client resumed WITH optimizer from
+    `settings.state_path`, a current sampling client, and a borrowing phase on the trainer's ingress in no-upload
+    mode (the trainer commits the adapter; ingress.IngressSession).
+
+    expand(): sample with the CURRENT sampling client (tinker SamplingClient of the trainer) inside the phase.
+    train(groups): end the phase (save_weights_for_sampler ends it and waits for active == 0 anyway; begin is
+    refused while updating), ttt_discover's do_train_step_and_get_sampling_client (prepare_minibatch: advantages,
+    TTD_REJECT_TRUNCATED, train_max_seq drop; forward_backward + optim_step; save state + sampler, save_every=1),
+    swap in the returned sampling client; the next job opens a new phase. First use (or resume): load the state,
+    then save_weights_and_get_sampling_client ONCE so a fresh trainer ingress has a committed adapter.
+    The tinker ServiceClient (and its session heartbeat) is kept for the whole run: the trainer unloads a model
+    whose session is silent for 1800 s."""
+    trainable = True
+
+    def __init__(self, spec: ModelSpec, settings: TrainSettings, adapter_name: str, *, phase_namespace: str = 'momo',
+                 linger: float = 120.0):
+        super().__init__(spec, {adapter_name: settings.ingress_url or settings.trainer_url},
+                         phase_namespace=phase_namespace, linger=linger)
+        self.settings = settings
+        self.adapter_name = adapter_name
+        self.state_path = settings.state_path
+        self.sampler_path: str | None = None
+        self.version = 0                 # updates applied
+        self.service = self.training = self.sampling = None
+        self.train_cfg = None
+        self._lock = asyncio.Lock()
+
+    # ------------------------------------------------------------------ trainer calls (overridden by tests)
+    async def _open_training_client(self, state_path: str):
+        import tinker
+        service = tinker.ServiceClient(base_url=self.settings.trainer_url)
+        training = await service.create_training_client_from_state_with_optimizer_async(state_path)
+        return service, training
+
+    async def _sampler_for_current_weights(self):
+        from ttt_discover.rl.train import _sampling_retry_config
+        return await self.training.save_weights_and_get_sampling_client_async(retry_config=_sampling_retry_config())
+
+    def _config(self):
+        from ttt_discover.rl.train import Config
+        from ttt_discover.tinker_utils.dataset_builder import DatasetConfig, get_single_problem_dataset_builder
+        s, m = self.settings, self.spec
+        os.makedirs(s.log_path, exist_ok=True)
+        dcfg = DatasetConfig(problem_type=m.problem_type, env_type=self._env_type, batch_size=1,
+                             model_name_for_tokenizer=m.model_name, renderer_name=m.renderer_name, group_size=1,
+                             num_cpus_per_task=m.num_cpus_per_task, eval_timeout=m.eval_timeout,
+                             eval_backend=m.eval_backend, log_path=s.log_path, member_tag=None)
+        return Config(env_type=self._env_type, problem_type=m.problem_type, learning_rate=s.learning_rate,
+                      dataset_builder=get_single_problem_dataset_builder(dcfg), model_name=m.model_name,
+                      lora_rank=s.lora_rank, temperature=m.temperature, kl_penalty_coef=s.kl_penalty_coef,
+                      log_path=s.log_path, save_every=1, loss_fn=s.loss_fn, adv_estimator=s.adv_estimator,
+                      adv_estimator_beta=s.adv_estimator_beta, remove_constant_reward_groups=False,
+                      phase1_max_tokens=m.phase1_max_tokens, context_window=m.context_window,
+                      train_max_seq=s.train_max_seq, tinker_base_url=s.trainer_url)
+
+    async def _train_step(self, i_batch: int, groups: list):
+        """(new sampling client, metrics, checkpoint row {state_path, sampler_path}) after one RL step."""
+        from ttt_discover.rl.train import do_train_step_and_get_sampling_client
+        from ttt_discover.tinker_utils.misc_utils import get_last_checkpoint, get_tokenizer
+        if self.train_cfg is None:
+            self.train_cfg = self._config()
+        sampling, metrics = await do_train_step_and_get_sampling_client(
+            self.train_cfg, i_batch, self.training, self.service, get_tokenizer(self.spec.model_name),
+            [g.env_group_builder() for g in groups], [g.group for g in groups])
+        return sampling, metrics, get_last_checkpoint(self.settings.log_path) or {}
+
+    # ------------------------------------------------------------------ MOMO
+    def session(self, adapter, children):
+        if adapter.name not in self.sessions:
+            from .ingress import IngressSession, phase_prefix
+            self.sessions[adapter.name] = IngressSession(
+                self.ingress_for[adapter.name], None, prefix=phase_prefix(self.phase_namespace, adapter.name),
+                expected_n=children, linger=self.linger)
+        return self.sessions[adapter.name]
+
+    async def _current_sampler(self):
+        async with self._lock:
+            if self.sampling is None:
+                self.service, self.training = await self._open_training_client(self.state_path)
+                self.sampling = await self._sampler_for_current_weights()
+                logger.info('%s: training client from %s (update %d), sampler saved', self.adapter_name,
+                            self.state_path, self.version)
+            return self.sampling
+
+    async def expand(self, adapter, parents, children):
+        if adapter.name != self.adapter_name:
+            raise ValueError(f'trainable expander for {self.adapter_name} got adapter {adapter.name}')
+        self.prepare()
+        client = await self._current_sampler()          # before the phase: begin needs a committed adapter
+        async with self.session(adapter, children).job():
+            return await gather_or_cancel([
+                _rollout_parent(self.spec, self._env_type, client, p, children, self.settings.start_step + self.version)
+                for p in parents])
+
+    async def train(self, job_ids, groups):
+        import time as _time
+        self.prepare()
+        await self._current_sampler()
+        # No phase while the weights change: save_weights_for_sampler ends it anyway and begin is refused (409)
+        # while the trainer updates; the next job opens a new phase on the new adapter.
+        await asyncio.gather(*(s.aclose() for s in self.sessions.values()), return_exceptions=True)
+        t0 = _time.monotonic()
+        n_traj = sum(len(getattr(g.group, 'trajectories_G', ()) or ()) for g in groups)
+        live = [g for g in groups if len(set(g.group.get_total_rewards())) > 1] if groups and \
+            hasattr(groups[0].group, 'get_total_rewards') else groups
+        if not live:
+            return dict(skipped='no group with a reward spread', n_groups=len(groups), n_trajectories=n_traj)
+        i_batch = self.settings.start_step + self.version
+        sampling, metrics, ckpt = await self._train_step(i_batch, groups)
+        if not ckpt.get('state_path'):
+            raise RuntimeError(f'{self.adapter_name}: update saved no state (checkpoints.jsonl in '
+                               f'{self.settings.log_path})')
+        self.sampling = sampling
+        self.version += 1
+        self.state_path, self.sampler_path = ckpt['state_path'], ckpt.get('sampler_path')
+        num = {k: float(v) for k, v in (metrics or {}).items() if isinstance(v, (int, float))}
+        return dict(n_groups=len(groups), n_live_groups=len(live), n_trajectories=n_traj,
+                    dropped_too_long=num.get('train/dropped_too_long', 0.0), dropped_oov=num.get('train/dropped_oov', 0.0),
+                    seconds=round(_time.monotonic() - t0, 1), version=self.version, step=i_batch + 1,
+                    state_path=self.state_path, sampler_path=self.sampler_path, metrics=num)
+
+    def train_state(self):
+        return dict(version=self.version, state_path=self.state_path, sampler_path=self.sampler_path)
+
+    def restore_train_state(self, state):
+        """Resume: the next use loads `state_path` with its optimizer and saves it for the sampler once."""
+        self.version = int(state.get('version', 0))
+        self.state_path = state.get('state_path') or self.settings.state_path
+        self.sampler_path = state.get('sampler_path')
+        self.service = self.training = self.sampling = None
+
+
 class TinkerExpander(Expander):
     """Inkling-2-Mini via Tinker. `inkling_sample(parent_states, sampler_path, api_key, n)` is the per-job wrapper
     from the train-ink client: returns, per parent, a list of n graded children as
