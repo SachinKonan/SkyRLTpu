@@ -540,3 +540,17 @@ def test_train_shim_must_be_fresh_for_a_new_run():
         with pytest.raises(cli.SpecError, match='not fresh'):
             cli.check_train_shim_fresh('inkling', 'http://s', 'tinker://x/sampler_weights/000012',
                                        status=lambda u, b=bad: dict(ok, **b))
+
+
+def test_train_shim_must_match_the_run_on_resume():
+    base = 'tinker://x/sampler_weights/000012'
+
+    def st(**k):
+        return lambda u: dict({'update': 2, 'newest_sampler': 'tinker://x/s/momo-2', 'tag': 't'}, **k)
+    cli.check_train_shim_resume('inkling', 'http://s', 2, 'tinker://x/s/momo-2', status=st())
+    cli.check_train_shim_resume('inkling', 'http://s', 1, 'tinker://x/s/momo-1', status=st())   # lost reply, replayed
+    cli.check_train_shim_resume('inkling', 'http://s', 0, base, status=st(update=0, newest_sampler=base))
+    for version, sampler, status in ((0, base, st()), (3, 'tinker://x/s/momo-3', st()),
+                                     (2, 'tinker://x/s/momo-2', st(newest_sampler='tinker://other'))):
+        with pytest.raises(cli.SpecError, match='training shim'):
+            cli.check_train_shim_resume('inkling', 'http://s', version, sampler, status=status)

@@ -667,6 +667,13 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
             raise SpecError(f'--resume: {exc}') from exc
         runner.pool.pending_cap = int(spec.get('pending_cap', 1))
         check_writers(runner.pool, spec)
+        if not dry_run:
+            for m, mc in spec['models'].items():
+                if mc['kind'] == 'tinker' and mc.get('train_url'):
+                    ad = next(a for a in spec['adapters'] if a['model'] == m)
+                    st = expanders[m].train_state()
+                    check_train_shim_resume(m, mc['train_url'], int(st.get('version', 0)),
+                                            st.get('sampler_path') or ad['sampler_path'])
         moved = _trim_log(Path(cfg.log_path), runner.jobs_done)
         if moved:
             logger.warning('--resume: %d jobs.jsonl rows after the checkpoint moved to jobs.orphaned.jsonl', moved)
@@ -707,6 +714,21 @@ def check_train_shim_fresh(model: str, train_url: str, sampler_path: str, status
     if problems:
         raise SpecError(f'models.{model}: training shim at {train_url} is not fresh for this run: '
                         + '; '.join(problems) + ' (start the shim with a new store/tag from the step-12 state)')
+
+
+def check_train_shim_resume(model: str, train_url: str, version: int, sampler_path: str, status=None) -> None:
+    """--resume: the shim must be this run's store. Its update is MOMO's version, or version + 1 when the reply of
+    an update was lost before MOMO's checkpoint (the persisted intent replays it, idempotently); at version the
+    newest sampler must be the one MOMO samples from. Otherwise (a restarted shim with another tag / from another
+    state) the run would sample for hours and then 409 at the first barrier (Fable review 2026-11-27)."""
+    st = (status or _status)(train_url)
+    update = int(st.get('update', -1))
+    if update not in (version, version + 1):
+        raise SpecError(f'models.{model}: training shim at {train_url} is at update {update}, MOMO at {version}: '
+                        f"not this run's store (tag {st.get('tag')!r})")
+    if update == version and st.get('newest_sampler') != sampler_path:
+        raise SpecError(f"models.{model}: training shim at {train_url} newest_sampler {st.get('newest_sampler')!r} "
+                        f"!= MOMO's {sampler_path!r} at update {version}")
 
 
 def lock_out_dir(out: Path):
