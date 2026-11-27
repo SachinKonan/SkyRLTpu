@@ -175,3 +175,25 @@ def test_failed_first_sampler_save_reuses_the_training_client(ingress, monkeypat
         await exp.aclose()
     asyncio.run(main())
     assert [x for x in log if x[0] == 'open'] == [('open', 'gs://b/000012')] and len(tries) == 2
+
+
+def test_writeback_wait_needs_two_uploads_after_the_save():
+    """The first new generation may be an upload of a DB copied before the save; the second cannot be."""
+    spec = ModelSpec(model_name='google/gemma-4-31B-it', renderer_name='gemma4', env_module='x', env_class='y')
+
+    def make(gens, timeout):
+        exp = TrainableFarmExpander(spec, TrainSettings(trainer_url=URL, state_path='gs://b/000012', learning_rate=4e-5,
+                                                        backup_db='gs://b/r/tinker-backup.db', writeback_timeout=timeout,
+                                                        writeback_poll=0.0), 'gemma-s1')
+        it = iter(gens)
+
+        async def gen():
+            return next(it, gens[-1])
+        exp._backup_generation = gen
+        return exp
+    # baseline g1, a failed read, g1 again, g2 (may predate the save), g2, g3 -> done after the second change
+    assert 'writeback_timeout' not in asyncio.run(make(['g1', None, 'g1', 'g2', 'g2', 'g3'], 60)._wait_for_writeback())
+    out = asyncio.run(make(['g1', 'g2'], 0.05)._wait_for_writeback())        # stuck after one upload
+    assert out['writeback_timeout'] is True
+    assert asyncio.run(TrainableFarmExpander(spec, TrainSettings(trainer_url=URL, state_path='s', learning_rate=1.0),
+                                             'g')._wait_for_writeback()) == {}   # no backup_db -> no wait

@@ -248,6 +248,11 @@ class TrainSettings:
     train_max_seq: int = 22528       # trainer fb ceiling: longer datums leave the gradient only
     start_step: int = 12             # the state's step; update k saves checkpoint start_step + k
     log_path: str = '/tmp/momo-train'   # checkpoints.jsonl of this model's updates
+    # gs://.../ray-training/<run>/tinker-backup.db: the trainer uploads its DB every ~60 s; a checkpoint is only
+    # restorable after a trainer loss once an upload taken AFTER its save has landed. '' = no wait (tests, dry runs).
+    backup_db: str = ''
+    writeback_timeout: float = 240.0
+    writeback_poll: float = 10.0
 
 
 class TrainableFarmExpander(FarmExpander):
@@ -331,6 +336,48 @@ class TrainableFarmExpander(FarmExpander):
             context_window=self.spec.context_window)
         return len(data), metrics
 
+    async def _backup_generation(self) -> str | None:
+        """GCS generation of settings.backup_db (changes on every upload); None if it cannot be read."""
+        proc = await asyncio.create_subprocess_exec(
+            'gcloud', 'storage', 'objects', 'describe', self.settings.backup_db, '--format=value(generation)',
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), 60)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return None
+        if proc.returncode:
+            logger.warning('%s: cannot read %s: %s', self.adapter_name, self.settings.backup_db, err.decode()[-200:])
+            return None
+        return out.decode().strip() or None
+
+    async def _wait_for_writeback(self) -> dict:
+        """Hold until the trainer's DB backup holds the checkpoint just saved, so a trainer lost mid-run restores
+        it. The baseline is read after the save; an upload that finishes after that read may still have copied the
+        DB before the save, but the NEXT upload started after it finished (the trainer syncs sequentially every
+        ~60 s). So: two generation changes after the baseline (~1-2 min). On timeout warn and go on."""
+        import time as _time
+        s = self.settings
+        if not s.backup_db:
+            return {}
+        t0 = _time.monotonic()
+        deadline, base, changes = t0 + s.writeback_timeout, None, 0
+        while True:
+            g = await self._backup_generation()
+            if g is not None:
+                if base is None:
+                    base = g
+                elif g != base:
+                    base, changes = g, changes + 1
+                    if changes >= 2:
+                        return dict(writeback_seconds=round(_time.monotonic() - t0, 1))
+            if _time.monotonic() + s.writeback_poll > deadline:
+                logger.warning('%s: update %d: %s did not show 2 uploads after the save within %.0f s (saw %d); '
+                               'a trainer lost now would restore the previous checkpoint', self.adapter_name,
+                               self.version, s.backup_db, s.writeback_timeout, changes)
+                return dict(writeback_seconds=round(_time.monotonic() - t0, 1), writeback_timeout=True)
+            await asyncio.sleep(s.writeback_poll)
+
     # ------------------------------------------------------------------ MOMO
     def session(self, adapter, children):
         if adapter.name not in self.sessions:
@@ -390,7 +437,8 @@ class TrainableFarmExpander(FarmExpander):
         self.version += 1
         self.state_path, self.sampler_path = ckpt['state_path'], ckpt.get('sampler_path')
         num = {k: float(v) for k, v in (metrics or {}).items() if isinstance(v, (int, float))}
-        return dict(n_groups=len(groups), n_live_groups=len(live), n_trajectories=n_traj, n_datums=n_datums,
+        wb = await self._wait_for_writeback()     # before MOMO's checkpoint names this state
+        return dict(**wb, n_groups=len(groups), n_live_groups=len(live), n_trajectories=n_traj, n_datums=n_datums,
                     dropped_too_long=num.get('train/dropped_too_long', 0.0), dropped_oov=num.get('train/dropped_oov', 0.0),
                     seconds=round(_time.monotonic() - t0, 1), version=self.version, step=i_batch + 1,
                     state_path=self.state_path, sampler_path=self.sampler_path, metrics=num)

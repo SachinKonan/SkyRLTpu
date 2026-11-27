@@ -108,7 +108,8 @@ SELECTION_KEYS = {'rule', 'home_prior', 'rho', 'k_own', 'k_off'}
 BUDGET_KEYS = {'jobs', 'parents_per_job', 'children'}
 TREE_KEYS = {'tree_id', 'owner', 'path'}
 TRAIN_SETTING_KEYS = {'trainer_url', 'ingress_url', 'state_path', 'learning_rate', 'loss_fn', 'adv_estimator',
-                      'adv_estimator_beta', 'kl_penalty_coef', 'lora_rank', 'train_max_seq', 'start_step'}
+                      'adv_estimator_beta', 'kl_penalty_coef', 'lora_rank', 'train_max_seq', 'start_step',
+                      'backup_db', 'writeback_timeout'}
 MODEL_KEYS = {'farm': {'kind', 'slots', 'client_env', 'overrides'}, 'tinker': {'kind', 'slots', 'shim_url', 'train_url'},
               'farm_train': {'kind', 'slots', 'client_env', 'overrides'} | TRAIN_SETTING_KEYS}
 ADAPTER_KEYS = {'farm': {'name', 'model', 'tar', 'ingress_ready', 'ingress_url'},
@@ -190,6 +191,11 @@ def _check_train(spec: dict) -> None:
             for k in ('lora_rank', 'train_max_seq', 'start_step'):
                 if k in mc and not _pos_int(mc[k]):
                     raise SpecError(f'models.{m}.{k} must be a positive integer')
+            if 'writeback_timeout' in mc:
+                _number(mc['writeback_timeout'], f'models.{m}.writeback_timeout')
+            if not (isinstance(mc['backup_db'], str) and mc['backup_db'].startswith('gs://')
+                    and mc['backup_db'].endswith('/tinker-backup.db')):
+                raise SpecError(f'models.{m}.backup_db must be gs://.../<run>/tinker-backup.db (the trainer DB backup)')
             for k in ('trainer_url', 'state_path', 'ingress_url', 'loss_fn', 'adv_estimator'):
                 if k in mc:
                     if not isinstance(mc[k], str):
@@ -259,7 +265,7 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
             raise SpecError(f'models.{m}: kind must be farm, farm_train or tinker')
         need = {'kind', 'slots'} | ({'client_env'} if kind in FARM_KINDS else {'shim_url'})
         if kind == 'farm_train':
-            need |= {'trainer_url', 'state_path', 'learning_rate'}
+            need |= {'trainer_url', 'state_path', 'learning_rate', 'backup_db'}
         _check_keys(mc, MODEL_KEYS[kind], need, f'models.{m}')
         if not _pos_int(mc['slots']):
             raise SpecError(f'models.{m}.slots must be a positive integer')

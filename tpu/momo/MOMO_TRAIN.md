@@ -168,3 +168,13 @@ optim_step divides the accumulated gradient by `accum_count` (the accumulated ex
 mean over all rows of the step however many forward_backward calls carry them: monolithic vs pipelined gives the
 same mean, and a 2-job update has the same expected step size as a 4-job one, with ~sqrt(2) more noise. The hardware
 smoke must still compare a 2-job and a 4-job update (grad norm, step time, train_max_seq drops).
+
+## Trainer loss mid-run (user decision 2026-11-27, relayed by train-faster)
+The TPU trainer uploads its DB (`gs://.../ray-training/<run>/tinker-backup.db`) every ~60 s, so a checkpoint is not
+restorable for ~1-2 min after its save. No trainer-side hook: after each TPU update MOMO waits (spec
+`models.<m>.backup_db`, required for farm_train; `writeback_timeout` default 240 s) for two generation changes of that
+object after the save (the first upload may have copied the DB before the save; the next one cannot), and only then
+returns from train(), so MOMO's checkpoint never names a state the backup lacks. On timeout it warns and goes on.
+Restart fallback (by hand): restart the trainer from its backup, then `--resume` MOMO; if MOMO's newest state_path is
+missing from the restored DB (only after a writeback timeout), point the model's checkpointed state_path at the newest
+state saved before the last DB upload whose `checkpoints/<model>/<N>.tar.gz` exists in GCS (at worst one update lost).

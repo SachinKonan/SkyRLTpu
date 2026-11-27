@@ -422,6 +422,7 @@ def train_spec(spec):
     s = _copy(spec)
     g = s['models']['gemma']
     g.update(kind='farm_train', trainer_url='http://127.0.0.1:9001', state_path='gs://b/gemma-s1/000012',
+             backup_db='gs://b/ray-training/gemma-s1/tinker-backup.db',
              learning_rate=4e-5, train_max_seq=22528)
     s['adapters'] = [a for a in s['adapters'] if a['model'] != 'gemma'] + [{'name': 'gemma-s1-train', 'model': 'gemma'}]
     s['train'] = {'every_jobs': 4, 'min_jobs': 2, 'barrier_timeout_seconds': 600}
@@ -511,6 +512,7 @@ def test_per_model_trainer_keys_do_not_trip_the_agreement_check(block):
     s = train_spec(spec)
     q = s['models']['qwen']
     q.update(kind='farm_train', trainer_url='http://127.0.0.1:9002', state_path='gs://b/qwen-s1/000012',
+             backup_db='gs://b/ray-training/qwen-s1/tinker-backup.db',
              learning_rate=1.5e-4)
     envs = {'gemma': dict(TRAIN_ENV), 'qwen': dict(TRAIN_ENV, LEARNING_RATE='1.5e-4', LORA_RANK='32',
                                                     TTD_ENSEMBLE_MODELS='org/qwen:qwen_renderer')}
