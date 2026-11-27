@@ -318,7 +318,8 @@ SYSTEMD_KEYS = frozenset({'INVOCATION_ID', 'JOURNAL_STREAM', 'SYSTEMD_EXEC_PID',
                           'CACHE_DIRECTORY', 'LOGS_DIRECTORY', 'CONFIGURATION_DIRECTORY'})
 # Never applied: MOMO talks to each adapter's own ingress (tpu.momo.ingress); trainer urls are unused.
 DROPPED_KEYS = frozenset({'SKYRL_BORROWING_URL', 'TTD_FROZEN_BASE_URL', 'TTD_FROZEN_ADAPTER_TAR', 'TINKER_BASE_URL',
-                          'TTD_M0_BASE_URL', 'SKYRL_BORROWING_BASE_MODEL', 'PYTHONPATH'}) | SYSTEMD_KEYS
+                          'TTD_M0_BASE_URL', 'SKYRL_BORROWING_BASE_MODEL', 'PYTHONPATH',
+                          'TTD_INIT_STATE_SEED'}) | SYSTEMD_KEYS   # init seed: MOMO starts from the step-12 trees
 # Per model, handled by MOMO: read into ModelSpec (model_spec_from_env) or switched per env.step (answer_family_env).
 PER_MODEL_KEYS = frozenset({'TTD_ENSEMBLE_MODELS', 'TTD_ANSWER_MODEL_FAMILY'})
 PER_MODEL_PREFIXES = ('TTD_M0_',)

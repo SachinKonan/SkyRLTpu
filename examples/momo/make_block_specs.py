@@ -117,7 +117,7 @@ def spec(problem, block, priors, jobs, local, tag='', smoke=False):
         'block': name, 'problem': problem, 'out_dir': f'{R}/momo/out/{name}',
         'budget': {'jobs': jobs, 'parents_per_job': 8, 'children': 32},
         # smoke: uniform model choice, seed 10 = exactly 2 of the 6 jobs per model (plumbing test of every path)
-        'pending_cap': 1, 'seed': 10 if smoke else 0, 'eps': EPS[problem],
+        'pending_cap': 2, 'seed': 10 if smoke else 0, 'eps': EPS[problem],   # user 2026-11-26: up to 2 jobs per state
         'selection': {'rule': 'uniform' if smoke else 'table', 'home_prior': {m: v['rate'] for m, v in hp.items()},
                       'rho': 0.5, 'k_own': 20, 'k_off': 8},
         'max_outstanding': 12, 'max_waiting_per_model': 1, 'checkpoint_every': 2 if jobs < 10 else 4,
