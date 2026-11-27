@@ -114,7 +114,8 @@ def test_http_tinker_job_id_train_and_sampler_swap():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f'http://127.0.0.1:{srv.server_address[1]}'
     try:
-        ex = HttpTinkerExpander(base, train_url=base, train_adapter='mini-s1-a12')
+        ex = HttpTinkerExpander(base, train_url=base, train_adapter='mini-s1-a12',
+                                train_ref='tinker://x:train:0/sampler_weights/000012')
         ad = Adapter(name='mini-s1-a12', model='inkling', ref='tinker://x:train:0/sampler_weights/000012',
                      extra={'key_name': 'TAI'})
 
@@ -131,7 +132,9 @@ def test_http_tinker_job_id_train_and_sampler_swap():
     assert ex.trainable
     (p0, s0), (p1, t1), (p2, s2) = posts
     assert p0 == '/sample' and s0['job_id'] == 'circuit-b1:j00001' and s0['sampler_path'].endswith('/000012')
-    assert p1 == '/train' and t1 == {'adapter': 'mini-s1-a12', 'job_ids': ['circuit-b1:j00001', 'circuit-b1:j00002']}
+    assert p1 == '/train' and t1 == {'adapter': 'mini-s1-a12', 'job_ids': ['circuit-b1:j00001', 'circuit-b1:j00002'],
+                                     'base_sampler_path': 'tinker://x:train:0/sampler_weights/000012',
+                                     'expected_update': 1}
     assert p2 == '/sample' and s2['job_id'] == 'circuit-b1:j00005' and s2['sampler_path'].endswith('momo-000013')
     assert res[0].children[0].value is None and res[0].children[0].code == ''      # dropped child = invalid
     assert info['n_groups'] == 16 and info['n_datums'] == 500 and info['dropped_too_long'] == 12
@@ -140,3 +143,87 @@ def test_http_tinker_job_id_train_and_sampler_swap():
     ex2 = HttpTinkerExpander(base, train_url=base, train_adapter='mini-s1-a12')
     ex2.restore_train_state(ex.train_state())
     assert ex2.sampler_path == ex.sampler_path and ex2.version == 1
+
+
+def scripted_shim(script):
+    """/train answers per call from `script`: 'drop' (close the connection, no reply), an int status, or 'ok'
+    (the reply), 'zero' (a reply with 0 groups); /sample answers one valid child per parent."""
+    posts = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            posts.append((self.path, body))
+            if self.path == '/sample':
+                out, code = {'children': [[['c', 0.5, None, 'o']] for _ in body['parent_states']]}, 200
+            else:
+                what = script.pop(0) if script else 'ok'
+                if what == 'drop':
+                    self.close_connection = True
+                    self.connection.shutdown(2)
+                    return
+                code = what if isinstance(what, int) else 200
+                out = {'update': 1, 'sampler_path': 'tinker://x/s/momo-000013', 'state_path': 'tinker://x/w/13',
+                       'n_groups': 0 if what == 'zero' else 16, 'n_datums': 0 if what == 'zero' else 500,
+                       'n_dropped': 0, 'seconds': 1.0} if code == 200 else {'detail': 'base_sampler_path mismatch'}
+            data = json.dumps(out).encode()
+            self.send_response(code)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+    srv = HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f'http://127.0.0.1:{srv.server_address[1]}', posts
+
+
+def test_http_tinker_train_retries_a_lost_reply_in_place_with_the_same_jobs():
+    srv, base, posts = scripted_shim(['drop', 503, 'ok'])
+    try:
+        ex = HttpTinkerExpander(base, train_url=base, train_adapter='mini', train_ref='tinker://x/s/000012',
+                                retry_delay=0.01)
+        info = asyncio.run(ex.train(['b:1:j1', 'b:1:j2'], []))
+    finally:
+        srv.shutdown()
+    trains = [b for p, b in posts if p == '/train']
+    assert len(trains) == 3 and all(b == trains[0] for b in trains)          # same job ids, same base each time
+    assert trains[0]['expected_update'] == 1 and trains[0]['base_sampler_path'] == 'tinker://x/s/000012'
+    assert info['version'] == 1 and ex.sampler_path == 'tinker://x/s/momo-000013'
+
+
+def test_http_tinker_train_mismatch_is_fatal_and_zero_groups_is_skipped():
+    srv, base, posts = scripted_shim([409, 'zero'])
+    try:
+        ex = HttpTinkerExpander(base, train_url=base, train_adapter='mini', train_ref='tinker://x/s/000012',
+                                retry_delay=0.01)
+        try:
+            asyncio.run(ex.train(['b:1:j1'], []))
+        except RuntimeError as exc:
+            assert '409' in str(exc)
+        else:
+            raise AssertionError('a 409 (base mismatch) must not be retried or ignored')
+        info = asyncio.run(ex.train(['b:1:j1'], []))
+    finally:
+        srv.shutdown()
+    assert len([p for p, _ in posts if p == '/train']) == 2
+    assert info['skipped'] and ex.version == 0 and ex.sampler_path is None             # adapter kept
+
+
+def test_http_tinker_job_id_only_for_trainable_adapters():
+    # v1/v2 payloads stay byte-identical: no job_id unless the Inkling adapter is trainable.
+    from tpu.momo.runner import JOB_ID
+    srv, base, posts = scripted_shim([])
+    try:
+        ad = Adapter(name='mini', model='inkling', ref='tinker://x/s/000012', extra={'key_name': '2'})
+
+        async def main():
+            JOB_ID.set('b:1:j1')
+            await HttpTinkerExpander(base).expand(ad, [{'id': 'p'}], 1)
+            await HttpTinkerExpander(base, train_url=base, train_adapter='mini').expand(ad, [{'id': 'p'}], 1)
+        asyncio.run(main())
+    finally:
+        srv.shutdown()
+    (_, v1), (_, tr) = posts
+    assert set(v1) == {'parent_states', 'sampler_path', 'api_key', 'n'} and tr['job_id'] == 'b:1:j1'

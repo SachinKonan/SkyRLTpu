@@ -318,6 +318,19 @@ class TrainableFarmExpander(FarmExpander):
             [g.env_group_builder() for g in groups], [g.group for g in groups])
         return sampling, metrics, get_last_checkpoint(self.settings.log_path) or {}
 
+    async def _count_datums(self, groups: list) -> tuple[int, dict]:
+        """The datums prepare_minibatch would train on (advantages, TTD_REJECT_TRUNCATED, train_max_seq and OOV
+        drops), without the KL pass. 0 -> the update is skipped instead of sending an empty forward_backward."""
+        from ttt_discover.rl.train import prepare_minibatch
+        from ttt_discover.tinker_utils.misc_utils import get_tokenizer
+        s = self.settings
+        data, metrics = await prepare_minibatch(
+            [g.env_group_builder() for g in groups], [g.group for g in groups], get_tokenizer(self.spec.model_name),
+            self.service, model_name=self.spec.model_name, kl_penalty_coef=0.0, log_path=None, train_step=None,
+            adv_estimator=s.adv_estimator, adv_estimator_beta=s.adv_estimator_beta, train_max_seq=s.train_max_seq,
+            context_window=self.spec.context_window)
+        return len(data), metrics
+
     # ------------------------------------------------------------------ MOMO
     def session(self, adapter, children):
         if adapter.name not in self.sessions:
@@ -329,8 +342,9 @@ class TrainableFarmExpander(FarmExpander):
 
     async def _current_sampler(self):
         async with self._lock:
-            if self.sampling is None:
+            if self.training is None:          # a failed first sampler save reuses this client on the next try
                 self.service, self.training = await self._open_training_client(self.state_path)
+            if self.sampling is None:
                 self.sampling = await self._sampler_for_current_weights()
                 logger.info('%s: training client from %s (update %d), sampler saved', self.adapter_name,
                             self.state_path, self.version)
@@ -359,6 +373,14 @@ class TrainableFarmExpander(FarmExpander):
             hasattr(groups[0].group, 'get_total_rewards') else groups
         if not live:
             return dict(skipped='no group with a reward spread', n_groups=len(groups), n_trajectories=n_traj)
+        try:
+            n_datums, _ = await self._count_datums(groups)
+        except ValueError as exc:      # deterministic estimator failure on these groups: retrying cannot help
+            logger.warning('%s: advantage estimator refused the batch: %s', self.adapter_name, exc)
+            return dict(skipped=f'estimator: {exc}'[:300], n_groups=len(groups), n_trajectories=n_traj)
+        if not n_datums:
+            return dict(skipped='no datum left (truncation / train_max_seq / constant groups)', n_groups=len(groups),
+                        n_trajectories=n_traj, n_datums=0)
         i_batch = self.settings.start_step + self.version
         sampling, metrics, ckpt = await self._train_step(i_batch, groups)
         if not ckpt.get('state_path'):
@@ -368,7 +390,7 @@ class TrainableFarmExpander(FarmExpander):
         self.version += 1
         self.state_path, self.sampler_path = ckpt['state_path'], ckpt.get('sampler_path')
         num = {k: float(v) for k, v in (metrics or {}).items() if isinstance(v, (int, float))}
-        return dict(n_groups=len(groups), n_live_groups=len(live), n_trajectories=n_traj,
+        return dict(n_groups=len(groups), n_live_groups=len(live), n_trajectories=n_traj, n_datums=n_datums,
                     dropped_too_long=num.get('train/dropped_too_long', 0.0), dropped_oov=num.get('train/dropped_oov', 0.0),
                     seconds=round(_time.monotonic() - t0, 1), version=self.version, step=i_batch + 1,
                     state_path=self.state_path, sampler_path=self.sampler_path, metrics=num)
@@ -415,16 +437,22 @@ class HttpTinkerExpander(Expander):
     job's rollout groups under it.
 
     MOMO-train (train_url set, one trainable adapter): /sample always sends the NEWEST sampler_path (the adapter's
-    step-12 sampler until the first update); train(job_ids) POSTs {adapter, job_ids} to train_url + '/train' and
-    reads {update, sampler_path, state_path, n_groups, n_datums, n_dropped, seconds} (idempotent per job_ids, so a
-    resumed MOMO may repeat it), then samples the returned sampler_path."""
+    step-12 sampler until the first update) and the job_id (only then: v1/v2 payloads are unchanged); train(job_ids)
+    POSTs {adapter, job_ids, base_sampler_path, expected_update} to train_url + '/train' and reads {update,
+    sampler_path, state_path, n_groups, n_datums, n_dropped, seconds}. The shim is idempotent per job_ids, so a lost
+    reply (transport error, 5xx, 429) is retried IN PLACE with the same job ids for up to train_retry_seconds; any
+    other 4xx (409: base_sampler_path / expected_update mismatch) is fatal. A reply with 0 groups is a skipped update
+    (sampler and version kept)."""
 
     def __init__(self, url: str, timeout: float = 3 * 3600.0 + 300, *, train_url: str | None = None,
-                 train_adapter: str | None = None):   # timeout >= the runner's job timeout
+                 train_adapter: str | None = None, train_ref: str | None = None, train_retry_seconds: float = 1800.0,
+                 retry_delay: float = 5.0):   # timeout >= the runner's job timeout
         self.url = url.rstrip('/') + '/sample'
         self.timeout = timeout
         self.train_url = train_url.rstrip('/') + '/train' if train_url else None
         self.train_adapter = train_adapter
+        self.train_ref = train_ref                   # the trainable adapter's step-12 sampler_path
+        self.train_retry_seconds, self.retry_delay = train_retry_seconds, retry_delay
         self.trainable = bool(train_url)
         self.sampler_path: str | None = None       # newest trained sampler (None = the adapter's own ref)
         self.state_path: str | None = None
@@ -442,7 +470,7 @@ class HttpTinkerExpander(Expander):
             raise ValueError(f'trainable inkling expander for {self.train_adapter} got adapter {adapter.name}')
         payload = {'parent_states': parents, 'sampler_path': self.sampler_path or adapter.ref, 'api_key': key_name,
                    'n': children}
-        if JOB_ID.get():
+        if self.trainable and JOB_ID.get():
             payload['job_id'] = JOB_ID.get()
         async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=30.0)) as http:
             r = await http.post(self.url, json=payload)
@@ -459,10 +487,31 @@ class HttpTinkerExpander(Expander):
         import httpx
         if not self.train_url:
             raise RuntimeError('inkling expander has no train_url')
+        import time as _time
+        payload = {'adapter': self.train_adapter, 'job_ids': list(job_ids),
+                   'base_sampler_path': self.sampler_path or self.train_ref, 'expected_update': self.version + 1}
+        deadline, delay = _time.monotonic() + self.train_retry_seconds, self.retry_delay
         async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=30.0)) as http:
-            r = await http.post(self.train_url, json={'adapter': self.train_adapter, 'job_ids': list(job_ids)})
-            r.raise_for_status()
-            out = r.json()
+            while True:
+                try:
+                    r = await http.post(self.train_url, json=payload)
+                    if r.status_code < 400:
+                        out = r.json()
+                        break
+                    if r.status_code != 429 and r.status_code < 500:
+                        raise RuntimeError(f'inkling /train refused {r.status_code}: {r.text[:300]}')
+                    reason = f'{r.status_code} {r.text[:200]}'
+                except (httpx.TransportError, ValueError) as exc:     # lost reply: same job ids again
+                    reason = f'{type(exc).__name__}: {exc}'
+                if _time.monotonic() + delay > deadline:
+                    raise RuntimeError(f'inkling /train for {len(job_ids)} jobs failed: {reason}')
+                logger.warning('inkling /train: %s; retrying the same %d job ids in %.0f s', reason, len(job_ids),
+                               delay)
+                await asyncio.sleep(delay)
+                delay = min(60.0, delay * 2)
+        if not out.get('n_groups'):
+            return dict(skipped='shim trained on 0 groups', n_groups=0, n_datums=out.get('n_datums'),
+                        shim_update=out.get('update'), version=self.version)
         if not out.get('sampler_path'):
             raise RuntimeError(f'inkling /train returned no sampler_path: {str(out)[:300]}')
         self.sampler_path = out['sampler_path']

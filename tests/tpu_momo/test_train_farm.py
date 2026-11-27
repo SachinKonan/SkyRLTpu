@@ -62,9 +62,16 @@ def trainable(monkeypatch, fake, rollout):
         log.append(('train', i_batch, len(groups), fake.phase))
         return ('sampler', exp.version + 1), {'train/dropped_too_long': 2, 'note': 'x'}, \
             {'state_path': f'gs://b/{i_batch + 1:06d}', 'sampler_path': f'tinker://s/{i_batch + 1:06d}'}
+    async def count(groups):
+        log.append(('count', len(groups)))
+        if exp.count_result == 'raise':
+            raise ValueError('estimator: NaN beta')
+        return (len(groups) * 2 if exp.count_result is None else exp.count_result), {}
+    exp.count_result = None
     monkeypatch.setattr(exp, '_open_training_client', open_client)
     monkeypatch.setattr(exp, '_sampler_for_current_weights', sampler)
     monkeypatch.setattr(exp, '_train_step', step)
+    monkeypatch.setattr(exp, '_count_datums', count)
     monkeypatch.setattr(backends, '_rollout_parent', rollout)
     return exp, Adapter('gemma-s1', 'gemma', 'gs://b/000012'), log
 
@@ -98,8 +105,10 @@ def test_trainable_expander_samples_the_current_adapter_and_swaps_after_train(in
     info = asyncio.run(main())
     assert log[0] == ('open', 'gs://b/000012')
     assert log[1] == ('save_for_sampler', 0, None)                 # saved once, before the first phase
-    assert log[2] == ('train', 12, 2, None)                        # phase ended before the update
-    assert len(log) == 3                                           # no second load / save_for_sampler
+    assert log[2] == ('count', 2)                                  # datums counted before the fb
+    assert log[3] == ('train', 12, 2, None)                        # phase ended before the update
+    assert len(log) == 4                                           # no second load / save_for_sampler
+    assert info['n_datums'] == 4
     assert [c for c, _ in clients] == [('sampler', 0)] * 2 + [('sampler', 1)]
     assert [s for _, s in clients] == [12, 12, 13]
     assert len(fake.calls('begin')) == 2 and fake.calls('upload') == []
@@ -126,3 +135,43 @@ def test_trainable_expander_skips_an_update_without_reward_spread(ingress, monke
     exp, _, log = trainable(monkeypatch, fake, rollout)
     info = asyncio.run(exp.train(['j1'], [TrainGroup(RewardGroup([0.0, 0.0]))]))
     assert info['skipped'] and exp.version == 0 and not [x for x in log if x[0] == 'train']
+
+
+@pytest.mark.parametrize('count', [0, 'raise'])
+def test_empty_batch_or_estimator_error_is_a_skipped_update(ingress, monkeypatch, count):
+    # Review: an empty training batch (all rows dropped by REJECT_TRUNCATED / train_max_seq) or a deterministic
+    # estimator ValueError was fatal and repeated on every resume. Now: skipped, adapter kept.
+    fake = ingress(committed=())
+
+    async def rollout(*a):
+        raise AssertionError('not sampled')
+    exp, _, log = trainable(monkeypatch, fake, rollout)
+    exp.count_result = count
+    info = asyncio.run(exp.train(['j1'], [TrainGroup(RewardGroup([0.0, 1.0]))]))
+    assert info['skipped'] and exp.version == 0 and exp.state_path == 'gs://b/000012'
+    assert not [x for x in log if x[0] == 'train']
+
+
+def test_failed_first_sampler_save_reuses_the_training_client(ingress, monkeypatch):
+    fake = ingress(committed=())
+
+    async def rollout(spec, env_type, client, parent, n, step_idx):
+        return ParentResult(parent['id'], [ChildResult(code='x', value=1.0)] * n)
+    exp, adapter, log = trainable(monkeypatch, fake, rollout)
+    real = exp._sampler_for_current_weights
+    tries = []
+
+    async def flaky():
+        tries.append(1)
+        if len(tries) == 1:
+            raise RuntimeError('save_weights_for_sampler timed out')
+        return await real()
+    monkeypatch.setattr(exp, '_sampler_for_current_weights', flaky)
+
+    async def main():
+        with pytest.raises(RuntimeError, match='timed out'):
+            await exp.expand(adapter, [{'id': 'p1'}], 2)
+        await exp.expand(adapter, [{'id': 'p1'}], 2)
+        await exp.aclose()
+    asyncio.run(main())
+    assert [x for x in log if x[0] == 'open'] == [('open', 'gs://b/000012')] and len(tries) == 2
