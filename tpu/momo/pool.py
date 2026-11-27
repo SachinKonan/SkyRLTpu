@@ -44,6 +44,9 @@ class ChildResult:
 class ParentResult:
     parent_id: str
     children: list[ChildResult] = field(default_factory=list)
+    # MOMO-train: the parent's rollout group for the trainer (backends.TrainGroup), None when not captured. Not
+    # used by the pool; the runner persists it per job (out_dir/groups/<job>.pkl) before the commit.
+    trajectory: object = field(default=None, repr=False, compare=False)
 
 
 class Pool:

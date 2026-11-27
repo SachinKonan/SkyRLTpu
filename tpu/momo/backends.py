@@ -92,6 +92,33 @@ def answer_family_env(base, family: str):
     return FamilyEnv
 
 
+class _Tags:
+    """Stands in for an EnvGroupBuilder after a reload: prepare_minibatch only calls logging_tags() on builders."""
+    def __init__(self, tags):
+        self.tags = list(tags)
+
+    def logging_tags(self):
+        return self.tags
+
+
+@dataclass
+class TrainGroup:
+    """One parent's rollout group as the trainer needs it: the TrajectoryGroup returned by
+    do_group_rollout_and_filter_constant_reward and its EnvGroupBuilder. Pickled per job (runner.save_groups)
+    WITHOUT the builder (it holds the renderer, tokenizer and capture sampler); after a reload `env_group_builder()`
+    returns a stand-in with the same logging tags, the only thing prepare_minibatch reads from builders."""
+    group: object
+    builder: object = None
+    tags: list = field(default_factory=list)
+    parent_id: str = ''
+
+    def __getstate__(self):
+        return {'group': self.group, 'builder': None, 'tags': list(self.tags), 'parent_id': self.parent_id}
+
+    def env_group_builder(self):
+        return self.builder if self.builder is not None else _Tags(self.tags)
+
+
 def _to_children(captured, n_samples: int) -> list[ChildResult]:
     kids = [ChildResult(code=getattr(s, 'code', '') or '', value=float(s.value),
                         construction=getattr(s, 'construction', None), observation=getattr(s, 'observation', '') or '',
@@ -118,7 +145,7 @@ async def _rollout_parent(spec: ModelSpec, env_type, sampling_client, parent: di
     state = state_from_dict(parent, state_type=env_type.state_type)
     builder = ds._make_env_group_builder(state, n)
     try:
-        await do_group_rollout_and_filter_constant_reward(
+        group = await do_group_rollout_and_filter_constant_reward(
             sampling_client, builder, spec.temperature, False, step_idx=step_idx, model_name=spec.model_name,
             phase1_max_tokens=spec.phase1_max_tokens, context_window=spec.context_window)
     except ValueError as exc:
@@ -129,7 +156,14 @@ async def _rollout_parent(spec: ModelSpec, env_type, sampling_client, parent: di
             raise
         logger.warning('%s cannot expand parent %s: %s', spec.model_name, parent.get('id'), exc)
         return ParentResult(parent['id'], _to_children([], n))
-    return ParentResult(parent['id'], _to_children(cap.children, n))
+    out = ParentResult(parent['id'], _to_children(cap.children, n))
+    if group is not None:      # kept for MOMO-train (runner persists it per job); ignored by the pool
+        try:
+            tags = list(builder.logging_tags())
+        except Exception:
+            tags = []
+        out.trajectory = TrainGroup(group, builder, tags, parent['id'])
+    return out
 
 
 async def gather_or_cancel(coros) -> list:
