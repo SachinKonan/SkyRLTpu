@@ -406,23 +406,44 @@ class TinkerExpander(Expander):
 class HttpTinkerExpander(Expander):
     """Inkling-2-Mini via train-ink's HTTP shim (tpu/tinker_inkling/inkling_sample.py `serve <problem> <port>` on
     della-vis1, bound to 127.0.0.1, reached over an SSH tunnel). POST /sample with JSON
-    {parent_states, sampler_path, api_key, n} -> {children: [[[code, value, construction, observation], ...], ...]}.
+    {parent_states, sampler_path, api_key, n, job_id} -> {children: [[[code, value, construction, observation], ...], ...]}.
     api_key is a key NAME ('1', '2', '3', 'TAI', 'HARISH') resolved on vis1; raw keys never cross HTTP.
     Adapter.ref = tinker sampler_path; Adapter.extra['key_name'] = the org that trained the adapter.
-    Values follow the tree convention (higher = better; None = invalid); children come back graded."""
+    Values follow the tree convention (higher = better; None = invalid); children come back graded; a child dropped
+    by grading infrastructure comes back as (None, None, None, '[dropped: ...]') and counts as invalid.
+    job_id = runner.JOB_ID ('<block>:<job>'; a retried job is a new dispatch with a new id): the shim keeps each
+    job's rollout groups under it.
 
-    def __init__(self, url: str, timeout: float = 3 * 3600.0 + 300):   # >= the runner's job timeout
+    MOMO-train (train_url set, one trainable adapter): /sample always sends the NEWEST sampler_path (the adapter's
+    step-12 sampler until the first update); train(job_ids) POSTs {adapter, job_ids} to train_url + '/train' and
+    reads {update, sampler_path, state_path, n_groups, n_datums, n_dropped, seconds} (idempotent per job_ids, so a
+    resumed MOMO may repeat it), then samples the returned sampler_path."""
+
+    def __init__(self, url: str, timeout: float = 3 * 3600.0 + 300, *, train_url: str | None = None,
+                 train_adapter: str | None = None):   # timeout >= the runner's job timeout
         self.url = url.rstrip('/') + '/sample'
         self.timeout = timeout
+        self.train_url = train_url.rstrip('/') + '/train' if train_url else None
+        self.train_adapter = train_adapter
+        self.trainable = bool(train_url)
+        self.sampler_path: str | None = None       # newest trained sampler (None = the adapter's own ref)
+        self.state_path: str | None = None
+        self.version = 0
 
     async def expand(self, adapter, parents, children):
         # An async client, so a job timeout or SIGTERM cancels the call at once (closing the connection). The earlier
         # urllib-in-a-thread call could not be cancelled: on SIGTERM the run waited for it and was SIGKILLed (11-27).
         import httpx
+        from .runner import JOB_ID
         key_name = adapter.extra.get('key_name')
         if not key_name:
             raise ValueError(f'adapter {adapter.name}: extra.key_name (Tinker org key name) is required')
-        payload = {'parent_states': parents, 'sampler_path': adapter.ref, 'api_key': key_name, 'n': children}
+        if self.trainable and adapter.name != self.train_adapter:
+            raise ValueError(f'trainable inkling expander for {self.train_adapter} got adapter {adapter.name}')
+        payload = {'parent_states': parents, 'sampler_path': self.sampler_path or adapter.ref, 'api_key': key_name,
+                   'n': children}
+        if JOB_ID.get():
+            payload['job_id'] = JOB_ID.get()
         async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=30.0)) as http:
             r = await http.post(self.url, json=payload)
             r.raise_for_status()
@@ -433,3 +454,28 @@ class HttpTinkerExpander(Expander):
         return [ParentResult(p['id'], [ChildResult(code=c[0] or '', value=c[1], construction=c[2],
                                                    observation=c[3] or '') for c in kids])
                 for p, kids in zip(parents, rows)]
+
+    async def train(self, job_ids, groups):
+        import httpx
+        if not self.train_url:
+            raise RuntimeError('inkling expander has no train_url')
+        async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=30.0)) as http:
+            r = await http.post(self.train_url, json={'adapter': self.train_adapter, 'job_ids': list(job_ids)})
+            r.raise_for_status()
+            out = r.json()
+        if not out.get('sampler_path'):
+            raise RuntimeError(f'inkling /train returned no sampler_path: {str(out)[:300]}')
+        self.sampler_path = out['sampler_path']
+        self.state_path = out.get('state_path') or self.state_path
+        self.version += 1
+        return dict(n_groups=out.get('n_groups'), n_datums=out.get('n_datums'), dropped_too_long=out.get('n_dropped'),
+                    trainer_seconds=out.get('seconds'), shim_update=out.get('update'), version=self.version,
+                    state_path=self.state_path, sampler_path=self.sampler_path)
+
+    def train_state(self):
+        return dict(version=self.version, sampler_path=self.sampler_path, state_path=self.state_path)
+
+    def restore_train_state(self, state):
+        self.version = int(state.get('version', 0))
+        self.sampler_path = state.get('sampler_path')
+        self.state_path = state.get('state_path')
