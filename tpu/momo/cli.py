@@ -443,6 +443,10 @@ def check_train_env(model: str, env: dict, mc: dict) -> list[str]:
                             f'LEARNING_RATE {lr} (the spec value is used)')
     except ValueError:
         pass
+    for key, env_key in (('loss_fn', 'LOSS_FN'), ('kl_penalty_coef', 'KL_PENALTY_COEF')):
+        if key in mc and env.get(env_key) is not None and str(mc[key]) != str(env[env_key]):
+            warnings.append(f'models.{model}: {key} {mc[key]!r} differs from its client env\'s {env_key} '
+                            f'{env[env_key]!r} (the spec value is used)')
     return warnings
 PER_MODEL_PREFIXES = ('TTD_M0_',)
 
@@ -671,9 +675,32 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
             _trim_log(Path(cfg.log_path), 0)
         elif Path(cfg.log_path).exists() or Path(cfg.checkpoint_path).exists():
             raise SpecError(f'{out} holds a previous run: use --resume or a fresh out_dir')
+        if not dry_run:
+            for m, mc in spec['models'].items():
+                if mc['kind'] == 'tinker' and mc.get('train_url'):
+                    ad = next(a for a in spec['adapters'] if a['model'] == m)
+                    check_train_shim_fresh(m, mc['train_url'], ad['sampler_path'])
         runner = MomoRunner(load_pool(spec), selector, expanders, slots, cfg)
     runner.out_dir_lock = lock     # held for the life of the process
     return runner, cfg
+
+
+def check_train_shim_fresh(model: str, train_url: str, sampler_path: str, status=None) -> None:
+    """A FRESH MOMO-train run needs a fresh Inkling training shim: update 0, no stored jobs, newest version = the
+    spec's step-12 sampler. A store left by an earlier run (e.g. the smoke) would make its recorded updates look
+    already applied (Fable review 2026-11-27); a different start checkpoint would only surface as a 409 at the first
+    barrier, hours in."""
+    st = (status or _status)(train_url)
+    problems = []
+    if int(st.get('update', -1)) != 0:
+        problems.append(f"update {st.get('update')} (expected 0)")
+    if int(st.get('jobs_stored', 0) or 0) != 0:
+        problems.append(f"{st.get('jobs_stored')} jobs already stored")
+    if st.get('newest_sampler') != sampler_path:
+        problems.append(f"newest_sampler {st.get('newest_sampler')!r} != spec sampler_path {sampler_path!r}")
+    if problems:
+        raise SpecError(f'models.{model}: training shim at {train_url} is not fresh for this run: '
+                        + '; '.join(problems) + ' (start the shim with a new store/tag from the step-12 state)')
 
 
 def lock_out_dir(out: Path):

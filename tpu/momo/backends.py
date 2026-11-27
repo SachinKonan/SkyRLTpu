@@ -517,7 +517,8 @@ class HttpTinkerExpander(Expander):
         self.sampler_path = out['sampler_path']
         self.state_path = out.get('state_path') or self.state_path
         self.version += 1
-        return dict(n_groups=out.get('n_groups'), n_datums=out.get('n_datums'), dropped_too_long=out.get('n_dropped'),
+        # the shim's n_dropped = constant-reward groups (no learning signal), not over-length sequences
+        return dict(n_groups=out.get('n_groups'), n_datums=out.get('n_datums'), constant_reward_dropped=out.get('n_dropped'),
                     trainer_seconds=out.get('seconds'), shim_update=out.get('update'), version=self.version,
                     state_path=self.state_path, sampler_path=self.sampler_path)
 

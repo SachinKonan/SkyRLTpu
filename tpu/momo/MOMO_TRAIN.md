@@ -110,9 +110,11 @@ Differences vs v2 that are not "training": one adapter per model instead of 3, a
   sampling client, reads state/sampler paths from its checkpoints.jsonl (out_dir/train/<m>). The ServiceClient
   lives for the run (the SDK's session heartbeat covers the 1800 s timeout). A window whose groups all have constant
   reward skips the update (nothing to learn; the jobs are consumed).
-- Inkling (`HttpTinkerExpander`, `models.inkling.train_url`): /sample gets `job_id` ('<block>:<job>', from
-  `runner.JOB_ID`; a retried job is a new dispatch with a new id) and the newest sampler_path; train(job_ids) POSTs
-  /train {adapter, job_ids} and samples the returned sampler_path afterwards.
+- Inkling (`HttpTinkerExpander`, `models.inkling.train_url`): /sample gets `job_id` ('<block>:<incarnation>:<job>',
+  from `runner.JOB_ID`; a retried job is a new dispatch with a new id) and the newest sampler_path; train(job_ids)
+  POSTs /train {adapter, job_ids, base_sampler_path, expected_update} and samples the returned sampler_path
+  afterwards. The shim refuses (409) a base_sampler_path / expected_update that is not its newest version, unless the
+  job set was already applied (then it returns the recorded update). Use a fresh shim store per MOMO run.
 - Checkpoint: `train[m] = {update, pending (committed job ids not yet trained on), updates (per update: model,
   update, barrier, jobs, n_groups, n_datums / n_trajectories, dropped_too_long, seconds, state/sampler paths),
   state (expander train_state: version, state_path, sampler_path)}`, `barriers`, `train_frozen`. Resume restores

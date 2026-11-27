@@ -137,7 +137,7 @@ def test_http_tinker_job_id_train_and_sampler_swap():
                                      'expected_update': 1}
     assert p2 == '/sample' and s2['job_id'] == 'circuit-b1:j00005' and s2['sampler_path'].endswith('momo-000013')
     assert res[0].children[0].value is None and res[0].children[0].code == ''      # dropped child = invalid
-    assert info['n_groups'] == 16 and info['n_datums'] == 500 and info['dropped_too_long'] == 12
+    assert info['n_groups'] == 16 and info['n_datums'] == 500 and info['constant_reward_dropped'] == 12
     assert ex.train_state() == {'version': 1, 'sampler_path': 'tinker://x:train:0/sampler_weights/momo-000013',
                                 'state_path': 'tinker://x:train:0/weights/momo-000013'}
     ex2 = HttpTinkerExpander(base, train_url=base, train_adapter='mini-s1-a12')

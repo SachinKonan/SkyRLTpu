@@ -529,3 +529,12 @@ def test_updates_jsonl_trimmed_to_the_checkpoint_on_resume(tmp_path):
     assert cli._trim_updates(path, rows) == 1
     assert [json.loads(x) for x in path.read_text().splitlines()] == rows
     assert json.loads((tmp_path / 'updates.orphaned.jsonl').read_text()) == stray
+
+
+def test_train_shim_must_be_fresh_for_a_new_run():
+    ok = {'update': 0, 'jobs_stored': 0, 'newest_sampler': 'tinker://x/sampler_weights/000012'}
+    cli.check_train_shim_fresh('inkling', 'http://s', 'tinker://x/sampler_weights/000012', status=lambda u: ok)
+    for bad in ({'update': 3}, {'jobs_stored': 6}, {'newest_sampler': 'tinker://other'}):
+        with pytest.raises(cli.SpecError, match='not fresh'):
+            cli.check_train_shim_fresh('inkling', 'http://s', 'tinker://x/sampler_weights/000012',
+                                       status=lambda u, b=bad: dict(ok, **b))

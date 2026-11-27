@@ -52,8 +52,9 @@ from .select import Adapter, TableSelector
 logger = logging.getLogger(__name__)
 
 
-# The running job's external id ('<block>:<job>'), visible inside Expander.expand (set by the worker; a retried
-# job is a new dispatch with a new id). The Inkling shim keys its rollout groups by it.
+# The running job's external id ('<block>:<incarnation>:<job>'), visible inside Expander.expand (set by the worker;
+# a retried job is a new dispatch with a new id; the incarnation rises on every start). The Inkling shim keys its
+# rollout groups by it.
 JOB_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar('momo_job_id', default=None)
 
 
