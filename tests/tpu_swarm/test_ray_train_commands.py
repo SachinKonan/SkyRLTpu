@@ -572,3 +572,19 @@ def test_serving_runtime_v032_native_thinking_starts_through_its_launcher():
     legacy = config(inference=dict(native_thinking_budget=True))
     assert inference_command(legacy, ROOT, ROOT / "source", ROOT / "model", ROOT / "run")[1] == str(
         ROOT / "source/tpu/thinking_budget/server.py")
+
+
+def test_serve_trainer_only_is_absent_unless_set_and_validates():
+    """MOMO-train: serve_trainer_only serializes only when True (existing runs' contract/engine fingerprints
+    unchanged) and is accepted only for a one-adapter ingress trainer with external pool updates + checkpoint_resume."""
+    profile = json.loads((Path(__file__).resolve().parents[2]
+                          / "tpu/swarm/ray_train/profiles/tvg-circuit-gemma-train-s1.json").read_text())
+    base = Config.from_dict(profile)
+    assert "serve_trainer_only" not in base.to_dict()
+    on = Config.from_dict(dict(profile, serve_trainer_only=True))
+    on.validate()
+    assert on.to_dict()["serve_trainer_only"] is True
+    assert Config.from_dict(on.to_dict()).serve_trainer_only is True
+    for bad in (dict(training_smoke=True), dict(checkpoint_resume=False), dict(bootstrap_layers=1)):
+        with pytest.raises(ValueError):
+            Config.from_dict(dict(profile, serve_trainer_only=True, **bad)).validate()

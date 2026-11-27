@@ -538,6 +538,10 @@ class Config:
     client_member_spec: str = "Qwen/Qwen3.5-27B:qwen3:qwen"
     client_learning_rate: str = "1.5e-4"
     stacked_probe: bool = False
+    # MOMO-train (2026-11-27): start the trainer + ingress (resumed from the run's restored tinker DB / checkpoint
+    # state) and serve until stopped WITHOUT starting the tvg client; an external client (MOMO) drives the
+    # training API and samples through the ingress. Serialized only when True (to_dict).
+    serve_trainer_only: bool = False
     attention_replay: bool = False
     attention_replay_fixture: str = "gemma_attention_replay.json"
     # Legacy launch_cell.sh runs the client with HF_HUB_OFFLINE=0 and fetches
@@ -895,6 +899,10 @@ class Config:
         # readers of a serialized profile must not see a new key.
         if raw["inference"].get("serving_runtime") == "v0.23":
             del raw["inference"]["serving_runtime"]
+        # Same rule for serve_trainer_only: absent unless set, so existing runs' seed-bootstrap contract fingerprint
+        # (seed_bootstrap.py) and engine_version (serving.py) do not change.
+        if not raw.get("serve_trainer_only"):
+            raw.pop("serve_trainer_only", None)
         return raw
 
     def _validate_single_bucket(self):
@@ -1517,6 +1525,17 @@ class Config:
         if (type(self.resume_min_checkpoint_step) is not int or self.resume_min_checkpoint_step < 0
                 or self.resume_min_checkpoint_step and not self.checkpoint_resume):
             raise ValueError("resume_min_checkpoint_step requires checkpoint_resume and a nonnegative integer")
+        if type(self.serve_trainer_only) is not bool:
+            raise ValueError("serve_trainer_only must be a boolean")
+        if self.serve_trainer_only and (
+                self.inference_only or self.adapter_count != 1 or self.inference.routing != "ingress"
+                or not self.inference.external_pool_updates or not self.checkpoint_resume
+                or self.bootstrap_layers or self.seed_pool_sha256 or self.resume_min_checkpoint_step
+                or self.frozen_benchmark or self.arena_samples or self.bootstrap_only or self.attention_replay
+                or self.stacked_probe or self.training_smoke):
+            raise ValueError("serve_trainer_only needs one trainable adapter, ingress routing with external pool updates "
+                             "and checkpoint_resume, and no bootstrap/seed pool/resume_min_checkpoint_step/frozen/"
+                             "arena/attention-replay/stacked-probe/training-smoke mode")
         if not isinstance(self.runtime_baselines, dict) or set(self.runtime_baselines) - {"trainer", "serving", "client"}:
             raise ValueError("runtime_baselines supports trainer, serving and client inventories")
         if any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+\.json", name)

@@ -608,6 +608,10 @@ class Host:
         from .arena_sampling import start_sampling
         return start_sampling(self)
 
+    def tinker_db_present(self):
+        """serve_trainer_only guard: the restored run database exists (restore_run skips a missing backup)."""
+        return (self.run / "tinker.db").exists()
+
     def trainer_ready(self):
         import re
         if self.rank != self.trainer_leader:
