@@ -107,6 +107,19 @@ instance (a SIGKILLed runner leaves its ready file; a restarted one has a new in
 - After the commit, a failure (jobs.jsonl or checkpoint write) stops the run without a refund (never commit + refund).
 - Checkpoint every `checkpoint_every` jobs and whenever `run()` exits; the CLI cancels `run()` on SIGTERM/SIGINT and
   exits 143. The Thompson RNG state is in the checkpoint, so a resumed run continues the same stream.
+- Jobs dispatched but still queued when `run()` exits are released (parents' pending marks) at exit.
+
+## MOMO-train (optional `train` block; details and status in MOMO_TRAIN.md)
+Without a `train` block nothing below applies (v1/v2 behaviour). With one: a barrier after every `every_jobs`
+dispatched jobs (in-flight jobs finish, `barrier_timeout_seconds` cancels + refunds the rest; refunds re-dispatch
+after the barrier), then one RL update per trainable model with >= `min_jobs` committed jobs since its last update
+(parallel), the rest carry; `frozen` / `--frozen-control` skips every update. Trainable kinds: `farm_train`
+(`backends.TrainableFarmExpander`: training client from the step-12 state with optimizer, sampling client of the
+trainer through the trainer's own ingress in a no-upload phase, `do_train_step_and_get_sampling_client`) and
+`tinker` with `train_url` (`HttpTinkerExpander.train` -> shim /train). Trajectory groups: `ParentResult.trajectory`
+-> `out_dir/groups/<job>.pkl`; per-update rows in `updates.jsonl`, the checkpoint's `train` and summary.json;
+`jobs.jsonl` rows of trainable models carry the sampling adapter version (`update`). External job ids
+'<block>:<job>' (`runner.JOB_ID`) reach the Inkling shim.
 
 ## Needs from other sessions
 - train-faster: the gen-host pkg bundle (tpu/momo/*.py ship in every code bundle since 97803431; rebuild after these

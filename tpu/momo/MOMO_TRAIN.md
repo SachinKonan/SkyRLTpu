@@ -1,0 +1,135 @@
+# MOMO-train: synchronous RL update every k steps (design note, 2026-11-27; MOMO side built on CPU, see "Built")
+
+User decisions (2026-11-27): every model trains on its OWN MOMO groups; an update every k = 2 step-equivalents
+(2 x 512 = 1,024 graded programs = 4 MOMO jobs of 8 x 32), synchronous across models; Gemma and Qwen3.5 trainers AND their
+inference on the idle v5p-128 slices (egl3, bbuh, to 12-03); Inkling-2-Mini trains on Tinker (train-ink owns that path);
+launch as soon as possible; start with ONE circuit block.
+
+## Scope of the first run
+- Block: one circuit block (B1-B3 trees, 3 models x 3 seeds at step 12, merged pool, same specs as v2: 28k context
+  for Gemma/Qwen, priors k 10/4, 8x32 jobs, 78 jobs = 19,968 programs, pending_cap 2, no virtual loss).
+- One TRAINABLE adapter per model (hardware: a tvg trainer takes ~5 v5p hosts; 3 per model would not fit): the model's
+  best step-12 seed in the block. All 9 trees stay in the pool; the model's other 2 adapters are not used (v1 rotated 3).
+- Data per update: for each model, the trajectory groups of ITS jobs completed since the last update (0-4 jobs x 8
+  groups x 32 samples). A model with no jobs in the window does not update.
+
+## Loop
+```
+pool, table as in MOMO v2; trainable adapter per model; window = 4 jobs (k = 2 step-equivalents)
+repeat until 78 jobs:
+    dispatch jobs as in MOMO (PUCT batch -> Thompson model) until `window` jobs dispatched since the last update
+    wait for all in-flight jobs to finish (barrier); commit children + table as usual
+    for each model m with >= 1 job in the window (in parallel across models):
+        groups = trajectory groups of m's window jobs (tokens, logprobs, rewards; constant-reward groups dropped)
+        advantages = tvg estimator (entropic adaptive beta, as the trained runs); loss = importance sampling (as tvg)
+        forward_backward + optim_step on m's training client  -> save weights for sampler -> new adapter version
+        publish to m's farms (TPU: trainer weight sync; Inkling: new Tinker sampler path, published for key rotation?)
+    resume dispatching with the new adapters
+```
+
+## What has to be built
+1. FarmExpander keeps the TrajectoryGroup that `do_group_rollout_and_filter_constant_reward` already returns (today only
+   the graded children are captured). Same for Inkling: the shim must return tokens / logprobs / rewards (train-ink).
+2. Per TPU model, a training client against our TPU trainer (Tinker-compatible API, TINKER_BASE_URL) on the v5p-128,
+   loaded from the step-12 adapter, with the same optimizer settings as the tvg trained runs (LR per model).
+3. After each update: the new adapter reaches the model's farms and MOMO's sampling client for that model switches to it
+   (the tvg train+infer path does this every step; reuse it rather than the frozen-adapter ingress tar upload).
+4. Runner: a barrier every `window` jobs; jobs in flight at the barrier finish first; budget accounting unchanged
+   (programs), training FLOPs reported separately; checkpoint + resume include the adapter versions.
+5. Inkling on Tinker: training client from the step-12 TRAINING state of the adapter's org (not the sampler-only
+   path), one RL step per update with Inkling's recipe, save sampler weights; publish the new checkpoint for 5-key
+   rotation (user decision) or sample it on the owner key.
+
+## Cost / timeline (estimates)
+- 19-20 updates per block. Per cycle: ~4 jobs (circuit Gemma jobs ~40-80 min incl. grading) + train (~5-15 min) +
+  publish -> ~1-1.5 h per cycle -> ~20-28 h per block.
+- Train time per update (tvg medians, 512 rollouts, 22.5k): Gemma ~6 min, Qwen ~17 min; +20-30% at 28k; a window has
+  <= 1,024 rollouts across all models.
+
+## Comparisons
+Same block: MOMO v1 (frozen, 22.5k), MOMO v2 (frozen, 28k, faster priors), ETC A (Inkling trained 12->25), ETC B, oracle.
+Differences vs v2 that are not "training": one adapter per model instead of 3, and the barrier (less asynchrony).
+
+## Fable review (2026-11-27) -> corrections adopted
+- Advantages/loss: the tvg circuit trained runs use `piecewise_valid_entropic_centered_adaptive` (rho 0.5, invalid reward
+  0, TTD_REJECT_TRUNCATED=1; needs transitions[0].metrics["correctness"]); LR 4e-5 for Gemma and Qwen.
+- Trainer sequence length stays 22,528 (compiled buckets 18432/22528): train_max_seq=22528 drops longer datums from the
+  gradient only (log train/dropped_too_long); sampling stays at 28k. No new 28k forward-backward compile.
+- Trainable adapters must load the step-12 TRAINING state with optimizer (create_training_client_from_state_with_optimizer_async,
+  ensemble.py:1760), not the HF-PEFT tar. Verify the state exists (GCS) for each chosen seed first, incl. Inkling.
+- Train step: reuse do_train_step_and_get_sampling_client (train.py:1405); serve via the returned sampling client
+  through the trainer's own remote-only ingress (external_pool_updates), still inside a borrowing phase.
+- Keep the TrajectoryGroup in FarmExpander (backends.py:121 discards it) + its builder; persist groups per job.
+- Inkling: groups stay in the vis1 shim keyed by job; POST /train {jobs} -> one step -> new sampler_path (train-ink).
+- A model updates only when it has >= 2 jobs (16 groups x 32 = one tvg batch); fewer carry to the next barrier
+  (still on-policy: that adapter did not change). Failed/refunded jobs retry after the barrier; shorter barrier timeout.
+- Checkpoint: update index + state_path + sampler_path atomically at each barrier; SAVE_EVERY=1.
+- Trainer = 1 v5p-16-shaped host per model (not ~5).
+- Clean control: the same code with updates skipped (one adapter, barrier, frozen).
+- Build order: (1) verify/load step-12 states on a v5p trainer; (2) keep+persist groups, offline prepare_minibatch on
+  one saved job; (3) per-model train hook + swap sampling client, smoke 1 job/1 update; (4) barrier, 2-job minimum,
+  version checkpoints; (5) Inkling /train; (6) frozen-barrier control.
+
+## Open questions for review
+- Off-policy-ness: groups are generated by the adapter version at dispatch; with the barrier every window is on-policy.
+- Small, uneven batches (a model may get 1 job = 8 groups in a window): is one optimizer step on 8 groups stable with
+  the tvg LR, or should the LR / number of steps scale with the batch size?
+- Does training on other models' states (most of Gemma's/Qwen's v1 work was on Inkling-written parents) hurt?
+
+## Corrections after the review (train-faster / trainer-side Fable review, 2026-11-27)
+- LR per model from the trained-run profiles: Gemma 4e-5, Qwen 1.5e-4 (supersedes "4e-5 for both"); spec
+  `models.<m>.learning_rate`.
+- Trainer per model: 1 host, seq_buckets 18432,22528, inference.routing=ingress, external_pool_updates=true; its own
+  ingress pushes the adapter to its leased farms after save_weights_for_sampler and serves sampling, ONLY inside a
+  sampling phase. save_weights_for_sampler ends the phase and waits for active == 0; begin answers 409 while updating.
+  A fresh trainer ingress has no committed adapter: save for the sampler once before the first sampling.
+- An adapter upload to the trainer's ingress would retire the trained adapter (max_loras == 1): never upload there.
+- Trainer API session timeout 1800 s: keep the Tinker session alive between updates.
+- Step-12 states with optimizer exist for all seeds (gs://sk7524-tinker-tpu-us-east5/ray-training/
+  tvg-circuit-{gemma,qwen35}-train-s{N}/checkpoints/model_<id>/000012.tar.gz); the exact state_path string the
+  training client takes is unconfirmed, so it is an opaque spec string.
+- Inkling shim /train reply: {update, sampler_path, state_path, n_groups, n_datums, n_dropped, seconds}, idempotent per
+  job_ids; a child dropped by grading infrastructure comes back as (None, None, None, "[dropped: ...]") = invalid.
+
+## Built (2026-11-27, branch worktree-momo-scheduler; CPU tests with fakes only)
+- Capture: `backends._rollout_parent` keeps the TrajectoryGroup + builder on `ParentResult.trajectory`
+  (`backends.TrainGroup`; pickled without the builder, logging tags kept for prepare_minibatch). The runner writes
+  `out_dir/groups/<job>.pkl` after the results check and BEFORE the commit (a write failure is a refunded job).
+- Barrier (`runner.py`, spec `train: {every_jobs, min_jobs, barrier_timeout_seconds, frozen}`): after every_jobs
+  DISPATCHED jobs (failed ones count) dispatch stops; all in-flight jobs finish; past barrier_timeout the rest are
+  cancelled + refunded; refunded budget is re-dispatched only after the barrier. Then each trainable model with
+  >= min_jobs committed jobs since its last update trains (models in parallel, `asyncio.gather`); others carry.
+  No update at the barrier that ends the budget. An update failure stops the run (successful updates of other
+  models are checkpointed; --resume retrains the failed model on the same jobs). Selector logic unchanged.
+- `backends.TrainableFarmExpander` (kind `farm_train`): ServiceClient(trainer_url) ->
+  create_training_client_from_state_with_optimizer_async(state_path) -> save_weights_and_get_sampling_client
+  ONCE (before the first phase); expand() samples with the current sampling client inside a phase on the trainer's
+  ingress (`IngressSession` no-upload mode: waits for a committed adapter, retries a refused first begin within
+  30 min, never uploads); train() ends the phase, runs `do_train_step_and_get_sampling_client` with a Config built
+  like ensemble.py (save_every=1, i_batch = 12 + update so update k saves checkpoint 12 + k), swaps the returned
+  sampling client, reads state/sampler paths from its checkpoints.jsonl (out_dir/train/<m>). The ServiceClient
+  lives for the run (the SDK's session heartbeat covers the 1800 s timeout). A window whose groups all have constant
+  reward skips the update (nothing to learn; the jobs are consumed).
+- Inkling (`HttpTinkerExpander`, `models.inkling.train_url`): /sample gets `job_id` ('<block>:<job>', from
+  `runner.JOB_ID`; a retried job is a new dispatch with a new id) and the newest sampler_path; train(job_ids) POSTs
+  /train {adapter, job_ids} and samples the returned sampler_path afterwards.
+- Checkpoint: `train[m] = {update, pending (committed job ids not yet trained on), updates (per update: model,
+  update, barrier, jobs, n_groups, n_datums / n_trajectories, dropped_too_long, seconds, state/sampler paths),
+  state (expander train_state: version, state_path, sampler_path)}`, `barriers`, `train_frozen`. Resume restores
+  the expanders (TPU: reload state_path with optimizer + save for sampler once; Inkling: sampler_path), checks the
+  pending jobs' group files exist, and starts a new window. Flipping `frozen` or dropping a trained model refuses.
+- Accounting: jobs.jsonl rows of trainable models carry `update` (the adapter version that sampled the job);
+  `updates.jsonl` one row per update (kept out of jobs.jsonl so the resume trim by jobs_done stays exact);
+  summary.json `barriers`, `updates`, `train_frozen`. Budget stays graded programs.
+- Control: `train.frozen: true` or `--frozen-control` = the same barriers and sampling path, every update skipped
+  (no groups written).
+
+### Deviations / not done
+- TPU `n_datums` is not exposed by do_train_step_and_get_sampling_client; the update row has n_trajectories,
+  n_groups, n_live_groups, dropped_too_long, dropped_oov and the numeric train metrics instead.
+- Untested against hardware: the real training client (state_path format, @scope outside the train loop,
+  save_checkpoint_async naming in a fresh model id), the trainer ingress /status shape assumed equal to the frozen
+  ingress's (`committed` / `committed_adapters`, `borrowing.phase`), and the pickled TrajectoryGroup size (likely
+  tens of MB per job; ~78 files per block).
+- farm_train models still need a `client_env` (rollout settings + the process-wide grading routing); with no frozen
+  ingress runners, it must come from the trainer run's client env or a hand-written one.
