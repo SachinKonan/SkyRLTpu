@@ -1,17 +1,17 @@
 # MOMO runner (arm E) — design note
 
-Method (proposal v6, rq4-local/rebut/analysis/design_forest/main_v6.tex §MOMO): merge a block's 9 step-12 trees into
-one PUCT pool; asynchronous jobs of 8 parents x 32 children; parents by PUCT with virtual loss (pending jobs count as
-visits, pending cap per state, at most one parent per lineage within a job); adapter by hierarchical Thompson sampling
-(own-model / other-model parent records, prior = the model's pooled record, strength K); budget = 39 steps x 512
-programs per block, charged at dispatch, failed jobs refunded.
+Method (proposal v8, rq4-local/rebut/analysis/design_forest/main_v8.tex §MOMO): merge a block's 9 step-12 trees into
+one PUCT pool; asynchronous jobs of 8 parents x 32 children; parents by the sampler's PUCT score (deterministic, no
+virtual loss), at most `pending_cap` (2) in-flight jobs per state, at most one parent per lineage within a job; model by
+Thompson sampling over a model x writer table with a home prior (select.TableSelector), adapters round-robin within the
+model; budget = 39 steps x 512 programs per block, charged at dispatch, failed jobs refunded.
 
 ## Map to existing code (deployed tvg snapshot: rq4-local/tvg/momo/src-snapshot/pkg)
 
 | MOMO step | reused | new |
 |---|---|---|
 | load trees | snapshot format of `ttt_discover.tinker_utils.sampler.PUCTSampler._save` (states, initial_states, puct_n, puct_m, puct_T) | `pool.Pool.from_trees`: union of states, n summed, m max, T summed; writer = `state.origin` (set by the ensemble's member_tag: 'gemma' / 'qwen' / 'muse'), else the tree owner |
-| select parents | PUCTSampler.sample_states score, rank prior, scale, elite slot, full-lineage blocking — reimplemented line for line on dicts | virtual loss (`n + pending`, `T + pending total`), pending cap, `reserve` / `release` |
+| select parents | PUCTSampler.sample_states score, rank prior, scale, elite slot, full-lineage blocking — reimplemented line for line on dicts | per-state job cap (`pending_cap`, 2 in the block specs; no virtual loss in the score since 2026-11-26), `reserve` / `release` |
 | choose model + adapter | — | `select.TableSelector`: Thompson over (model, writer) cells, home prior p_m / rho·p_m (strength 20 / 8), one draw per writer, adapters round-robin; `rule: uniform` = control arm |
 | sample | `ttt_discover.rl.ensemble.DirectBaseSamplingClient` (remote-only ingress `/v1/completions`, thinking budget audit); the sampling phase of `borrowing_phase.sampling_phase` (begin / heartbeat / end), as `borrowing_phase.install` wraps every frozen-client sampling step | `ingress.IngressSession` (one refcounted phase per adapter ingress), `backends.FarmExpander` |
 | rollout + parse + grade | `ttt_discover.rl.train.do_group_rollout_and_filter_constant_reward` (per-model two-phase completers: Gemma / Muse / Qwen), `SingleProblemDataset._make_env_group_builder`, env.step (answer-only code parsing via TTD_ANSWER_ONLY_CODE / TTD_ANSWER_MODEL_FAMILY, grading transport incl. open grading), `state_from_dict` | `backends.CaptureSampler` (env writes children to it instead of a PUCT sampler); `backends.gather_or_cancel` (a job's 8 groups; one failure cancels the rest) |

@@ -134,11 +134,24 @@ def test_pending_cap_and_lineage(pool_sources):
         assert not checks.get('lineage_violation')
 
 
-def test_virtual_loss_spreads_parents(pool_sources):
+def test_job_cap_spreads_parents(pool_sources):
     pool = Pool.from_trees(pool_sources, pending_cap=1)
     a = pool.select(8); pool.reserve([p['id'] for p in a])
     b = pool.select(8)
     assert not ({p['id'] for p in a} & {p['id'] for p in b})
+
+
+def test_cap_two_takes_a_batch_twice_then_moves_on(pool_sources):
+    # No virtual loss (2026-11-26): a held state scores as if free, so with cap 2 the next job takes the same batch,
+    # and the one after that the next states.
+    pool = Pool.from_trees(pool_sources, pending_cap=2)
+    before = [round(sc, 12) for sc, _, _ in pool.scores()]
+    a = pool.select(8); pool.reserve([p['id'] for p in a])
+    assert [round(sc, 12) for sc, _, _ in pool.scores()] == before          # holding a state does not change scores
+    b = pool.select(8); pool.reserve([p['id'] for p in b])
+    c = pool.select(8)
+    assert [p['id'] for p in b] == [p['id'] for p in a]
+    assert not ({p['id'] for p in c} & {p['id'] for p in a})
 
 
 def test_home_prior_then_evidence_moves_the_choice():

@@ -1,6 +1,6 @@
 """MOMO: several models' frozen adapters searching one merged PUCT pool, asynchronously.
 
-pool.py    merged pool of the block's step-12 trees; PUCT with virtual loss; commit; snapshot save/load
+pool.py    merged pool of the block's step-12 trees; PUCT with a per-state job cap; commit; snapshot save/load
 select.py  hierarchical Thompson sampling over adapters (own-model vs other-model parent records)
 runner.py  async scheduler: parents -> adapter -> per-model queue -> expand -> commit; budget, refunds, checkpoints
 backends.py the Expander interface (generate + grade one job) and the farm / Tinker backends

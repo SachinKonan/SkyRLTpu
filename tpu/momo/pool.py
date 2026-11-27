@@ -1,12 +1,13 @@
-"""One PUCT pool built from a block's step-12 trees, with virtual loss for asynchronous jobs.
+"""One PUCT pool built from a block's step-12 trees, with a per-state job cap for asynchronous jobs.
 
 The selection rule and the update rule follow ttt_discover.tinker_utils.sampler.PUCTSampler (the sampler the tvg runs
 use) exactly, with three changes for MOMO:
 
 * the pool is the union of several trees (snapshot files puct_sampler_step_NNNNNN.json); visit counts n, best-reachable
   values m and the total T are merged (T = sum), so each state keeps its history;
-* virtual loss: a state with jobs in flight counts those jobs as visits in the exploration bonus
-  (n_eff = n + pending, T_eff = T + total pending), and a state at the pending cap is not selectable;
+* job cap: a state held by `pending_cap` in-flight jobs is not selectable; the PUCT score itself is the sampler's
+  (no virtual loss: held states score as if free, user decision 2026-11-26), so with cap 2 a strong batch is usually
+  taken by two jobs in a row, each with its own model draw;
 * each state carries its writer model (state['origin'], else the source tree's owner) and source tree.
 
 States are kept as plain dicts (the snapshot format), so this module has no dependency on ttt_discover. Values are
@@ -123,12 +124,12 @@ class Pool:
         ranks = np.argsort(np.argsort(-vals))
         P = (len(vals) - ranks).astype(np.float64)
         P /= P.sum()
-        sqrtT = math.sqrt(1.0 + self.T + sum(self.pending.values()))
+        sqrtT = math.sqrt(1.0 + self.T)                  # the sampler's score: no virtual loss (held states are capped)
         out = []
         for i, s in enumerate(cand):
             n = self.n.get(s['id'], 0)
             Q = self.m.get(s['id'], vals[i]) if n > 0 else vals[i]
-            bonus = self.puct_c * scale * P[i] * sqrtT / (1.0 + n + self.pending.get(s['id'], 0))
+            bonus = self.puct_c * scale * P[i] * sqrtT / (1.0 + n)
             out.append((Q + bonus, vals[i], s))
         out.sort(key=lambda x: (x[0], x[1]), reverse=True)
         return out

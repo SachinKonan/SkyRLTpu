@@ -1,7 +1,7 @@
 """Asynchronous MOMO scheduler.
 
 dispatch (whenever outstanding work < max_outstanding and budget is left):
-    parents = pool.select(k)            # PUCT + virtual loss + lineage blocking, done at dispatch
+    parents = pool.select(k)            # PUCT (sampler score) + per-state job cap + lineage blocking, at dispatch
     adapter = selector(parent writers)  # Thompson over the model x writer table, then the model's next adapter
     reserve parents; charge budget (len(parents) x children programs); put the job on adapter.model's queue
     dispatch pauses while any model has max_waiting_per_model jobs waiting (default 1): parents and model are
