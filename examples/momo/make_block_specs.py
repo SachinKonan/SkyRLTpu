@@ -23,6 +23,7 @@ INK = '/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling-runs'
 TRIPLES = {'B1': (1, 2, 5), 'B2': (3, 4, 5), 'B3': (2, 4, 5)}
 ERDOS_QWEN = {'B1': ('s3v2', 's6', 's10'), 'B2': ('s6', 'rl28ks1', 'rl28ks2'), 'B3': ('s3v2', 's10', 'rl28ks1')}
 EPS = {'circuit': 1e-3, 'erdos': 1e-9}          # re-grade noise floor on the value scale
+INK_SLOTS = 4                                    # Inkling jobs in flight per block (--ink-slots; the shim is shared)
 SHIM = {'circuit': 'http://127.0.0.1:8791', 'erdos': 'http://127.0.0.1:8790'}
 # Inkling-2-Mini step-12 sampler checkpoints + the Tinker key NAME each lives under (train-ink, 2026-11-26).
 INKLING = {
@@ -78,8 +79,10 @@ def local_tree(problem, ftag, seed):
     return f[0] if f else f'MISSING:erdos-{ftag}-{seed}'
 
 
-def ingress_run(problem, ftag, seed):
-    name = f'momo-ing-{problem}-{ftag}-{seed}'
+def ingress_run(problem, ftag, seed, block):
+    """One ingress per (block, adapter): an ingress serves one sampling phase at a time and blocks share seeds, so
+    parallel blocks cannot share ingresses. B1 keeps the original names (no suffix)."""
+    name = f'momo-ing-{problem}-{ftag}-{seed}' + ('' if block == 'B1' else f'-{block.lower()}')
     return f'{R}/runs/{name}/runs/{name}'
 
 
@@ -98,14 +101,14 @@ def spec(problem, block, priors, jobs, local, tag='', smoke=False):
     for w in dict.fromkeys(m for m, _, _ in farm):
         members = [(ftag, seed) for m, ftag, seed in farm if m == w]
         ftag, seed = next((f, s) for f, s in members if s != 's10')       # client env from a non-s10 ingress
-        mc = {'kind': 'farm', 'slots': 4, 'client_env': f'{ingress_run(problem, ftag, seed)}/ingress-client-env.json'}
+        mc = {'kind': 'farm', 'slots': 4, 'client_env': f'{ingress_run(problem, ftag, seed, block)}/ingress-client-env.json'}
         if problem == 'erdos':
             mc['overrides'] = {'eval_timeout': 1100}
         models[w] = mc
-    models['inkling'] = {'kind': 'tinker', 'slots': 4, 'shim_url': SHIM[problem]}
+    models['inkling'] = {'kind': 'tinker', 'slots': INK_SLOTS, 'shim_url': SHIM[problem]}
     adapters = [{'name': f'{problem}-{ftag}-{seed}-a12', 'model': w,
                  'tar': local_tar(problem, ftag, seed) if local else f'{R}/adapters/{tar_name(problem, ftag, seed)}',
-                 'ingress_ready': f'{ingress_run(problem, ftag, seed)}/ingress-ready.json'} for w, ftag, seed in farm]
+                 'ingress_ready': f'{ingress_run(problem, ftag, seed, block)}/ingress-ready.json'} for w, ftag, seed in farm]
     for s in TRIPLES[block]:
         key, path = INKLING[(problem, s)]
         adapters.append({'name': f'{problem}-inkling-s{s}-a12', 'model': 'inkling', 'sampler_path': path, 'key_name': key})
@@ -132,8 +135,11 @@ def main():
     ap.add_argument('priors')
     ap.add_argument('--local', action='store_true')
     ap.add_argument('--smoke-jobs', type=int, default=6)
+    ap.add_argument('--ink-slots', type=int, default=4, help='Inkling jobs in flight per block (shared shim)')
     ap.add_argument('--only', default='', help="e.g. 'erdos B1' (default: every block whose priors are complete)")
     a = ap.parse_args()
+    global INK_SLOTS
+    INK_SLOTS = a.ink_slots
     priors = json.loads(Path(a.priors).read_text())
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
