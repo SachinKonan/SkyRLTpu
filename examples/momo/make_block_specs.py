@@ -86,8 +86,11 @@ def ingress_run(problem, ftag, seed, block):
     return f'{R}/runs/{name}/runs/{name}'
 
 
+OPT = {'k_own': 20, 'k_off': 8, 'context': {}, 'version': ''}   # set from the command line in main()
+
+
 def spec(problem, block, priors, jobs, local, tag='', smoke=False):
-    name = f'{problem}-{block.lower()}{tag}'
+    name = f'{problem}-{block.lower()}{OPT["version"]}{tag}'
     farm = farm_members(problem, block)
     trees = [{'tree_id': f'{problem}-{ftag}-{seed}', 'owner': w,
               'path': local_tree(problem, ftag, seed) if local else f'{R}/momo/trees/{problem}-{ftag}-{seed}-t12.json'}
@@ -104,6 +107,8 @@ def spec(problem, block, priors, jobs, local, tag='', smoke=False):
         mc = {'kind': 'farm', 'slots': 4, 'client_env': f'{ingress_run(problem, ftag, seed, block)}/ingress-client-env.json'}
         if problem == 'erdos':
             mc['overrides'] = {'eval_timeout': 1100}
+        if OPT['context'].get(w):          # v2: larger context for this model (phase-1 budget unchanged)
+            mc.setdefault('overrides', {})['context_window'] = OPT['context'][w]
         models[w] = mc
     models['inkling'] = {'kind': 'tinker', 'slots': INK_SLOTS, 'shim_url': SHIM[problem]}
     adapters = [{'name': f'{problem}-{ftag}-{seed}-a12', 'model': w,
@@ -122,8 +127,9 @@ def spec(problem, block, priors, jobs, local, tag='', smoke=False):
         # smoke: uniform model choice, seed 10 = exactly 2 of the 6 jobs per model (plumbing test of every path)
         'pending_cap': 2, 'seed': 10 if smoke else 0, 'eps': EPS[problem],   # user 2026-11-26: up to 2 jobs per state
         'selection': {'rule': 'uniform' if smoke else 'table', 'home_prior': {m: v['rate'] for m, v in hp.items()},
-                      'rho': 0.5, 'k_own': 20, 'k_off': 8},
-        'max_outstanding': sum(mc['slots'] for mc in models.values()) + 1,   # every worker busy + one waiting 'max_waiting_per_model': 1, 'checkpoint_every': 2 if jobs < 10 else 4,
+                      'rho': 0.5, 'k_own': OPT['k_own'], 'k_off': OPT['k_off']},
+        'max_outstanding': sum(mc['slots'] for mc in models.values()) + 1,   # every worker busy + one waiting
+        'max_waiting_per_model': 1, 'checkpoint_every': 2 if jobs < 10 else 4,
         'max_failures': 50, 'grading_model': 'gemma' if problem == 'circuit' else 'qwen',
         'trees': trees, 'models': models, 'adapters': adapters,
     }
@@ -137,9 +143,15 @@ def main():
     ap.add_argument('--smoke-jobs', type=int, default=6)
     ap.add_argument('--ink-slots', type=int, default=4, help='Inkling jobs in flight per block (shared shim)')
     ap.add_argument('--only', default='', help="e.g. 'erdos B1' (default: every block whose priors are complete)")
+    ap.add_argument('--version', default='', help="name suffix for a new run of the blocks, e.g. '-v2'")
+    ap.add_argument('--k-own', type=float, default=20.0)
+    ap.add_argument('--k-off', type=float, default=8.0)
+    ap.add_argument('--context', default='', help="per-model context override, e.g. 'gemma=28672,qwen=28672'")
     a = ap.parse_args()
     global INK_SLOTS
     INK_SLOTS = a.ink_slots
+    OPT.update(k_own=a.k_own, k_off=a.k_off, version=a.version,
+               context={k: int(v) for k, v in (x.split('=') for x in a.context.split(',') if x)})
     priors = json.loads(Path(a.priors).read_text())
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
