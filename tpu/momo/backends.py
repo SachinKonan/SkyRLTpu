@@ -104,7 +104,7 @@ class _Tags:
 @dataclass
 class TrainGroup:
     """One parent's rollout group as the trainer needs it: the TrajectoryGroup returned by
-    do_group_rollout_and_filter_constant_reward and its EnvGroupBuilder. Pickled per job (runner.save_groups)
+    do_group_rollout_and_filter_constant_reward and its EnvGroupBuilder. Pickled per streamed group (TrainableFarmExpander, for resume)
     WITHOUT the builder (it holds the renderer, tokenizer and capture sampler); after a reload `env_group_builder()`
     returns a stand-in with the same logging tags, the only thing prepare_minibatch reads from builders."""
     group: object
@@ -261,18 +261,26 @@ class TrainableFarmExpander(FarmExpander):
     `settings.state_path`, a current sampling client, and a borrowing phase on the trainer's ingress in no-upload
     mode (the trainer commits the adapter; ingress.IngressSession).
 
-    expand(): sample with the CURRENT sampling client (tinker SamplingClient of the trainer) inside the phase.
-    train(groups): end the phase (save_weights_for_sampler ends it and waits for active == 0 anyway; begin is
-    refused while updating), ttt_discover's do_train_step_and_get_sampling_client (prepare_minibatch: advantages,
-    TTD_REJECT_TRUNCATED, train_max_seq drop; forward_backward + optim_step; save state + sampler, save_every=1),
-    swap in the returned sampling client; the next job opens a new phase. First use (or resume): load the state,
-    then save_weights_and_get_sampling_client ONCE so a fresh trainer ingress has a committed adapter.
+    Version v = updates applied. expand() samples the CURRENT sampling client and records v for the job; each parent's
+    group, as soon as it is graded, is STREAMED to the trainer (prepare_minibatch on that group alone, then
+    forward_backward; gradients accumulate engine-side), exactly as the tvg ensemble's v2 dataflow does: constant-
+    reward groups are skipped (no gradient), advantages are centered within the group, so the summed per-group fbs
+    equal one whole-batch fb. A group is streamed only while its job's version is the current one and no update has
+    cut the version; each streamed group is first pickled to <log_path>/stream/v<version>/ so a resume rebuilds the
+    accumulated gradient exactly (re-streams the files of the current version on the new training client).
+    train(job_ids, hooks): cut (no more streaming of v) -> optim_step after the queued fbs -> hooks.before_publish()
+    (the runner cancels this model's in-flight jobs, so the trainer's ingress is idle) -> save state + sampler
+    (commits v+1 to the farms) -> swap the sampling client -> hooks.after_publish() (queued jobs start on v+1) ->
+    wait for the trainer DB writeback (GCS) -> metrics. First use (or resume): load the state, save for the sampler
+    ONCE so a fresh trainer ingress has a committed adapter, then re-stream the persisted groups of the version.
     The tinker ServiceClient (and its session heartbeat) is kept for the whole run: the trainer unloads a model
     whose session is silent for 1800 s."""
     trainable = True
 
     def __init__(self, spec: ModelSpec, settings: TrainSettings, adapter_name: str, *, phase_namespace: str = 'momo',
                  linger: float = 120.0):
+        if float(settings.kl_penalty_coef or 0) != 0:
+            raise ValueError('streamed MOMO-train needs kl_penalty_coef 0 (a KL pass needs the whole batch)')
         super().__init__(spec, {adapter_name: settings.ingress_url or settings.trainer_url},
                          phase_namespace=phase_namespace, linger=linger)
         self.settings = settings
@@ -281,8 +289,15 @@ class TrainableFarmExpander(FarmExpander):
         self.sampler_path: str | None = None
         self.version = 0                 # updates applied
         self.service = self.training = self.sampling = None
-        self.train_cfg = None
-        self._lock = asyncio.Lock()
+        self._lock = asyncio.Lock()      # orders fb enqueues against the optim_step
+        self._opened = None              # asyncio.Task: open + first sampler save + re-stream (once)
+        self._versions: dict[str, int] = {}   # job ext -> version that sampled it
+        self._reset_stream()
+
+    def _reset_stream(self):
+        self.cut = False                 # True from train() start until the swap: v's groups are no longer streamed
+        self._futs: list = []            # fb futures of the current version
+        self.stream_stats = dict(groups=0, datums=0, constant=0, stale=0, too_long=0, errors=0, files=0)
 
     # ------------------------------------------------------------------ trainer calls (overridden by tests)
     async def _open_training_client(self, state_path: str):
@@ -295,46 +310,42 @@ class TrainableFarmExpander(FarmExpander):
         from ttt_discover.rl.train import _sampling_retry_config
         return await self.training.save_weights_and_get_sampling_client_async(retry_config=_sampling_retry_config())
 
-    def _config(self):
-        from ttt_discover.rl.train import Config
-        from ttt_discover.tinker_utils.dataset_builder import DatasetConfig, get_single_problem_dataset_builder
-        s, m = self.settings, self.spec
-        os.makedirs(s.log_path, exist_ok=True)
-        dcfg = DatasetConfig(problem_type=m.problem_type, env_type=self._env_type, batch_size=1,
-                             model_name_for_tokenizer=m.model_name, renderer_name=m.renderer_name, group_size=1,
-                             num_cpus_per_task=m.num_cpus_per_task, eval_timeout=m.eval_timeout,
-                             eval_backend=m.eval_backend, log_path=s.log_path, member_tag=None)
-        return Config(env_type=self._env_type, problem_type=m.problem_type, learning_rate=s.learning_rate,
-                      dataset_builder=get_single_problem_dataset_builder(dcfg), model_name=m.model_name,
-                      lora_rank=s.lora_rank, temperature=m.temperature, kl_penalty_coef=s.kl_penalty_coef,
-                      log_path=s.log_path, save_every=1, loss_fn=s.loss_fn, adv_estimator=s.adv_estimator,
-                      adv_estimator_beta=s.adv_estimator_beta, remove_constant_reward_groups=False,
-                      phase1_max_tokens=m.phase1_max_tokens, context_window=m.context_window,
-                      train_max_seq=s.train_max_seq, tinker_base_url=s.trainer_url)
-
-    async def _train_step(self, i_batch: int, groups: list):
-        """(new sampling client, metrics, checkpoint row {state_path, sampler_path}) after one RL step."""
-        from ttt_discover.rl.train import do_train_step_and_get_sampling_client
-        from ttt_discover.tinker_utils.misc_utils import get_last_checkpoint, get_tokenizer
-        if self.train_cfg is None:
-            self.train_cfg = self._config()
-        sampling, metrics = await do_train_step_and_get_sampling_client(
-            self.train_cfg, i_batch, self.training, self.service, get_tokenizer(self.spec.model_name),
-            [g.env_group_builder() for g in groups], [g.group for g in groups])
-        return sampling, metrics, get_last_checkpoint(self.settings.log_path) or {}
-
-    async def _count_datums(self, groups: list) -> tuple[int, dict]:
-        """The datums prepare_minibatch would train on (advantages, TTD_REJECT_TRUNCATED, train_max_seq and OOV
-        drops), without the KL pass. 0 -> the update is skipped instead of sending an empty forward_backward."""
+    async def _prepare(self, tg) -> tuple[list, dict]:
+        """One group's training datums (the tvg recipe: advantages, TTD_REJECT_TRUNCATED, train_max_seq / OOV drops),
+        in a worker thread with its own loop (CPU work; no Tinker call with KL 0), so sampling coroutines keep going."""
         from ttt_discover.rl.train import prepare_minibatch
         from ttt_discover.tinker_utils.misc_utils import get_tokenizer
         s = self.settings
-        data, metrics = await prepare_minibatch(
-            [g.env_group_builder() for g in groups], [g.group for g in groups], get_tokenizer(self.spec.model_name),
-            self.service, model_name=self.spec.model_name, kl_penalty_coef=0.0, log_path=None, train_step=None,
-            adv_estimator=s.adv_estimator, adv_estimator_beta=s.adv_estimator_beta, train_max_seq=s.train_max_seq,
-            context_window=self.spec.context_window)
-        return len(data), metrics
+
+        def run():
+            return asyncio.run(prepare_minibatch(
+                [tg.env_group_builder()], [tg.group], get_tokenizer(self.spec.model_name), self.service,
+                model_name=self.spec.model_name, kl_penalty_coef=0.0, log_path=None,
+                train_step=s.start_step + self.version, adv_estimator=s.adv_estimator,
+                adv_estimator_beta=s.adv_estimator_beta, train_max_seq=s.train_max_seq,
+                context_window=self.spec.context_window))
+        return await asyncio.to_thread(run)
+
+    async def _enqueue_fb(self, data):
+        from ttt_discover.rl.train import enqueue_forward_backward
+        return await enqueue_forward_backward(self.training, data, self.settings.loss_fn)
+
+    async def _optim(self, futs) -> None:
+        """optim_step after every queued fb (enqueue first: the server advances its queue on retrieve)."""
+        from ttt_discover.rl.train import consume_forward_backward, consume_optim_step, enqueue_optim_step
+        optim = await enqueue_optim_step(self.training, self.settings.learning_rate)
+        for f in futs:
+            await consume_forward_backward(f)
+        await consume_optim_step(optim)
+
+    async def _save(self, step: int):
+        """(sampling client on the new weights, {state_path, sampler_path}): save state + sampler as checkpoint
+        `step`; saving for the sampler commits the adapter on the trainer's ingress."""
+        from ttt_discover.rl.train import save_checkpoint_and_get_sampling_client
+        from ttt_discover.tinker_utils.misc_utils import get_last_checkpoint
+        os.makedirs(self.settings.log_path, exist_ok=True)
+        sampling, _ = await save_checkpoint_and_get_sampling_client(self.training, step, self.settings.log_path, 1)
+        return sampling, get_last_checkpoint(self.settings.log_path) or {}
 
     async def _backup_generation(self) -> str | None:
         """GCS generation of settings.backup_db (changes on every upload); None if it cannot be read."""
@@ -382,6 +393,72 @@ class TrainableFarmExpander(FarmExpander):
                 return dict(writeback_seconds=round(_time.monotonic() - t0, 1), writeback_timeout=True)
             await asyncio.sleep(s.writeback_poll)
 
+    # ------------------------------------------------------------------ streaming
+    def _stream_dir(self, version: int) -> str:
+        return os.path.join(self.settings.log_path, 'stream', f'v{version:04d}')
+
+    async def _stream(self, version: int, ext: str, index: int, tg) -> None:
+        st = self.stream_stats
+        if version != self.version or self.cut:
+            st['stale'] += 1
+            return
+        rewards = tg.group.get_total_rewards()
+        if len(set(rewards)) <= 1:
+            st['constant'] += 1                  # zero advantage everywhere: no gradient (tvg skips its fb too)
+            return
+        try:
+            data, metrics = await self._prepare(tg)
+        except ValueError as exc:                # the estimator refused this group: deterministic, skip it
+            logger.warning('%s: group %s_%d not trainable: %s', self.adapter_name, ext, index, exc)
+            st['errors'] += 1
+            return
+        st['too_long'] += int(metrics.get('train/dropped_too_long', 0) or 0)
+        if not data:
+            return
+        async with self._lock:
+            if version != self.version or self.cut:
+                st['stale'] += 1
+                return
+            path = os.path.join(self._stream_dir(version), f'{ext.replace(":", "_")}_{index:02d}.pkl')
+            await asyncio.to_thread(_save_pickle, path, tg)
+            self._futs.append(await self._enqueue_fb(data))
+            st['groups'] += 1
+            st['datums'] += len(data)
+            st['files'] += 1
+
+    async def _restream(self) -> None:
+        """Resume: the accumulated gradient of the current version = its persisted groups, streamed again."""
+        d = self._stream_dir(self.version)
+        files = sorted(os.listdir(d)) if os.path.isdir(d) else []
+        for name in files:
+            tg = await asyncio.to_thread(_load_pickle, os.path.join(d, name))
+            data, _ = await self._prepare(tg)
+            if data:
+                self._futs.append(await self._enqueue_fb(data))
+                self.stream_stats['groups'] += 1
+                self.stream_stats['datums'] += len(data)
+        if files:
+            logger.info('%s: re-streamed %d persisted groups of version %d', self.adapter_name, len(files),
+                        self.version)
+
+    async def _ensure_open(self):
+        if self._opened is None:
+            self._opened = asyncio.ensure_future(self._open())
+        try:
+            await asyncio.shield(self._opened)
+        except Exception:
+            self._opened = None              # a failed open is retried by the next caller
+            raise
+
+    async def _open(self):
+        if self.training is None:            # a failed first sampler save reuses this client on the next try
+            self.service, self.training = await self._open_training_client(self.state_path)
+        self.sampling = await self._sampler_for_current_weights()
+        logger.info('%s: training client from %s (version %d), sampler saved', self.adapter_name, self.state_path,
+                    self.version)
+        async with self._lock:
+            await self._restream()
+
     # ------------------------------------------------------------------ MOMO
     def session(self, adapter, children):
         if adapter.name not in self.sessions:
@@ -391,73 +468,93 @@ class TrainableFarmExpander(FarmExpander):
                 expected_n=children, linger=self.linger)
         return self.sessions[adapter.name]
 
-    async def _current_sampler(self):
-        async with self._lock:
-            if self.training is None:          # a failed first sampler save reuses this client on the next try
-                self.service, self.training = await self._open_training_client(self.state_path)
-            if self.sampling is None:
-                self.sampling = await self._sampler_for_current_weights()
-                logger.info('%s: training client from %s (update %d), sampler saved', self.adapter_name,
-                            self.state_path, self.version)
-            return self.sampling
+    def job_version(self, ext):
+        return self._versions.pop(ext, None)
 
     async def expand(self, adapter, parents, children):
+        from .runner import JOB_ID
         if adapter.name != self.adapter_name:
             raise ValueError(f'trainable expander for {self.adapter_name} got adapter {adapter.name}')
         self.prepare()
-        client = await self._current_sampler()          # before the phase: begin needs a committed adapter
-        async with self.session(adapter, children).job():
-            return await gather_or_cancel([
-                _rollout_parent(self.spec, self._env_type, client, p, children, self.settings.start_step + self.version)
-                for p in parents])
+        await self._ensure_open()                  # before the phase: begin needs a committed adapter
+        ext = JOB_ID.get() or ''
+        version, client = self.version, self.sampling
+        self._versions[ext] = version
 
-    async def train(self, job_ids, groups):
+        async def one(i, p):
+            res = await _rollout_parent(self.spec, self._env_type, client, p, children,
+                                        self.settings.start_step + version)
+            if res.trajectory is not None:
+                await self._stream(version, ext, i, res.trajectory)
+            return res
+        async with self.session(adapter, children).job():
+            return await gather_or_cancel([one(i, p) for i, p in enumerate(parents)])
+
+    async def train(self, job_ids, hooks):
         import time as _time
         self.prepare()
-        await self._current_sampler()
-        # No phase while the weights change: save_weights_for_sampler ends it anyway and begin is refused (409)
-        # while the trainer updates; the next job opens a new phase on the new adapter.
-        await asyncio.gather(*(s.aclose() for s in self.sessions.values()), return_exceptions=True)
+        await self._ensure_open()
         t0 = _time.monotonic()
-        n_traj = sum(len(getattr(g.group, 'trajectories_G', ()) or ()) for g in groups)
-        # Only groups with a reward spread are trained, as in the tvg runs (EnsembleConfig.remove_constant_reward_groups
-        # = True): constant groups have zero centered advantage, cost forward_backward time and dilute the mean loss.
-        live = [g for g in groups if len(set(g.group.get_total_rewards())) > 1] if groups and \
-            hasattr(groups[0].group, 'get_total_rewards') else groups
-        if not live:
-            return dict(skipped='no group with a reward spread', n_groups=len(groups), n_trajectories=n_traj)
-        try:
-            n_datums, _ = await self._count_datums(live)
-        except ValueError as exc:      # deterministic estimator failure on these groups: retrying cannot help
-            logger.warning('%s: advantage estimator refused the batch: %s', self.adapter_name, exc)
-            return dict(skipped=f'estimator: {exc}'[:300], n_groups=len(groups), n_trajectories=n_traj)
-        if not n_datums:
-            return dict(skipped='no datum left (truncation / train_max_seq / constant groups)', n_groups=len(groups),
-                        n_trajectories=n_traj, n_datums=0)
-        i_batch = self.settings.start_step + self.version
-        sampling, metrics, ckpt = await self._train_step(i_batch, live)
+        async with self._lock:
+            self.cut = True
+            futs = list(self._futs)
+        if not futs:
+            stats = dict(self.stream_stats)
+            self._reset_stream()
+            return dict(skipped='no streamed datum (constant / dropped groups)', n_jobs=len(job_ids), **_pre(stats))
+        await self._optim(futs)
+        t_optim = _time.monotonic()
+        await hooks.before_publish()             # this model's in-flight jobs cancelled: the ingress is idle
+        t_cancel = _time.monotonic()
+        step = self.settings.start_step + self.version + 1
+        sampling, ckpt = await self._save(step)
         if not ckpt.get('state_path'):
             raise RuntimeError(f'{self.adapter_name}: update saved no state (checkpoints.jsonl in '
                                f'{self.settings.log_path})')
         self.sampling = sampling
         self.version += 1
         self.state_path, self.sampler_path = ckpt['state_path'], ckpt.get('sampler_path')
-        num = {k: float(v) for k, v in (metrics or {}).items() if isinstance(v, (int, float))}
-        wb = await self._wait_for_writeback()     # before MOMO's checkpoint names this state
-        return dict(**wb, n_groups=len(groups), n_live_groups=len(live), n_trajectories=n_traj, n_datums=n_datums,
-                    dropped_too_long=num.get('train/dropped_too_long', 0.0), dropped_oov=num.get('train/dropped_oov', 0.0),
-                    seconds=round(_time.monotonic() - t0, 1), version=self.version, step=i_batch + 1,
-                    state_path=self.state_path, sampler_path=self.sampler_path, metrics=num)
+        stats = dict(self.stream_stats)          # incl. groups graded during the update (stale: not streamed)
+        self._reset_stream()
+        t_pub = _time.monotonic()
+        await hooks.after_publish()              # queued jobs start on the new version
+        wb = await self._wait_for_writeback()    # before MOMO's checkpoint names this state
+        return dict(**wb, n_jobs=len(job_ids), **_pre(stats), version=self.version, step=step,
+                    optim_seconds=round(t_optim - t0, 1), cancel_seconds=round(t_cancel - t_optim, 1),
+                    save_seconds=round(t_pub - t_cancel, 1), publish_seconds=round(t_pub - t0, 1),
+                    state_path=self.state_path, sampler_path=self.sampler_path)
 
     def train_state(self):
         return dict(version=self.version, state_path=self.state_path, sampler_path=self.sampler_path)
 
     def restore_train_state(self, state):
-        """Resume: the next use loads `state_path` with its optimizer and saves it for the sampler once."""
+        """Resume: the next use loads `state_path` with its optimizer, saves it for the sampler once and re-streams
+        the persisted groups of this version."""
         self.version = int(state.get('version', 0))
         self.state_path = state.get('state_path') or self.settings.state_path
         self.sampler_path = state.get('sampler_path')
         self.service = self.training = self.sampling = None
+        self._opened = None
+        self._reset_stream()
+
+
+def _pre(stats: dict) -> dict:
+    return {f'stream_{k}': v for k, v in stats.items()} | dict(n_groups=stats['groups'], n_datums=stats['datums'])
+
+
+def _save_pickle(path: str, obj) -> None:
+    import pickle
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f'{path}.tmp'
+    with open(tmp, 'wb') as f:
+        pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, path)
+
+
+def _load_pickle(path: str):
+    import pickle
+    with open(path, 'rb') as f:
+        return pickle.load(f)
 
 
 class TinkerExpander(Expander):
@@ -490,13 +587,14 @@ class HttpTinkerExpander(Expander):
     job_id = runner.JOB_ID ('<block>:<job>'; a retried job is a new dispatch with a new id): the shim keeps each
     job's rollout groups under it.
 
-    MOMO-train (train_url set, one trainable adapter): /sample always sends the NEWEST sampler_path (the adapter's
-    step-12 sampler until the first update) and the job_id (only then: v1/v2 payloads are unchanged); train(job_ids)
-    POSTs {adapter, job_ids, base_sampler_path, expected_update} to train_url + '/train' and reads {update,
+    MOMO-train (train_url set, one trainable adapter): /sample sends the CURRENT sampler_path (the adapter's step-12
+    sampler until the first update; recorded per job with its version) and the job_id (only then: v1/v2 payloads are
+    unchanged); train(job_ids, hooks) POSTs {adapter, job_ids, base_sampler_path, expected_update} to train_url + '/train' and reads {update,
     sampler_path, state_path, n_groups, n_datums, n_dropped, seconds}. The shim is idempotent per job_ids, so a lost
     reply (transport error, 5xx, 429) is retried IN PLACE with the same job ids for up to train_retry_seconds; any
     other 4xx (409 guards, 404 unknown jobs, 400 bad body) is fatal. skipped: true or 0 groups = a skipped update
-    (sampler and version kept)."""
+    (sampler and version kept). /sample keeps running during /train (old version); when the reply arrives the new
+    sampler is ready: hooks.before_publish() (the runner cancels Inkling's in-flight jobs), swap, hooks.after_publish()."""
 
     def __init__(self, url: str, timeout: float = 3 * 3600.0 + 300, *, train_url: str | None = None,
                  train_adapter: str | None = None, train_ref: str | None = None, train_retry_seconds: float = 1800.0,
@@ -511,6 +609,10 @@ class HttpTinkerExpander(Expander):
         self.sampler_path: str | None = None       # newest trained sampler (None = the adapter's own ref)
         self.state_path: str | None = None
         self.version = 0
+        self._versions: dict[str, int] = {}
+
+    def job_version(self, ext):
+        return self._versions.pop(ext, None)
 
     async def expand(self, adapter, parents, children):
         # An async client, so a job timeout or SIGTERM cancels the call at once (closing the connection). The earlier
@@ -526,6 +628,7 @@ class HttpTinkerExpander(Expander):
                    'n': children}
         if self.trainable and JOB_ID.get():
             payload['job_id'] = JOB_ID.get()
+            self._versions[JOB_ID.get()] = self.version
         async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=30.0)) as http:
             r = await http.post(self.url, json=payload)
             r.raise_for_status()
@@ -537,7 +640,7 @@ class HttpTinkerExpander(Expander):
                                                    observation=c[3] or '') for c in kids])
                 for p, kids in zip(parents, rows)]
 
-    async def train(self, job_ids, groups):
+    async def train(self, job_ids, hooks):
         import httpx
         if not self.train_url:
             raise RuntimeError('inkling expander has no train_url')
@@ -568,9 +671,11 @@ class HttpTinkerExpander(Expander):
                         n_datums=out.get('n_datums'), shim_update=out.get('update'), version=self.version)
         if not out.get('sampler_path'):
             raise RuntimeError(f'inkling /train returned no sampler_path: {str(out)[:300]}')
+        await hooks.before_publish()             # Inkling's in-flight jobs (old version) cancelled
         self.sampler_path = out['sampler_path']
         self.state_path = out.get('state_path') or self.state_path
         self.version += 1
+        await hooks.after_publish()              # queued Inkling jobs start on the new sampler
         # the shim's n_dropped = constant-reward groups (no learning signal), not over-length sequences
         return dict(n_groups=out.get('n_groups'), n_datums=out.get('n_datums'), constant_reward_dropped=out.get('n_dropped'),
                     trainer_seconds=out.get('seconds'), shim_update=out.get('update'), version=self.version,

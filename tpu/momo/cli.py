@@ -33,9 +33,9 @@ Block spec (JSON; unknown keys are rejected):
       "ingress_ready": ".../runs/<ingress run>/ingress-ready.json"}       # or "ingress_url": "http://127.0.0.1:PORT"
      {"name": "mini-s1-a12", "model": "inkling", "sampler_path": "tinker://...", "key_name": "TAI"}
   ],
-  "train": {"every_jobs": 4, "min_jobs": 2,    # MOMO-train (optional; absent = frozen MOMO as above): barrier after
-            "barrier_timeout_seconds": 5400,   # every_jobs dispatched jobs, update models with >= min_jobs jobs
-            "frozen": false}                   # true (or --frozen-control): same barriers, updates skipped
+  "train": {"every_jobs": 4,                   # MOMO-train (optional; absent = frozen MOMO as above): each trainable
+            "frozen": false}                   # model updates after every_jobs of ITS OWN jobs (runner docstring);
+                                               # true (or --frozen-control): same schedule, updates skipped
 }
 MOMO-train model kinds (exactly one adapter each: {"name", "model"}, plus "sampler_path" + "key_name" for tinker):
   "gemma": {"kind": "farm_train", "slots": 4, "client_env": ".../client-env.json",   # rollout settings as for farm
@@ -116,7 +116,7 @@ ADAPTER_KEYS = {'farm': {'name', 'model', 'tar', 'ingress_ready', 'ingress_url'}
                 'tinker': {'name', 'model', 'sampler_path', 'key_name'},
                 'farm_train': {'name', 'model'}}
 FARM_KINDS = ('farm', 'farm_train')          # rollouts + grading in this process (client_env, ModelSpec)
-TRAIN_KEYS = {'every_jobs', 'min_jobs', 'barrier_timeout_seconds', 'frozen'}
+TRAIN_KEYS = {'every_jobs', 'frozen'}
 PROBLEM_ENV = {'circuit': 'science_placement', 'erdos': 'erdos_min_overlap'}
 
 # TTD_ENV -> (module, class): the same map as tpu/run_ttd_ensemble.py for the problems MOMO runs.
@@ -171,11 +171,8 @@ def _check_train(spec: dict) -> None:
         return
     t = spec['train']
     _check_keys(t, TRAIN_KEYS, {'every_jobs'}, 'train')
-    for k in ('every_jobs', 'min_jobs'):
-        if k in t and not _pos_int(t[k]):
-            raise SpecError(f'train.{k} must be a positive integer')
-    if 'barrier_timeout_seconds' in t:
-        _number(t['barrier_timeout_seconds'], 'train.barrier_timeout_seconds', positive=False)
+    if not _pos_int(t['every_jobs']):
+        raise SpecError('train.every_jobs must be a positive integer')
     if 'frozen' in t and not isinstance(t['frozen'], bool):
         raise SpecError('train.frozen must be true or false')
     for m in trainable:
@@ -346,7 +343,7 @@ def _trim_log(log_path: Path, keep: int) -> int:
 
 
 def _trim_updates(path: Path, rows: list[dict]) -> int:
-    """Rewrite updates.jsonl as the checkpoint's update rows (barrier order); rows the checkpoint does not hold
+    """Rewrite updates.jsonl as the checkpoint's update rows (in run order); rows the checkpoint does not hold
     (written after it, then the process died) go to updates.orphaned.jsonl. Returns rows moved."""
     canon = lambda r: json.dumps(r, sort_keys=True, default=str)
     keep = {canon(r) for r in rows}
@@ -356,7 +353,7 @@ def _trim_updates(path: Path, rows: list[dict]) -> int:
         with open(path.with_name('updates.orphaned.jsonl'), 'a') as f:
             f.writelines(line + '\n' for line in orphans)
     tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(''.join(json.dumps(r, default=str) + '\n' for r in sorted(rows, key=lambda r: (r['barrier'], r['model']))))
+    tmp.write_text(''.join(json.dumps(r, default=str) + '\n' for r in sorted(rows, key=lambda r: (r.get('completed_programs', 0), r['model']))))
     os.replace(tmp, path)
     return len(orphans)
 
@@ -552,14 +549,20 @@ def _ingress_url(a: dict, status=None) -> str:
 
 class FakeExpander(Expander):
     """--dry-run: deterministic children around the parent's value; ~20 % beat their parent, ~30 % invalid.
-    trainable: train() only counts (MOMO-train barrier / checkpoint path end to end on CPU)."""
+    trainable: train() only counts (MOMO-train per-model update / checkpoint path end to end on CPU)."""
     def __init__(self, seed: int, delay: float = 0.0, trainable: bool = False):
         self.rng, self.delay, self.trainable = random.Random(seed), delay, trainable
         self.version = 0
+        self.versions: dict[str, int] = {}
 
-    async def train(self, job_ids, groups):
+    def job_version(self, ext):
+        return self.versions.pop(ext, None)
+
+    async def train(self, job_ids, hooks):
+        cancelled = await hooks.before_publish()
         self.version += 1
-        return dict(n_groups=len(groups), dry_run=True, version=self.version)
+        await hooks.after_publish()
+        return dict(n_groups=8 * len(job_ids), dry_run=True, version=self.version, cancelled=cancelled)
 
     def train_state(self):
         return dict(version=self.version)
@@ -568,6 +571,9 @@ class FakeExpander(Expander):
         self.version = int(state.get('version', 0))
 
     async def expand(self, adapter, parents, children):
+        from .runner import JOB_ID
+        if self.trainable and JOB_ID.get():
+            self.versions[JOB_ID.get()] = self.version
         if self.delay:
             await asyncio.sleep(self.delay)
         out = []
@@ -600,9 +606,8 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                     log_path=str(out / 'jobs.jsonl'), job_timeout=float(spec.get('job_timeout_seconds', 3 * 3600)) or None,
                     backoff_base=float(spec.get('failure_backoff_seconds', 30)),
                     max_identical_failures=int(spec.get('max_identical_failures', 8)),
-                    train_every_jobs=int(tr.get('every_jobs', 0)), train_min_jobs=int(tr.get('min_jobs', 2)),
-                    barrier_timeout=float(tr.get('barrier_timeout_seconds', 0)) or None,
-                    train_frozen=bool(tr.get('frozen', False)), groups_dir=str(out / 'groups'),
+                    train_every_jobs=int(tr.get('every_jobs', 0)),
+                    train_frozen=bool(tr.get('frozen', False)),
                     job_prefix=spec.get('block') or '', updates_path=str(out / 'updates.jsonl'))
     adapters = []
     for a in spec['adapters']:
@@ -702,7 +707,7 @@ def check_train_shim_fresh(model: str, train_url: str, sampler_path: str, status
     """A FRESH MOMO-train run needs a fresh Inkling training shim: update 0, no stored jobs, newest version = the
     spec's step-12 sampler. A store left by an earlier run (e.g. the smoke) would make its recorded updates look
     already applied (Fable review 2026-11-27); a different start checkpoint would only surface as a 409 at the first
-    barrier, hours in."""
+    update, hours in."""
     st = (status or _status)(train_url)
     problems = []
     if int(st.get('update', -1)) != 0:
@@ -720,7 +725,7 @@ def check_train_shim_resume(model: str, train_url: str, version: int, sampler_pa
     """--resume: the shim must be this run's store. Its update is MOMO's version, or version + 1 when the reply of
     an update was lost before MOMO's checkpoint (the persisted intent replays it, idempotently); at version the
     newest sampler must be the one MOMO samples from. Otherwise (a restarted shim with another tag / from another
-    state) the run would sample for hours and then 409 at the first barrier (Fable review 2026-11-27)."""
+    state) the run would sample for hours and then 409 at the first update (Fable review 2026-11-27)."""
     st = (status or _status)(train_url)
     update = int(st.get('update', -1))
     if update not in (version, version + 1):
@@ -807,7 +812,7 @@ def main(argv=None) -> int:
     p.add_argument('--static', action='store_true',
                    help='with --validate-only: skip client_env / ingress_ready (written by the running ingresses)')
     p.add_argument('--frozen-control', action='store_true',
-                   help='MOMO-train control: the spec\'s barriers with every update skipped (sets train.frozen)')
+                   help='MOMO-train control: the spec\'s update schedule with every update skipped (sets train.frozen)')
     args = p.parse_args(argv)
     if args.static and not args.validate_only:
         p.error('--static only applies to --validate-only')

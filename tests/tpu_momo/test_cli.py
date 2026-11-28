@@ -425,20 +425,21 @@ def train_spec(spec):
              backup_db='gs://b/ray-training/gemma-s1/tinker-backup.db',
              learning_rate=4e-5, train_max_seq=22528)
     s['adapters'] = [a for a in s['adapters'] if a['model'] != 'gemma'] + [{'name': 'gemma-s1-train', 'model': 'gemma'}]
-    s['train'] = {'every_jobs': 4, 'min_jobs': 2, 'barrier_timeout_seconds': 600}
+    s['train'] = {'every_jobs': 2}
     return s
 
 
 def test_train_spec_validates_and_v2_specs_stay_valid(block):
     spec, write = block
     s = train_spec(spec)
-    assert cli.load_spec(write(s))['train']['every_jobs'] == 4
+    assert cli.load_spec(write(s))['train']['every_jobs'] == 2
     assert cli.trainable_models(s) == ['gemma']
     assert 'train' not in cli.load_spec(write(spec, 'v2.json'))        # no train block: unchanged
     bad = [
         (lambda x: x.pop('train'), 'no train block'),
         (lambda x: x['train'].update(every_jobs=0), 'train.every_jobs'),
         (lambda x: x['train'].update(nope=1), 'unknown keys'),
+        (lambda x: x['train'].update(min_jobs=2), 'unknown keys'),                # barrier-era key: refused
         (lambda x: x['train'].update(frozen='yes'), 'train.frozen'),
         (lambda x: x['models']['gemma'].pop('state_path'), 'state_path'),
         (lambda x: x['models']['gemma'].update(learning_rate=0), 'learning_rate'),
@@ -462,10 +463,10 @@ def test_train_dry_run_end_to_end_and_frozen_control(block):
     assert cli.main([write(s), '--dry-run']) == 0
     summary = json.loads((out / 'summary.json').read_text())
     ck = json.loads((out / 'checkpoint.json').read_text())
-    assert summary['jobs_done'] == 12 and summary['barriers'] >= 2 and summary['train_frozen'] is False
+    assert summary['jobs_done'] == 12 and summary['train_frozen'] is False and 'superseded_jobs' in summary
     assert ck['train']['gemma']['update'] == len(summary['updates']['gemma']) >= 1
-    assert all(len(u['jobs']) >= 2 for u in summary['updates']['gemma'])
-    assert (out / 'updates.jsonl').is_file() and (out / 'groups').is_dir()
+    assert all(len(u['jobs']) == 2 for u in summary['updates']['gemma'])
+    assert (out / 'updates.jsonl').is_file() and 'barriers' not in ck
     rows = _rows(out)
     assert all('update' in r for r in rows if r['model'] == 'gemma') and all('update' not in r for r in rows
                                                                            if r['model'] == 'qwen')
@@ -475,7 +476,7 @@ def test_train_dry_run_end_to_end_and_frozen_control(block):
     s2['budget']['jobs'] = 12
     assert cli.main([write(s2, 'frozen.json'), '--dry-run', '--frozen-control']) == 0
     summary = json.loads((Path(s2['out_dir']) / 'summary.json').read_text())
-    assert summary['train_frozen'] is True and summary['barriers'] >= 2
+    assert summary['train_frozen'] is True and summary['updates']['gemma']
     assert all(u['frozen'] and u['update'] == 0 for u in summary['updates']['gemma'])
     with pytest.raises(SystemExit):
         cli.main([write(spec, 'v2b.json'), '--dry-run', '--frozen-control'])       # needs a train block
@@ -523,10 +524,10 @@ def test_per_model_trainer_keys_do_not_trip_the_agreement_check(block):
 
 
 def test_updates_jsonl_trimmed_to_the_checkpoint_on_resume(tmp_path):
-    rows = [dict(model='gemma', update=1, barrier=1, jobs=['b:1:j1', 'b:1:j2']),
-            dict(model='qwen', update=1, barrier=1, jobs=['b:1:j3', 'b:1:j4'])]
+    rows = [dict(model='gemma', update=1, completed_programs=512, jobs=['b:1:j1', 'b:1:j2']),
+            dict(model='qwen', update=1, completed_programs=1024, jobs=['b:1:j3', 'b:1:j4'])]
     path = tmp_path / 'updates.jsonl'
-    stray = dict(model='gemma', update=2, barrier=2, jobs=['b:1:j5', 'b:1:j6'])      # written, then the process died
+    stray = dict(model='gemma', update=2, completed_programs=1536, jobs=['b:1:j5', 'b:1:j6'])      # written, then the process died
     path.write_text(''.join(json.dumps(r) + '\n' for r in [rows[0], stray]))          # and qwen's row was never written
     assert cli._trim_updates(path, rows) == 1
     assert [json.loads(x) for x in path.read_text().splitlines()] == rows

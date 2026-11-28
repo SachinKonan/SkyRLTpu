@@ -178,3 +178,31 @@ returns from train(), so MOMO's checkpoint never names a state the backup lacks.
 Restart fallback (by hand): restart the trainer from its backup, then `--resume` MOMO; if MOMO's newest state_path is
 missing from the restored DB (only after a writeback timeout), point the model's checkpointed state_path at the newest
 state saved before the last DB upload whose `checkpoints/<model>/<N>.tar.gz` exists in GCS (at worst one update lost).
+
+## MOMO-train v2: per-model streaming updates (user redesign 2026-11-28; replaces the global barrier)
+Why: the synchronous barrier made every model wait for the slowest update (Gemma/Qwen whole-batch fb on one v5p host
+~5 s/datum: 45-90 min per update; Inkling on Tinker ~7 min), and it drained every in-flight job before each update.
+Rules (user decisions):
+- Each trainable model updates after K = 4 of ITS OWN committed jobs that its CURRENT version sampled. No global
+  barrier: other models never wait.
+- Gradients STREAM: each parent's 32-child group is sent to the trainer (prepare_minibatch on that group alone +
+  forward_backward) the moment it is graded, as the tvg ensemble v2 dataflow does; constant-reward groups skipped.
+  The update is then optim_step + save + publish. Inkling streams the same way inside train-ink's shim.
+- While a model updates, its queued jobs are HELD (they would sample the old version). When the new weights are ready
+  to publish, every job of that model still in flight (generating OR grading, grades already dispatched included) is
+  CANCELLED: budget refunded, parent locks released, not a failure, nothing recorded in the selector; the loop
+  re-selects (possibly another model). Then the new adapter is committed and the held jobs start on it.
+- No async RL: a job sampled by an older version (it finished during the update window) is committed for the search
+  but never trained on (`stale_jobs`). Groups a cancelled job streamed before the cut stay in the gradient (on-policy
+  data; counted per update) although the job's programs never enter the pool (user: fine).
+Sequence per update (TPU): cut streaming -> optim_step (waits for the queued fbs) -> hooks.before_publish (runner
+cancels the model's in-flight jobs; train-faster's cancel_inflight_on_commit makes the trainer ingress + farms abort
+their work so the commit's drain is immediate) -> save_weights_for_sampler (commit v+1) -> swap -> hooks.after_publish
+(held jobs start) -> trainer-DB GCS writeback wait -> checkpoint + updates.jsonl row.
+Resume: each streamed group is pickled under <out>/train/<model>/stream/v<version>/ before its fb is enqueued
+(TPU: after the enqueue); a restarted MOMO reloads the version's state and re-streams those files (exact
+accumulator); a train intent (job ids) replays an interrupted update before any dispatch.
+Spec: train = {"every_jobs": K, "frozen": bool}; min_jobs / barrier_timeout_seconds are refused. Barrier-era
+checkpoints are not resumable.
+Expected latency per update, if the trainer keeps up with streaming: Gemma/Qwen ~2-4 min (last group's fb ~2-3 min
++ optim ~1 s + save/commit ~0.5-1 min), Inkling ~1-2 min; the GCS writeback wait (~1-2 min) runs after the publish.

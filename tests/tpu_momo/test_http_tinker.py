@@ -84,6 +84,18 @@ def test_http_tinker_call_is_cancellable():
         srv.shutdown()
 
 
+class Hooks:
+    def __init__(self):
+        self.calls = []
+
+    async def before_publish(self):
+        self.calls.append('before')
+        return 0
+
+    async def after_publish(self):
+        self.calls.append('after')
+
+
 def test_http_tinker_job_id_train_and_sampler_swap():
     # MOMO-train contract with train-ink's shim: /sample carries job_id + the newest sampler_path; /train
     # {adapter, job_ids} -> {update, sampler_path, state_path, n_groups, n_datums, n_dropped, seconds}.
@@ -116,20 +128,22 @@ def test_http_tinker_job_id_train_and_sampler_swap():
     try:
         ex = HttpTinkerExpander(base, train_url=base, train_adapter='mini-s1-a12',
                                 train_ref='tinker://x:train:0/sampler_weights/000012')
+        hooks = Hooks()
         ad = Adapter(name='mini-s1-a12', model='inkling', ref='tinker://x:train:0/sampler_weights/000012',
                      extra={'key_name': 'TAI'})
 
         async def main():
             JOB_ID.set('circuit-b1:j00001')
             res = await ex.expand(ad, [{'id': 'p1'}], 2)
-            info = await ex.train(['circuit-b1:j00001', 'circuit-b1:j00002'], [])
+            assert ex.job_version('circuit-b1:j00001') == 0
+            info = await ex.train(['circuit-b1:j00001', 'circuit-b1:j00002'], hooks)
             JOB_ID.set('circuit-b1:j00005')
             await ex.expand(ad, [{'id': 'p2'}], 2)
             return res, info
         res, info = asyncio.run(main())
     finally:
         srv.shutdown()
-    assert ex.trainable
+    assert ex.trainable and hooks.calls == ['before', 'after']      # cancel in-flight, then the new sampler is used
     (p0, s0), (p1, t1), (p2, s2) = posts
     assert p0 == '/sample' and s0['job_id'] == 'circuit-b1:j00001' and s0['sampler_path'].endswith('/000012')
     assert p1 == '/train' and t1 == {'adapter': 'mini-s1-a12', 'job_ids': ['circuit-b1:j00001', 'circuit-b1:j00002'],
@@ -187,7 +201,7 @@ def test_http_tinker_train_retries_a_lost_reply_in_place_with_the_same_jobs():
     try:
         ex = HttpTinkerExpander(base, train_url=base, train_adapter='mini', train_ref='tinker://x/s/000012',
                                 retry_delay=0.01)
-        info = asyncio.run(ex.train(['b:1:j1', 'b:1:j2'], []))
+        info = asyncio.run(ex.train(['b:1:j1', 'b:1:j2'], Hooks()))
     finally:
         srv.shutdown()
     trains = [b for p, b in posts if p == '/train']
@@ -202,13 +216,13 @@ def test_http_tinker_train_mismatch_is_fatal_and_zero_groups_is_skipped():
         ex = HttpTinkerExpander(base, train_url=base, train_adapter='mini', train_ref='tinker://x/s/000012',
                                 retry_delay=0.01)
         try:
-            asyncio.run(ex.train(['b:1:j1'], []))
+            asyncio.run(ex.train(['b:1:j1'], Hooks()))
         except RuntimeError as exc:
             assert '409' in str(exc)
         else:
             raise AssertionError('a 409 (base mismatch) must not be retried or ignored')
-        info = asyncio.run(ex.train(['b:1:j1'], []))
-        info2 = asyncio.run(ex.train(['b:1:j2'], []))
+        info = asyncio.run(ex.train(['b:1:j1'], Hooks()))
+        info2 = asyncio.run(ex.train(['b:1:j2'], Hooks()))
     finally:
         srv.shutdown()
     assert len([p for p, _ in posts if p == '/train']) == 3
