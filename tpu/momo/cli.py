@@ -411,7 +411,8 @@ SYSTEMD_KEYS = frozenset({'INVOCATION_ID', 'JOURNAL_STREAM', 'SYSTEMD_EXEC_PID',
 # Never applied: MOMO talks to each adapter's own ingress (tpu.momo.ingress); trainer urls are unused.
 DROPPED_KEYS = frozenset({'SKYRL_BORROWING_URL', 'TTD_FROZEN_BASE_URL', 'TTD_FROZEN_ADAPTER_TAR', 'TINKER_BASE_URL',
                           'TTD_M0_BASE_URL', 'SKYRL_BORROWING_BASE_MODEL', 'PYTHONPATH',
-                          'TTD_INIT_STATE_SEED'}) | SYSTEMD_KEYS   # init seed: MOMO starts from the step-12 trees
+                          'TTD_INIT_STATE_SEED', 'NUM_EPOCHS'}) | SYSTEMD_KEYS
+# init seed: MOMO starts from the step-12 trees; NUM_EPOCHS: the trained run's loop length (MOMO's budget rules)
 # Per model, handled by MOMO: read into ModelSpec (model_spec_from_env) or switched per env.step (answer_family_env).
 PER_MODEL_KEYS = frozenset({'TTD_ENSEMBLE_MODELS', 'TTD_ANSWER_MODEL_FAMILY'}) | frozenset({
     # trainer settings of a model's own run: MOMO passes them per model (TrainSettings / Config), never via os.environ
@@ -420,13 +421,17 @@ PER_MODEL_KEYS = frozenset({'TTD_ENSEMBLE_MODELS', 'TTD_ANSWER_MODEL_FAMILY'}) |
 # MOMO-train: a farm_train model's client env must carry the trained runs' estimator settings (compute_advantages /
 # prepare_minibatch read the rho, invalid reward and truncation switch from os.environ) and a sampling progress
 # timeout that survives a farm hand-off (the 900 s default kills a sampling batch that waits for a farm).
-TRAIN_ENV_KEYS = ('TTD_REJECT_TRUNCATED', 'TTD_ADV_ESTIMATOR', 'TTD_ADV_PIECEWISE_RHO')
+TRAIN_ENV_KEYS = ('TTD_REJECT_TRUNCATED', 'TTD_ADV_ESTIMATOR')
+# estimator-specific settings the trained run must carry (read from os.environ by compute_advantages)
+ESTIMATOR_ENV_KEYS = {'piecewise_valid_entropic_centered_adaptive': ('TTD_ADV_PIECEWISE_RHO',),
+                      'piecewise_valid_entropic_centered': ('TTD_ADV_PIECEWISE_ALPHA',)}
 MIN_SAMPLING_PROGRESS_TIMEOUT = 3600.0
 
 
 def check_train_env(model: str, env: dict, mc: dict) -> list[str]:
     """SpecError if a farm_train model's client env lacks the trained-run settings; returns warnings."""
-    missing = [k for k in TRAIN_ENV_KEYS if not str(env.get(k, '')).strip()]
+    need = TRAIN_ENV_KEYS + ESTIMATOR_ENV_KEYS.get(str(env.get('TTD_ADV_ESTIMATOR', '')), ())
+    missing = [k for k in need if not str(env.get(k, '')).strip()]
     if missing:
         raise SpecError(f'models.{model}: client_env {mc.get("client_env")} lacks {missing} (the trained runs\' '
                         f'estimator settings); add them to the profile client_env')

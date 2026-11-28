@@ -506,6 +506,12 @@ def test_farm_train_client_env_must_carry_the_trained_run_settings():
     with pytest.raises(cli.SpecError, match='adv_estimator'):
         cli.check_train_env('gemma', dict(TRAIN_ENV), dict(mc, adv_estimator='entropic_adaptive_beta'))
     assert 'LEARNING_RATE' in cli.check_train_env('gemma', dict(TRAIN_ENV), dict(mc, learning_rate=1.5e-4))[0]
+    # Erdős runs use the fixed-alpha estimator: ALPHA is required, the adaptive estimator's RHO is not
+    erdos = {k: v for k, v in TRAIN_ENV.items() if k != 'TTD_ADV_PIECEWISE_RHO'}
+    erdos.update(TTD_ADV_ESTIMATOR='piecewise_valid_entropic_centered', TTD_ADV_PIECEWISE_ALPHA='1.0')
+    assert cli.check_train_env('qwen', erdos, mc) == []
+    with pytest.raises(cli.SpecError, match='TTD_ADV_PIECEWISE_ALPHA'):
+        cli.check_train_env('qwen', {k: v for k, v in erdos.items() if k != 'TTD_ADV_PIECEWISE_ALPHA'}, mc)
 
 
 def test_per_model_trainer_keys_do_not_trip_the_agreement_check(block):
