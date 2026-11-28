@@ -6,6 +6,7 @@ code, about 211 commits ahead of `agent/rq4-release`). Only committed work is me
 | Source | Head merged | Commits in | Not in (uncommitted at merge time) |
 |---|---|---|---|
 | `worktree-train-faster` (base) | `da34d826` | everything up to "inference.cancel_inflight_on_commit" | |
+| `worktree-train-faster` (update) | `bda7941d` | the reviewed cancel_inflight_on_commit fixes `5881c7ed`, `619132da`, `45692fc4`, `bda7941d`, the only commits after `da34d826` (merge `3776d78e`, no conflicts) | |
 | `agent/ahc024-grader` | `91576928` | `6defc114` WIP checkpoint, `3a9aa2fe` probe grader + `feedback.ahc_extract_code`, `7aae2131` overlay ships the AHC grader files, `91576928` SMT-sibling refusal for 1-vCPU-per-case boxes | none (worktree clean) |
 | `agent/kakeya-grader` | `a786f6e6` | `306bf6aa` Kakeya-128 family (sandboxed runner, bounded JSON results, exact recheck, client env), `16e75070` 300 s budget, exit-class/wall-time metrics, offline probe grader (merge `2b506556`); `e80073d3` probe grader refuses duplicate input file names, `a786f6e6` probe summary counts valid programs below AlphaEvolve / the HorizonMath record (merge `22cfcac9`, no conflicts) | none (worktree clean at `a786f6e6`) |
 | discover `agent/newenvs` | `bc05f96` | see the submodule section | |
@@ -73,6 +74,14 @@ vLLM sampling backend, and the reviewed native-contract fingerprints (helpers no
   `_close_and_cue_tokens`. After the fix, the 30 build/overlay/grading test files: 532 passed; the 11 that fail
   also fail on the base.
 - discover (`uv run --isolated --with pytest pytest tests/` in discover-newenvs): 167 passed, 14 skipped.
+
+- after the train-faster update (`3776d78e`): test_commit_cancel, test_remote_only and the 19 other test files that
+  import serving / borrowing / multi_borrowing / generation_jobs, plus registry, graders, cue end to end and overlay
+  imports: 549 passed, 7 skipped, 4 failed. Three of those also fail on the base `da34d826`. The fourth,
+  `test_inference_borrowing.py::test_phase_hook_releases_on_failure`, fails the same way on pure `bda7941d`. It is
+  order-dependent: the test monkeypatches `httpx.AsyncClient` before `borrowing_phase` lazily imports tinker, which
+  subclasses it. It passes when tinker is already imported (as in the full-suite run). Neither the test nor
+  borrowing_phase.py changed.
 
 ## Re-merge later commits
 
