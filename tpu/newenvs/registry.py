@@ -48,6 +48,7 @@ class Problem:
     num_cpus_per_task: int       # NUM_CPUS_PER_TASK the env requires
     env: dict = field(default_factory=dict)            # problem client env (both model kinds)
     inkling_extra_rule: str = ""                       # Inkling-only TTD_PROMPT_EXTRA_RULE line
+    prompt_sha256: str = ""                            # sha256 of the step-0 prompt (base text, no extra rule)
 
     @property
     def sets_cue(self) -> bool:
@@ -62,11 +63,16 @@ PROBLEMS = {
         extraction="ttt_discover answer_only_code (last ```python block after the family's answer boundary)",
         answer_cue=DEFAULT_ANSWER_CUE, code_char_cap=12000, budget_s=300, grade_time_cap_s=390,
         num_cpus_per_task=1,
-        env={"KAKEYA_BUDGET_S": "300", "TTD_EVAL_BACKEND": "local"},
+        # No TTD_EVAL_BACKEND here: 'local' is the development runner (unpinned, no core pool). client_env sets
+        # 'hybrid' on-prem (the trainer's own kakeya family) and 'farm' for Inkling (its grading-only farms).
+        env={"KAKEYA_BUDGET_S": "300"},
         inkling_extra_rule=(
             "Answer length: your final program must be at most 12,000 characters (about 300 lines, roughly 4,500 "
             "tokens); a longer program is rejected and scores nothing, so keep it compact and do not let it grow "
             "from one version to the next."),
+        # 2026-11-28: + "Runtime: Python 3.11, numpy 2.4, scipy 1.17. Use np.trapezoid (np.trapz was removed)."
+        # (was dfa305da... at the probe; the probe's step-0 programs were graded with the old prompt).
+        prompt_sha256="5734b611846cea92b3c243989186fddfd0a24aab0413c28716a9ab64804eeec0",
     ),
     "ahc024": Problem(
         name="ahc024", title="AtCoder AHC024 (ALE-Bench)",
@@ -75,11 +81,14 @@ PROBLEMS = {
         extraction="tpu.science.feedback.ahc_extract_code (last complete ```cpp / ```c++ block after the boundary)",
         answer_cue=CPP_ANSWER_CUE, code_char_cap=12000, budget_s=2.0, grade_time_cap_s=240,
         num_cpus_per_task=4,
-        env={"SCIENCE_AHC_SEED": "rowcol", "TTD_EVAL_BACKEND": "local"},
+        # AHC is a science env: 'local' outer evaluation dispatches its own Ray / transport grades (config requires
+        # it). SCIENCE_AHC_SLOTS is the box width every AHC farm family must match (33 CPUs, 36 GiB).
+        env={"SCIENCE_AHC_SEED": "rowcol", "TTD_EVAL_BACKEND": "local", "SCIENCE_AHC_SLOTS": "32"},
         inkling_extra_rule=(
             "Answer length: your final C++ program must be at most 12,000 characters (about 300 lines, roughly "
             "5,500 tokens); a longer program is rejected and scores nothing, so keep it compact and do not let it "
             "grow from one version to the next."),
+        prompt_sha256="464feaf6bca33804aeab803aca59104477229697fa77552b3bdf6a0670fb7d2e",   # = the probe's
     ),
 }
 
@@ -97,8 +106,18 @@ class Model:
     profile: dict = field(default_factory=dict)        # ray_train profile fields (on-prem)
 
 
-# Campaign shape shared by every model: 16 groups x 32 per step, 25 steps, 5 seeds.
-CAMPAIGN = dict(groups_per_batch=16, group_size=32, steps=25, seeds=5)
+# Campaign shape shared by every model: 16 groups x 32 per step, 25 steps, 5 seeds. Storage: the us-east5 bucket
+# (the slices are in us-east5; templates such as the seedctl v5p profile point at us-central1: cross-region egress).
+CAMPAIGN = dict(groups_per_batch=16, group_size=32, steps=25, seeds=5, bucket="gs://sk7524-tinker-tpu-us-east5",
+                zone="us-east5-a")
+TEMPLATE_BUCKETS = ("gs://sk7524-tinker-tpu-us-central1",)
+
+# Grading layout (Fable S1): every Kakeya grading host, trainers and Inkling's grading-only farms alike, runs 56
+# one-physical-core Kakeya slots beside a 48-CPU service block (v5p: 104 - 48 = 56 whole cores), so all models are
+# graded under the same contract and load. AHC boxes are 32 wide (33 cores, 36 GiB), graded on farms only.
+KAKEYA_SLOTS = 56
+KAKEYA_SERVICE_CPUS = 48
+AHC_BOX = dict(slots=32, cpus=33, memory_gib=36)
 _CAMPAIGN_ENV = {"GROUPS_PER_BATCH": "16", "GROUP_SIZE": "32", "NUM_EPOCHS": "25"}
 
 # rl28k (on-prem Gemma / Qwen): 28,672 context, 22,528 phase-1 (thinking incl. prompt), native farm budget.
@@ -123,6 +142,8 @@ _RL28K_ENV = {
 }
 _RL28K_PROFILE = dict(client_context_window=28672, client_phase1_max_tokens=22528, client_learning_rate="4e-5",
                       inference=dict(native_thinking_budget=True, max_model_length=28672))
+# HF weight caches in the campaign bucket (the paths the tvg / rebuttal east5 profiles use).
+HF_CACHE = {"gemma": "hf-cache-gemma4-v1", "qwen": "hf-cache-qwen35-v1", "muse": "hf-cache-muse-glimmer-v1"}
 
 # Inkling-2-Mini production (Tinker): fixed 22,000 thinking + 10,000 answer in a 65,536 context, FIT=1.
 _INKLING_ID = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
@@ -172,13 +193,24 @@ PHASES = {
 }
 
 
+def seed_env(seed: int) -> dict:
+    """Per-run seed env: the LoRA init seed (takes effect only with TTD_EXPLICIT_LORA_SEED=1). Farm sampling is not
+    seedable, so seeds are replicates of one configuration."""
+    return {"TTD_EXPLICIT_LORA_SEED": "1", "TTD_M0_LORA_SEED": str(int(seed))}
+
+
 def run_list(phase: str = "phase1") -> list:
-    """Every run of a phase, in a stable order: problem, model, seed and its run name ('<phase>-<problem>-<model>-s<seed>').
-    Seed plumbing (LoRA / start-state seed env) is the launcher's job; this only enumerates the runs."""
+    """Every run of a phase, in a stable order: problem, model, seed, its run name ('<phase>-<problem>-<model>-s<seed>')
+    and its exact client env (client_env + seed_env + SKYRL_RUN_ID)."""
     spec = PHASES[phase]
     return [dict(run=f"{phase}-{problem}-{model}-s{seed}", phase=phase, problem=problem, model=model, seed=seed,
-                 kind=MODELS[model].kind, stop_step=spec["stop_step"])
+                 kind=MODELS[model].kind, stop_step=spec["stop_step"],
+                 client_env=run_client_env(problem, model, seed, f"{phase}-{problem}-{model}-s{seed}"))
             for problem in spec["problems"] for model in spec["models"] for seed in spec["seeds"]]
+
+
+def run_client_env(problem: str, model: str, seed: int, run_id: str) -> dict:
+    return dict(sorted({**client_env(problem, model), **seed_env(seed), "SKYRL_RUN_ID": run_id}.items()))
 
 
 def encode_cue(cue: str) -> str:
@@ -195,15 +227,76 @@ def client_env(problem: str, model: str) -> dict:
         env["TTD_ANSWER_CUE"] = encode_cue(p.answer_cue)
     if m.kind == "tinker" and p.inkling_extra_rule:
         env["TTD_PROMPT_EXTRA_RULE"] = p.inkling_extra_rule
+    if p.grader_family == "kakeya":
+        env["TTD_EVAL_BACKEND"] = "farm" if m.kind == "tinker" else "hybrid"
     return dict(sorted(env.items()))
 
 
+def kakeya_grading() -> dict:
+    """The one Kakeya grading layout (trainer hosts and grading-only farms): 56 physical-core slots, 48 service CPUs."""
+    return dict(families={"kakeya": {"slots_per_host": KAKEYA_SLOTS}}, service_cpus=KAKEYA_SERVICE_CPUS)
+
+
+def ahc_farm_family() -> dict:
+    """The AHC family every AHC farm declares (one 32-wide box per host)."""
+    return {"ahc": {"slots_per_host": 1, "cpus": AHC_BOX["cpus"], "memory_gib": AHC_BOX["memory_gib"]}}
+
+
 def profile_fields(problem: str, model: str) -> dict:
-    """ray_train profile fields for an on-prem (problem, model) trainer, client_env included; {} for Tinker."""
-    m = MODELS[model]
+    """ray_train profile fields for an on-prem (problem, model) trainer, client_env included; {} for Tinker.
+
+    The grading block is explicit, so a profile cloned from a math template cannot keep grading Kakeya through an
+    unpinned family: Kakeya trainers grade their own candidates on the trainer host (kakeya_grading); AHC trainers
+    grade only on farms (farm_only; the trainer host holds no AHC box). Storage is the campaign bucket."""
+    m, p = MODELS[model], PROBLEMS[problem]
     if m.kind != "onprem":
         return {}
-    return json.loads(json.dumps(dict(m.profile, client_env=client_env(problem, model))))
+    if p.grader_family == "kakeya":
+        grading = dict(kakeya_grading(), farm_transport=False, farm_only=False)
+    else:
+        # The family only routes grades (farm_only: no local slots, no box on the trainer host).
+        grading = dict(families=ahc_farm_family(), farm_transport=True, farm_only=True)
+    return json.loads(json.dumps(dict(m.profile, client_env=client_env(problem, model), grading=grading,
+                                      bucket=CAMPAIGN["bucket"], zone=CAMPAIGN["zone"])))
+
+
+def _rebucket(value):
+    if isinstance(value, str):
+        for old in TEMPLATE_BUCKETS:
+            value = value.replace(old, CAMPAIGN["bucket"])
+        return value
+    if isinstance(value, dict):
+        return {k: _rebucket(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_rebucket(v) for v in value]
+    return value
+
+
+def build_profile(template: dict, problem: str, model: str, seed: int, run_id: str) -> dict:
+    """A full on-prem trainer profile dict from a template (e.g. the seedctl v5p trainer profile): profile_fields
+    merged over it (client_env replaced, not merged, so no template key such as TTD_ERDOS_PROMPT survives), the
+    run's seed env and ids, every template bucket path moved to the campaign bucket. Host placement, bundle, farm
+    compatibility and discovery group stay the launcher's (template) values."""
+    raw = _rebucket(json.loads(json.dumps(template)))
+    fields = profile_fields(problem, model)
+    if not fields:
+        raise ValueError(f"{model} is not an on-prem model")
+    inference = dict(raw.get("inference") or {}, **fields.pop("inference"))
+    # Template grading keys (local_systemd, isolation, ...) stay; families / transport / service block are ours.
+    grading = dict({k: v for k, v in (raw.get("grading") or {}).items() if k != "families"}, **fields.pop("grading"))
+    client = run_client_env(problem, model, seed, run_id)
+    keep = {k: v for k, v in (template.get("client_env") or {}).items()
+            if k in ("TTD_SAFE_GRADE_MAX_WORKERS", "EVAL_TIMEOUT", "SKYRL_OPEN_GRADING", "SKYRL_OPEN_GRADING_K",
+                     "SKYRL_GRADING_REGISTRY", "TTD_RESUME_STRICT", "SAVE_EVERY", "TTD_FLATLINE_STOP", "TTD_WARMUP_FB")}
+    root = f"~/.cache/{run_id}"
+    raw.update(fields, inference=inference, grading=grading, run_id=run_id, root=root,
+               client_env=dict(sorted({**keep, **client,
+                                       "TTD_SICK_MARKER": f"/home/gcpuser/.cache/{run_id}/runs/{run_id}/ENGINE-SICK"}.items())))
+    bucket = CAMPAIGN["bucket"]
+    raw["cache"] = dict(raw.get("cache") or {}, hf=f"{bucket}/{HF_CACHE[model]}",
+                        trainer_compile=f"{bucket}/newenvs/v5p-trainer-compile-{model}-rl28k",
+                        inference_compile=f"{bucket}/newenvs/{run_id}/unused-inference-compile")
+    return raw
 
 
 def forced_transition(problem: str, think_close: str) -> str:
@@ -218,6 +311,7 @@ def export() -> dict:
         problems={k: dict(asdict(v), sets_cue=v.sets_cue) for k, v in PROBLEMS.items()},
         models={k: asdict(v) for k, v in MODELS.items()},
         client_env={f"{p}/{m}": client_env(p, m) for p in PROBLEMS for m in MODELS},
+        grading=dict(kakeya=kakeya_grading(), ahc_farm_family=ahc_farm_family()),
         phases={k: dict(v, runs=run_list(k)) for k, v in PHASES.items()},
     )
 

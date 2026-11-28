@@ -201,3 +201,18 @@ def test_ahc_limits_scale_with_the_host_ratio():
 def test_kakeya_budget_scales_with_the_host_ratio():
     src = open(core_pool.__file__.replace('core_pool.py', 'kakeya_grade.py')).read()
     assert "eval_timeout = max(1, round(contract_timeout * float(timing['time_ratio'])))" in src
+
+
+def test_admission_records_host_load(tmp_path):
+    root, document, cpu_root = install(tmp_path)
+    first = core_pool.try_acquire(1, 1, root=root, physical=True, cpu_root=cpu_root)
+    second = core_pool.try_acquire(1, 1, root=root, physical=True, cpu_root=cpu_root)
+    assert first[1].admission == dict(mode='physical', pool_cores=80, busy_cores=0, granted=1)
+    assert second[1].admission == dict(mode='physical', pool_cores=80, busy_cores=1, granted=1)
+    plain = core_pool.try_acquire(2, 1, root=root)
+    assert plain[1].admission['mode'] == 'threads' and plain[1].admission['busy_cpus'] == 4   # 2 cores x 2 threads
+    for _, lease in (first, second, plain):
+        lease.close()
+    for path in ('kakeya_grade.py', 'ahc_ray.py'):
+        assert "admission_load=getattr(lease, 'admission', None)" in open(
+            core_pool.__file__.replace('core_pool.py', path)).read()

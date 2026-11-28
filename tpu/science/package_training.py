@@ -14,7 +14,7 @@ from tpu.swarm.ray_train.config import Config
 CPU_BUNDLE_SHA256 = '2445286f0b92ee4977d839f69359baf7b8d483523e4b3e172bb493c6163f9c50'
 # AHC toolchain (ahc_toolchain.sh): GCC 12.2.0 + ACL/Boost/Eigen/GMP + problem gen/tester + pinned suites,
 # extracted to .science/ahc-toolchain. Set when the tarball is staged in each region's bucket.
-AHC_BUNDLE_SHA256 = None
+AHC_BUNDLE_SHA256 = '69ec4e6fd9f8c8f800dce757fb3456ceb93af199ceb174e2a35a5101747a91f5'  # staged in us-east5 2026-11-28 (77,273,290 bytes)
 # A farm grades placement for whichever trainer leases it, so it carries the
 # campaign's circuit grader exactly: CPU five-minute runtime, fast proxy
 # helper and the three-start ibm17 inputs.

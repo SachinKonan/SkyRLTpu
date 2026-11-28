@@ -289,13 +289,17 @@ def keich_intercepts(n_bits=7):
     return b
 
 
+NUMPY_COMPAT = "if not hasattr(np, 'trapz'):\n    np.trapz = np.trapezoid"
+
+
 def preamble(parent_intercepts):
     """Source prepended to every candidate: numpy, the validator functions and the parent state."""
     import inspect
     values = [float(v) for v in parent_intercepts]
     if len(values) != N or not all(math.isfinite(v) for v in values):
         raise ValueError('parent intercepts must be 128 finite floats')
-    parts = ['import numpy as np', *(inspect.getsource(f) for f in PREAMBLE_FUNCTIONS),
+    # numpy 2.x removed np.trapz; the alias keeps programs written for older numpy running (all models alike).
+    parts = ['import numpy as np', NUMPY_COMPAT, *(inspect.getsource(f) for f in PREAMBLE_FUNCTIONS),
              'parent_intercepts = np.array([' + ', '.join(repr(v) for v in values) + '], dtype=np.float64)']
     return '\n\n'.join(parts) + '\n\n'
 

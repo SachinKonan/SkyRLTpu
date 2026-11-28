@@ -295,6 +295,14 @@ def run(args):
     free = queue.Queue()
     for slot in slots[:workers]:
         free.put(slot)
+    import numpy
+    runtime = dict(numpy=numpy.__version__, python=sys.version.split()[0], pool=bool(args.pool))
+    (output / 'runtime.json').write_text(json.dumps(runtime) + '\n')
+    if args.pool:
+        # Farm conditions: every grade takes one physical core (sibling idle) from this host's grading core pool,
+        # beside whatever else the farm grades; admission load is recorded per row.
+        from tpu.science import core_pool
+        core_pool.read()   # fail now if the host has no pool
     parent = seed_parent()
     client = client_answer_only_code()
     lock = threading.Lock()
@@ -304,11 +312,19 @@ def run(args):
 
     def work(item):
         key, record = item
-        slot = free.get()
-        try:
-            row = grade_record(record, key, slot, parent, client)
-        finally:
-            free.put(slot)
+        if args.pool:
+            cores, lease = core_pool.acquire(per_grade, ke.family_limits()[1], deadline_seconds=args.pool_wait,
+                                             physical=True)
+            with lease:
+                row = grade_record(record, key, cores, parent, client)
+                row['admission_load'] = getattr(lease, 'admission', None)
+            row['runtime'] = runtime
+        else:
+            slot = free.get()
+            try:
+                row = grade_record(record, key, slot, parent, client)
+            finally:
+                free.put(slot)
         with lock, graded_path.open('a') as handle:
             handle.write(json.dumps(row, allow_nan=False, default=float) + '\n')
         print(f"[{row['key']}] {row.get('model')} {row['status']} exit={row.get('exit_class')} "
@@ -492,6 +508,9 @@ def main(argv=None):
     parser.add_argument('--cpus', help='CPU ids to use, e.g. 0-31 (default: this process affinity)')
     parser.add_argument('--budget', type=int, help='candidate budget in s (default KAKEYA_BUDGET_S or 300)')
     parser.add_argument('--limit', type=int, help='grade at most this many new records')
+    parser.add_argument('--pool', action='store_true', help="grade under the host's core pool (farm conditions): "
+                        'one physical core per grade, sibling idle; run with the farm venv on a grading host')
+    parser.add_argument('--pool-wait', type=int, default=3600, help='core-pool admission deadline per grade (s)')
     parser.add_argument('--summarize', metavar='DIR', help='only rebuild the summary of an output folder')
     parser.add_argument('--export-prompt', metavar='DIR', help='write seed_prompt.txt and probe_prompt.json')
     args = parser.parse_args(argv)

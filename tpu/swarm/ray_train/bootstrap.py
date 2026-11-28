@@ -361,13 +361,14 @@ def main():
             pool = core_pool.install(config.grading_service_cpus, config.grading_memory_gib,
                                      minimum=core_pool.SERVICE_MIN if config.engines_per_host else 1)
             from .config import PHYSICAL_CORE_FAMILIES
-            for name in PHYSICAL_CORE_FAMILIES:
+            # A farm_only host grades nothing itself (its families only route grades to farms): no host gate.
+            for name in (() if config.grading.farm_only else PHYSICAL_CORE_FAMILIES):
                 spec = config.grading_families.get(name)
                 if spec and spec['slots_per_host'] * spec['cpus'] > core_pool.physical_capacity(pool):
                     # Each grade holds whole physical cores (siblings idle): more slots than cores would only queue.
                     raise SystemExit(f"{name} grading: {spec['slots_per_host']} slots x {spec['cpus']} physical cores "
                                      f"exceed this host's {core_pool.physical_capacity(pool)} whole pool cores")
-            spec = config.grading_families.get('ahc')
+            spec = None if config.grading.farm_only else config.grading_families.get('ahc')
             per_node = core_pool.physical_cores_per_node(pool) if spec else {}
             if spec and (spec['cpus'] > max(per_node.values())
                          or spec['slots_per_host'] > sum(n // spec['cpus'] for n in per_node.values())):

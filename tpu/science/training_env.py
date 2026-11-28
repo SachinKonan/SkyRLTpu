@@ -426,10 +426,11 @@ class RoutingTrainingEnv(ScienceTrainingEnv):
 
 
 def ahc_contract_from_env(environment=None):
-    """The AHC box clients request: SCIENCE_AHC_PROBLEM (ahc024), SCIENCE_AHC_SLOTS (64), SCIENCE_AHC_TLE_POLICY (cpu)."""
+    """The AHC box clients request: SCIENCE_AHC_PROBLEM (ahc024), SCIENCE_AHC_SLOTS (32, the campaign width; farms'
+    AHC family is 33 CPUs / 36 GiB), SCIENCE_AHC_TLE_POLICY (cpu)."""
     from .ahc_resources import contract
     environment = os.environ if environment is None else environment
-    return contract(environment.get('SCIENCE_AHC_PROBLEM', 'ahc024'), slots=int(environment.get('SCIENCE_AHC_SLOTS', '64')),
+    return contract(environment.get('SCIENCE_AHC_PROBLEM', 'ahc024'), slots=int(environment.get('SCIENCE_AHC_SLOTS', '32')),
                     tle_policy=environment.get('SCIENCE_AHC_TLE_POLICY', 'cpu'))
 
 

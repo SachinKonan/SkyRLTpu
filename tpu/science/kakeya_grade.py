@@ -152,6 +152,7 @@ def grade_kakeya_admitted(spec, families, root=None):
                        admission=core_pool.VERSION, grading_slots_per_host=family['slots_per_host'],
                        contract=CONTRACT, ray_executor=True, contract_eval_timeout_seconds=contract_timeout,
                        eval_timeout_seconds=eval_timeout, admission_mode='physical' if PHYSICAL_CORES else 'threads',
+                       admission_load=getattr(lease, 'admission', None),
                        **{k: timing[k] for k in ('cpu_class', 'cpu_model', 'time_ratio')})
         if ray.is_initialized():
             try:

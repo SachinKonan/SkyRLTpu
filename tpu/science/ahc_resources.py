@@ -48,7 +48,7 @@ class AHCInfrastructureError(RuntimeError):
     """Not the candidate's fault (host lost, sandbox setup, toolchain or suite mismatch): regrade elsewhere."""
 
 
-def contract(problem='ahc024', *, slots=64, threads_per_core=1, tle_policy='cpu'):
+def contract(problem='ahc024', *, slots=32, threads_per_core=1, tle_policy='cpu'):
     """The exact limits of one AHC grade; ``validate`` rejects anything else.
 
     tle_policy 'cpu' (v4): the limit is CPU time. A case over the limit in CPU time is a TLE. A case
@@ -87,7 +87,7 @@ def validate(value):
     if not isinstance(value, dict):
         raise ValueError('AHC resource contract must be an object')
     try:
-        expected = contract(value.get('problem', 'ahc024'), slots=value.get('slots', 64),
+        expected = contract(value.get('problem', 'ahc024'), slots=value.get('slots', 32),
                             threads_per_core=value.get('threads_per_core', 1),
                             tle_policy=value.get('tle_policy', 'cpu'))
     except (TypeError, ValueError) as exc:

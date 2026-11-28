@@ -116,6 +116,36 @@ vLLM sampling backend, and the reviewed native-contract fingerprints (helpers no
   synthetic v5p / v6e sysfs and cpuinfo in `test_core_pool_physical.py`; `test_ahc.py`'s SMT refusal test is
   replaced by one that grades SMT boxes. Affected suites: every failure is one that also fails on the base.
 
+- Fable phase-1 review fixes (2026-11-28, `fable_phase1_spec.md` P1-P4, S1, S3, S4 + the np.trapz follow-up):
+  - config: the adaptive estimator is allowed for `science_ahc`; a single-host remote-only trainer is a valid AHC
+    science shape; an AHC trainer must set `SCIENCE_AHC_SLOTS` to its farm family's width (default family 33 CPUs /
+    36 GiB = 32 slots; `ahc_contract_from_env` and `ahc_resources.contract` default to 32 too).
+  - registry: AHC `SCIENCE_AHC_SLOTS=32`; Kakeya `TTD_EVAL_BACKEND` is `hybrid` on-prem and `farm` for Inkling
+    (never `local`); `profile_fields` declares grading explicitly (Kakeya: 56 physical-core slots, 48 service CPUs,
+    the one layout for trainers and Inkling's grading-only farms, `kakeya_grading()`; AHC: the 33/36 family,
+    farm_only); `run_list` emits each run's client env with `TTD_EXPLICIT_LORA_SEED=1`, `TTD_M0_LORA_SEED`,
+    `SKYRL_RUN_ID`; campaign bucket us-east5 (`CAMPAIGN['bucket']`), `build_profile(template, ...)` rewrites
+    template bucket paths and sets per-model HF / compile caches; prompt sha256 per problem.
+  - bootstrap: farm_only hosts skip the physical-core gates (an AHC trainer routes grades, holds no box).
+  - Kakeya prompt (client only): + "Runtime: Python 3.11, numpy 2.4, scipy 1.17. Use np.trapezoid (np.trapz was
+    removed)."; prompt sha256 dfa305da... (probe) -> 5734b611846cea92b3c243989186fddfd0a24aab0413c28716a9ab64804eeec0.
+    AHC prompt unchanged (464feaf6..., = the probe).
+  - Kakeya preamble (grader hash): `np.trapz = np.trapezoid` when numpy lacks it, for all models.
+  - Admission load: every Kakeya and AHC grade records `admission_load` (busy whole cores / CPUs at admission).
+  - `package_training.AHC_BUNDLE_SHA256 = 69ec4e6f...` (staged in us-east5 by train-faster; URL from the profile
+    bucket, which the registry sets to us-east5).
+  - `tpu/newenvs/regrade_kakeya_probe.sh`: regrade the four Kakeya probe files on a grading host with the farm venv
+    (numpy 2.4.6 checked) under core-pool physical admission (`probe_grade_kakeya --pool`).
+  - Grader hash (`grading_service.grader_sha256` over tpu/science, client-only modules excluded):
+    0e740f7f421223b9654055f213b20c5758f1b7041fb7e09f1d6015c5c3906fb3 at `80cf28cb` ->
+    cf59ad8fd06c1eff1fd8cf017cc524888063e968764f46b1a0df76da5ca12f3e with these fixes.
+  - Affected suites (core pool, bootstrap users, farm grading, grader transport/tasks, science training/package,
+    registry, all of tpu/science/tests, both graders, overlay imports, cue end to end): 391 passed, 8 skipped,
+    8 failed; all 8 also fail on the base `da34d826`.
+  - Tests: `test_registry.py` builds and validates all 18 on-prem phase-1 trainer Configs from the seedctl v5p
+    template (+ their client environment) and the 6 Inkling client envs; refuses AHC widths != 32; prompt shas;
+    the np.trapz alias; admission-load records.
+
 ## Re-merge later commits
 
     cd /scratch/gpfs/ZHUANGL/sk7524/SkyRL-Main-infer-newenvs

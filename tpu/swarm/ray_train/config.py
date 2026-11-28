@@ -78,7 +78,10 @@ GRADING_FAMILIES = ('math', 'routing', 'placement', 'ahc', 'kakeya')
 # Older profiles and bundles call the math sandbox family 'ac2'.
 FAMILY_ALIASES = {'ac2': 'math'}
 # Default AHC box (tpu/science/ahc_resources.py): 64 one-core case slots plus a coordinator core.
-AHC_BOX = dict(program_cpus=65, program_memory_gib=68)
+# Campaign width (registry SCIENCE_AHC_SLOTS=32): 32 case cores + a coordinator, 36 GiB, so a box fits one v5p NUMA
+# node beside a service block. The client's contract (SCIENCE_AHC_SLOTS) must match the farm family exactly.
+AHC_SLOTS = 32
+AHC_BOX = dict(program_cpus=AHC_SLOTS + 1, program_memory_gib=AHC_SLOTS + 4)
 # Sandbox tasks whose programs run through the math executor (flat numeric results).
 SANDBOX_ENVS = ('ac_inequalities', 'erdos_min_overlap')
 # Construction tasks with their own grading family (sandboxed runner, bounded JSON results): TTD_ENV -> family.
@@ -1280,11 +1283,13 @@ class Config:
             if self.client_env.get("TTD_ANSWER_MODEL_FAMILY") not in ("qwen", "gemma", "muse"):
                 raise ValueError("answer-only extraction requires an explicit model family")
         if self.has_adaptive_pwc_overlay and not (self.has_math_environment or self.is_recurrent_gemma
+                # AHC results carry correctness 0/1 and an invalid reward of exactly 0, as the adaptive estimator needs.
+                or self.science_task == 'ahc'
                 or (self.science_task == 'routing' and (routing_suite == 'q20'
                     or routing_suite == 'full' and self.science_routing_evaluator == 'parallel-v2'))
                 or (self.science_task == 'placement' and self.science_placement_backend == 'cpu'
                     and self.client_env.get('SCIENCE_PLACEMENT_HELPER') == 'fast_proxy_v1')):
-            raise ValueError("adaptive PWC is enabled only for Erdos, AC1/AC2, circle packing, RG-LRU, Q20 or parallel-v2 full-suite qubit, or helper-enabled CPU circuit")
+            raise ValueError("adaptive PWC is enabled only for Erdos, AC1/AC2, circle packing, RG-LRU, AHC, Q20 or parallel-v2 full-suite qubit, or helper-enabled CPU circuit")
         if self.training_smoke and (self.inference_only or self.adapter_count != 1 or self.client_env.get('NUM_EPOCHS') != '1'):
             raise ValueError('training smoke requires one adapter and exactly one training step')
         if self.arena_grader_rank is not None:
@@ -1391,11 +1396,18 @@ class Config:
                     and self.science_task == 'placement' and self.science_placement_backend == 'cpu')
                 # Remote-only trainers grade CPU science on their own pool and leased farms.
                 or (self.inference.remote_only and self.trainer.hosts == self.hosts
-                    and (self.science_task == 'routing' or self.science_placement_backend == 'cpu')))
+                    and (self.science_task in ('routing', 'ahc') or self.science_placement_backend == 'cpu')))
             if ((not self.bootstrap_only and (self.inference_only
                     or not science_shape))
                     or self.arena_grader_rank is not None or placement_ranks or self.adapter_count != 1):
-                raise ValueError("Science training requires four trainer hosts on v6e-32/v4-64, one on v5p-32 for CPU grading, or one on v5p-64 for CPU placement")
+                raise ValueError("Science training requires four trainer hosts on v6e-32/v4-64, one on v5p-32 for CPU grading, one on v5p-64 for CPU placement, or a remote-only trainer for routing, CPU placement or AHC")
+            if self.science_task == 'ahc':
+                # One box width everywhere: the client's contract must be the farms' AHC family (grade key includes it).
+                slots = self.client_env.get('SCIENCE_AHC_SLOTS')
+                family = self.grading_families.get('ahc', {}).get('cpus', AHC_BOX['program_cpus'])
+                if slots is None or not slots.isdigit() or int(slots) + 1 != family:
+                    raise ValueError(f"AHC training needs SCIENCE_AHC_SLOTS set to the farm box width "
+                                     f"({family - 1} for a {family}-CPU AHC family); got {slots!r}")
             # TP8 uses the checkpoint loader's repeat-interleaved KV heads,
             # with tied gradients/Adam moments and native-shape adapter export.
             if (self.model_preset == "muse-glimmer-30b" and self.trainer.tp not in (1, 2)

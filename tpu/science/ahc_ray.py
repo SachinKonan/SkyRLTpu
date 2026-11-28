@@ -46,7 +46,8 @@ def grade_ahc(source, root, *, resource_contract, suite='search', replica=None, 
     waited = time.monotonic() - queued
     with lease:
         result = _grade_admitted(source, root, cpus, resource_contract, suite, replica)
-    result['metrics'].update(admission_wait_seconds=waited, admission=core_pool.VERSION)
+    result['metrics'].update(admission_wait_seconds=waited, admission=core_pool.VERSION,
+                             admission_load=getattr(lease, 'admission', None))
     return result
 
 

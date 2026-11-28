@@ -128,3 +128,129 @@ def test_phase1_run_list():
     assert all(r["stop_step"] == 12 for r in runs)
     assert sum(r["kind"] == "tinker" for r in runs) == 6
     assert runs[0]["run"] == "phase1-kakeya-inkling-s1"
+
+
+# ------------------------------------------------------------------ Fable phase-1 review fixes (2026-11-28)
+@pytest.mark.parametrize("model", ALL_MODELS)
+def test_ahc_box_width_is_32_everywhere(model):
+    env = R.client_env("ahc024", model)
+    assert env["SCIENCE_AHC_SLOTS"] == "32"
+    assert R.ahc_farm_family() == {"ahc": {"slots_per_host": 1, "cpus": 33, "memory_gib": 36}}
+    config = (ROOT / "tpu/swarm/ray_train/config.py").read_text()
+    assert "AHC_SLOTS = 32" in config
+    assert "SCIENCE_AHC_SLOTS', '32'" in (ROOT / "tpu/science/training_env.py").read_text()
+
+
+@pytest.mark.parametrize("model", ALL_MODELS)
+def test_kakeya_never_grades_on_the_development_runner(model):
+    env = R.client_env("kakeya", model)
+    assert env["TTD_EVAL_BACKEND"] == ("farm" if R.MODELS[model].kind == "tinker" else "hybrid")
+    if R.MODELS[model].kind == "onprem":
+        grading = R.profile_fields("kakeya", model)["grading"]
+        assert grading["families"] == {"kakeya": {"slots_per_host": 56}} and grading["service_cpus"] == 48
+    assert R.kakeya_grading() == {"families": {"kakeya": {"slots_per_host": 56}}, "service_cpus": 48}
+
+
+def test_run_list_carries_the_seed_env():
+    for run in R.run_list("phase1"):
+        env = run["client_env"]
+        assert env["TTD_EXPLICIT_LORA_SEED"] == "1" and env["TTD_M0_LORA_SEED"] == str(run["seed"])
+        assert env["SKYRL_RUN_ID"] == run["run"]
+
+
+def test_campaign_storage_is_us_east5():
+    assert R.CAMPAIGN["bucket"] == "gs://sk7524-tinker-tpu-us-east5" and R.CAMPAIGN["zone"] == "us-east5-a"
+    for problem in R.PROBLEMS:
+        assert R.profile_fields(problem, "gemma")["bucket"] == R.CAMPAIGN["bucket"]
+
+
+TEMPLATE = ROOT / "tpu/swarm/ray_train/profiles/rebut-seedctl-erdos-qwen-s6.v5p128.json"
+
+
+def _built(problem, model, seed):
+    pytest.importorskip("jax")
+    import json as _json
+    from tpu.swarm.ray_train.config import Config
+    template = _json.loads(TEMPLATE.read_text())
+    run_id = f"phase1-{problem}-{model}-s{seed}"
+    raw = R.build_profile(template, problem, model, seed, run_id)
+    return raw, Config.from_dict(raw)
+
+
+ONPREM_RUNS = [(r["problem"], r["model"], r["seed"]) for r in R.run_list("phase1") if r["kind"] == "onprem"]
+
+
+def test_eighteen_onprem_runs():
+    assert len(ONPREM_RUNS) == 18
+
+
+@pytest.mark.parametrize("problem,model,seed", ONPREM_RUNS)
+def test_every_onprem_phase1_trainer_profile_builds_and_validates(problem, model, seed, tmp_path):
+    raw, config = _built(problem, model, seed)
+    text = __import__("json").dumps(raw)
+    assert "us-central1" not in text and raw["bucket"] == R.CAMPAIGN["bucket"]
+    assert config.model_preset == R.MODELS[model].profile["model_preset"]
+    assert (config.client_context_window, config.client_phase1_max_tokens) == (28672, 22528)
+    env = config.client_env
+    assert env["TTD_M0_LORA_SEED"] == str(seed) and env["TTD_EXPLICIT_LORA_SEED"] == "1"
+    assert env["TTD_REJECT_TRUNCATED"] == "1" and "TTD_ERDOS_PROMPT" not in env
+    from tpu.swarm.ray_train.commands import client_environment
+    client = client_environment(config, tmp_path, "10.0.0.1")
+    if problem == "kakeya":
+        assert config.grading_families == {"kakeya": {"slots_per_host": 56, "cpus": 1, "memory_gib": 2,
+                                                      "memory_max_gib": 4}}
+        assert config.grading_service_cpus == 48 and client["TTD_EVAL_BACKEND"] == "hybrid"
+    else:
+        assert config.science_task == "ahc" and config.grading.farm_only and config.grading_farm_transport
+        assert config.grading_families["ahc"]["cpus"] == 33 and client["SCIENCE_AHC_SLOTS"] == "32"
+        from tpu.science.training_env import ahc_contract_from_env
+        assert ahc_contract_from_env(client)["program_cpus"] == 33
+
+
+@pytest.mark.parametrize("slots", [None, "64", "31"])
+def test_ahc_trainer_refuses_a_box_width_that_is_not_the_farms(slots):
+    pytest.importorskip("jax")
+    import json as _json
+    from tpu.swarm.ray_train.config import Config
+    raw = R.build_profile(_json.loads(TEMPLATE.read_text()), "ahc024", "qwen", 1, "t")
+    if slots is None:
+        raw["client_env"].pop("SCIENCE_AHC_SLOTS")
+    else:
+        raw["client_env"]["SCIENCE_AHC_SLOTS"] = slots
+    with pytest.raises(ValueError, match="SCIENCE_AHC_SLOTS"):
+        Config.from_dict(raw)
+
+
+def test_inkling_phase1_client_envs():
+    runs = [r for r in R.run_list("phase1") if r["kind"] == "tinker"]
+    assert len(runs) == 6
+    for run in runs:
+        env = run["client_env"]
+        assert env["TTD_REJECT_TRUNCATED"] == "0" and env["TTD_FIXED_THINK_TOKENS"] == "22000"
+        assert env["TTD_M0_LORA_SEED"] == str(run["seed"])
+        if run["problem"] == "kakeya":
+            assert env["TTD_EVAL_BACKEND"] == "farm" and env["KAKEYA_BUDGET_S"] == "300"
+        else:
+            assert env["SCIENCE_AHC_SLOTS"] == "32" and "```cpp" in _decoded(env["TTD_ANSWER_CUE"])
+
+
+def test_prompts_match_the_registry_sha():
+    pytest.importorskip("numpy")
+    import hashlib
+    from tpu.science.tools.probe_grade_kakeya import seed_prompt
+    from tpu.science.training_env import candidate_prompt
+    kakeya, ahc = seed_prompt(), candidate_prompt("ahc")
+    assert "Runtime: Python 3.11, numpy 2.4, scipy 1.17. Use np.trapezoid (np.trapz was removed)." in kakeya
+    assert hashlib.sha256(kakeya.encode()).hexdigest() == R.PROBLEMS["kakeya"].prompt_sha256
+    assert hashlib.sha256(ahc.encode()).hexdigest() == R.PROBLEMS["ahc024"].prompt_sha256
+
+
+def test_kakeya_preamble_aliases_np_trapz(monkeypatch):
+    np = pytest.importorskip("numpy")
+    from tpu.science import kakeya_verify as kv
+    if hasattr(np, "trapz"):
+        monkeypatch.delattr(np, "trapz")       # as on the farm runtime (numpy 2.4)
+    source = kv.preamble(kv.keich_intercepts()) + "def run():\n    return float(np.trapz([1.0, 2.0, 3.0]))\n"
+    namespace = {}
+    exec(compile(source, "candidate", "exec"), namespace)
+    assert namespace["run"]() == 4.0 and np.trapz is np.trapezoid

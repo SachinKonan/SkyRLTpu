@@ -343,7 +343,7 @@ def test_grading_service_validates_ahc_requests():
     from types import SimpleNamespace
     from tpu.swarm.ray_train.grading_service import GradingService
     service = GradingService.__new__(GradingService)  # validation only: no event loop, no Ray
-    service.families = {'ahc': dict(slots_per_host=2, cpus=65, memory_gib=68)}
+    service.families = {'ahc': dict(slots_per_host=2, cpus=33, memory_gib=36)}
     service.settings = SimpleNamespace(stdout_limit_bytes=16384)
     body = lambda **spec: dict(request_id='0' * 32, task='ahc', spec=dict(dict(source='int main(){}',
                                                                                resource_contract=res.contract()), **spec))
@@ -361,9 +361,10 @@ def test_config_ahc_family_defaults():
     config = Config(run_id='t', accelerator='tpu-v6e-8', hosts=1, bucket='gs://b', base_bundle='x',
                     base_bundle_sha256='0' * 64, grading=Grading(families={'ahc': {}}),
                     client_env={'TTD_ENV': 'science_ahc'})
-    assert config.grading_families['ahc'] == dict(slots_per_host=1, cpus=65, memory_gib=68, memory_max_gib=68)
+    # Campaign width 32 (registry SCIENCE_AHC_SLOTS): 33 physical cores, 36 GiB, one box per host.
+    assert config.grading_families['ahc'] == dict(slots_per_host=1, cpus=33, memory_gib=36, memory_max_gib=36)
     assert config.science_task == 'ahc' and config.grading_science_task == 'ahc'
-    assert res.contract()['program_cpus'] == 65 and res.contract()['program_memory_gib'] == 68
+    assert res.contract()['program_cpus'] == 33 and res.contract()['program_memory_gib'] == 36
 
 
 def test_overlay_ships_the_ahc_files_only_to_ahc_profiles():

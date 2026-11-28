@@ -152,6 +152,7 @@ The grader prepends these definitions to your module; do not import or redefine 
   the grader recomputes the area itself.
 - Allowed imports: numpy, scipy, math, random, time, itertools, functools, heapq, collections.
   No filesystem, network, subprocess, threads, multiprocessing or dynamic code execution.
+- Runtime: Python 3.11, numpy 2.4, scipy 1.17. Use np.trapezoid (np.trapz was removed).
 - Resources: {CPUS} CPU core and {RESERVED_GIB} GiB (killed above {KILL_GIB} GiB). The budget is
   {BUDGET} s wall including import and the process is killed at {BUDGET} s: return by about
   {RETURN_BY} s (use time.monotonic()).

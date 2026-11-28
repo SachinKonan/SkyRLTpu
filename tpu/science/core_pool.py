@@ -280,6 +280,9 @@ def try_acquire(cpus, memory_gib, *, root=None, physical=False, cpu_root=None, s
                 chosen = _choose(list(probes), cpus, nodes)
                 if chosen is None:
                     return None
+                # Host load at the moment of admission (logged with the grade, to check later what it ran beside).
+                stack.admission = dict(mode='threads', pool_cpus=len(document['grading']),
+                                       busy_cpus=len(document['grading']) - len(probes), granted=len(chosen))
                 for cpu in chosen:
                     stack.enter_context(probes.pop(cpu))
             finally:
@@ -344,6 +347,10 @@ def _try_acquire_physical(document, cpus, memory_gib, root, cpu_root, single_nod
                 chosen = _choose(list(free), cpus, nodes)
                 if chosen is None or (single_node and len({nodes[c] for c in chosen}) > 1):
                     return None
+                # Host load at the moment of admission: whole cores held by other grades (any family), out of the
+                # pool's whole cores, before this grade's own.
+                stack.admission = dict(mode='physical', pool_cores=len(cores), busy_cores=len(cores) - len(free),
+                                       granted=len(chosen))
                 for run_cpu in chosen:
                     for handle in free.pop(run_cpu):
                         stack.enter_context(handle)
