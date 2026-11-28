@@ -509,6 +509,31 @@ class MultiRunBorrower:
         counts = await asyncio.gather(*(m.cancel_remote_work(reason) for m in members), return_exceptions=True)
         return {m.url: (None if isinstance(c, BaseException) else c) for m, c in zip(members, counts)}
 
+    def phase_state(self):
+        """What reopen_phase needs to undo a cut-off end()."""
+        return self.phase, {url: (m.phase, m.model, m.phase_archive, m.phase_expected_n)
+                            for url, m in self.members.items()}
+
+    def reopen_phase(self, saved):
+        """Undo an end() that was cancelled part-way (cancel_inflight_on_commit: a commit drain timed out).
+
+        RunBorrower.end closes each member's remote admission (phase = None) before it waits for the member's
+        groups, so a cancelled end() leaves this phase open with closed members: every group would get None until
+        the next successful commit. Reopen the members that end() closed, for the phase that is still open; a phase
+        whose end() completed stays ended (the client's next begin reopens it)."""
+        phase, members = saved
+        if phase is None or self.phase != phase:
+            return False
+        for url, (member_phase, model, archive, expected_n) in members.items():
+            member = self.members.get(url)
+            if member is not None and member_phase is not None and member.phase is None:
+                member.phase, member.model = member_phase, model
+                member.phase_archive, member.phase_expected_n = archive, expected_n
+                member.touch(member_phase)
+        self.wake.set()  # reconcile retries any publication end() cancelled
+        self._event('phase_reopened', phase=phase)
+        return True
+
     async def end(self, phase=None):
         if phase is not None and phase != self.phase:
             return False

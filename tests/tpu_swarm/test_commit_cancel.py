@@ -342,7 +342,7 @@ def test_handoff_during_cancel_work_never_cancels_the_new_owner(tmp_path, monkey
                                                                        farm_cancel_grace_seconds=600))
             seen = []
 
-            async def cancel_inflight():
+            async def cancel_inflight(epoch=None):
                 seen.append(gateway.lease['owner_run'] if gateway.lease else None)
                 await asyncio.sleep(0.1)  # a slow engine: the waiting acquire must not slip in meanwhile
                 return {'cancelled': 1}
@@ -382,7 +382,7 @@ def test_stalled_engine_cancel_is_bounded(tmp_path, monkeypatch):
     async def run():
         async with farm(tmp_path, monkeypatch) as (client, gateway, _, __, entered, finish):
             gateway.engine_cancel_timeout_s = 0.2
-            gateway.engines[0].cancel_inflight = Remote(lambda: asyncio.Event().wait())  # never answers
+            gateway.engines[0].cancel_inflight = Remote(lambda epoch=None: asyncio.Event().wait())  # never answers
             headers = await leased_with_adapter(client)
             response = await asyncio.wait_for(client.post('/skyrl/v1/lease/cancel_work', headers=headers, json={}), 2)
             assert response.status_code == 200
@@ -476,23 +476,41 @@ def test_cancel_work_leaves_grading_and_tokenize_running(tmp_path, monkeypatch):
 def test_engine_error_inside_the_cancel_window_is_not_an_engine_failure(tmp_path, monkeypatch):
     from tests.tpu_swarm.test_farm_leases import Remote
 
+    class TaskCancelledError(Exception):
+        pass
+
     async def run():
         async with farm(tmp_path, monkeypatch) as (client, gateway, _, __, entered, finish):
             failures = []
             gateway.catalog.fail = Remote(lambda reason: failures.append(reason))
-            gateway.engines[0].cancel_inflight = Remote(lambda: {'cancelled': 1})
+            killed = asyncio.Event()
+            gateway.engines[0].cancel_inflight = Remote(lambda epoch=None: killed.set() or {'cancelled': 1})
 
             async def generate(payload):
-                raise RuntimeError('ray.exceptions.RayTaskError: request aborted')  # what our cancel looks like
+                if payload.get('block'):
+                    entered.set()
+                    await killed.wait()
+                    raise RuntimeError('request aborted')  # what our engine cancel looks like through Ray
+                if payload.get('named'):
+                    raise TaskCancelledError('not ours')
+                raise RuntimeError('engine died')
             gateway.engines[0].generate = Remote(generate)
             headers = await leased_with_adapter(client)
-            assert (await client.post('/skyrl/v1/lease/cancel_work', headers=headers, json={})).status_code == 200
-            inside = await client.post('/v1/completions', json={'model': 'A'}, headers=headers)
-            assert inside.status_code == 409 and failures == []
-            gateway.engine_cancel_until = 0  # outside the window an engine error is still fatal (restart_limit 0)
+            # No cancel issued: every engine error is an engine failure, whatever its name (as before the flag).
+            with pytest.raises(TaskCancelledError):
+                await client.post('/v1/completions', json={'model': 'A', 'named': True}, headers=headers)
+            assert failures == ['local generation failed']
+            # A request admitted before our engine cancel and killed by it: a clean 409, no catalog.fail.
+            generation = asyncio.create_task(client.post('/v1/completions', json={'model': 'A', 'block': True},
+                                                         headers=headers))
+            await asyncio.wait_for(entered.wait(), 1)
+            assert await gateway.cancel_engines(gateway.lease) == 1  # the engine cancel races the task cancel
+            response = await generation
+            assert response.status_code == 409 and failures == ['local generation failed']
+            # Admitted after the cancel, inside the window: still an engine failure (restart_limit 0 is fatal).
             with pytest.raises(RuntimeError):
                 await client.post('/v1/completions', json={'model': 'A'}, headers=headers)
-            assert failures == ['local generation failed']
+            assert failures == ['local generation failed'] * 2
     asyncio.run(run())
 
 
@@ -557,15 +575,201 @@ def test_trainer_does_not_charge_a_commit_cancelled_group_to_the_farm(tmp_path):
         assert member.lease.active == 0 and member.lease.ready and not member.lease.lost.is_set()
         assert any(e.endswith('generation_commit_cancelled') for e, _ in events)
         assert not any(e.endswith('health_paused') or e.endswith('heartbeat_failed') for e, _ in events)
-        # Outside the window the same farm-side cancel is charged as before (409: the lease is dropped).
-        other = borrower.members['http://farm2']
-        other.commit_cancel_until = 0
-        charged = asyncio.create_task(other.generate(PAYLOAD, 0, 0, prefer_remote=True))
-        await until(lambda: any(h == 'farm2' for h, _ in farm.jobs.values()))
-        farm.cancel_host('farm2')  # the farm cancels it, but we never asked: a farm failure
+        # A group started AFTER the acknowledged cancel is charged as before (409: the lease is dropped).
+        charged = asyncio.create_task(member.generate(PAYLOAD, 0, 0, prefer_remote=True))
+        await until(lambda: any(h == 'farm1' for h, _ in farm.jobs.values()))
+        farm.cancel_host('farm1')  # the farm cancels it, but we never asked: a farm failure
         assert await asyncio.wait_for(charged, 5) is None
-        assert other.lease.lost.is_set()
+        assert member.lease.lost.is_set()
     with_multi_farm(CancellingFarm, tmp_path, operation)
+
+
+def test_only_requests_an_acknowledged_cancel_covered_go_uncharged(tmp_path):
+    async def operation(borrower, farm, archive, events):
+        await borrower.reserve()
+        await borrower.begin('phase-1', 'Qwen/Qwen3.5-27B', archive, expected_n=2)
+        await until(lambda: len(eligible(borrower)) == 2)
+        farm.mode['farm1'] = farm.mode['farm2'] = 'queued'
+        farm1, farm2 = borrower.members['http://farm1'], borrower.members['http://farm2']
+        groups = [asyncio.create_task(borrower.generate(PAYLOAD, farm=url)) for url in ('http://farm1', 'http://farm2')]
+        await until(lambda: farm1.lease.active == 1 and farm2.lease.active == 1)
+        assert await borrower.cancel_remote_work('adapter commit v2') == {'http://farm1': 3, 'http://farm2': None}
+        # farm1 acknowledged: exactly its in-flight request is ours; farm2 answered 404: nothing is exempt.
+        assert farm1.commit_cancelled == set(farm1.requests_in_flight) and len(farm1.commit_cancelled) == 1
+        assert farm2.commit_cancelled == set()
+        for group in groups:
+            group.cancel()
+        await asyncio.gather(*groups, return_exceptions=True)
+        assert farm1.commit_cancelled == set() and farm1.requests_in_flight == {}
+    with_multi_farm(CancelFarm, tmp_path, operation)
+
+
+def test_late_engine_cancel_never_reaches_a_successor_lease(tmp_path, monkeypatch):
+    """A detached cancel RPC (its caller timed out, the engine runs it later) is fenced inside the engine."""
+    from types import SimpleNamespace
+    from tpu.swarm.ray_train import serving
+    from tests.tpu_swarm.test_farm_leases import Remote
+
+    async def run():
+        async with farm(tmp_path, monkeypatch) as (client, gateway, _, __, entered, finish):
+            gateway.config = replace(gateway.config, inference=replace(gateway.config.inference,
+                                                                       farm_cancel_grace_seconds=600))
+            gateway.engine_cancel_timeout_s = 0.2
+            vllm_started, release = asyncio.Event(), asyncio.Event()
+
+            async def vllm(request):
+                vllm_started.set()
+                await release.wait()
+                return httpx.Response(200, json={'choices': [{'text': 'x'}]})
+            # The real Engine methods over a fake vLLM.
+            engine = object.__new__(serving.Engine.func_or_class)
+            engine.retiring, engine.url, engine.key = False, 'http://vllm', 'engine-0'
+            engine.http = httpx.AsyncClient(transport=httpx.MockTransport(vllm))
+
+            async def ensure_adapter(model):
+                pass
+            engine.ensure_adapter = ensure_adapter
+            late = []
+
+            class Detached:
+                def remote(self, *args):
+                    # The engine runs the cancel 0.5 s later; the caller never hears back.
+                    async def later():
+                        await asyncio.sleep(0.5)
+                        late.append(await engine.cancel_inflight(*args))
+                    late_task = asyncio.get_running_loop().create_task(later())
+                    gateway._late_cancel = late_task
+                    return asyncio.Event().wait()
+            gateway.engines[0] = SimpleNamespace(generate=Remote(engine.generate), tokenize=gateway.engines[0].tokenize,
+                                                 cancel_inflight=Detached())
+            headers = await leased_with_adapter(client)
+            gateway.lease['deadline'] = 0  # expired: the next owner may take over once the old work drained
+            response = await client.post('/skyrl/v1/lease/cancel_work', headers=headers, json={})
+            assert response.status_code == 200 and events_of(gateway, 'engine_cancel_timeout')
+            granted = (await client.post('/acquire_lease', json={'owner_run': 'next-trainer'})).json()
+            successor = asyncio.create_task(client.post('/v1/completions', json={'model': gateway.config.model},
+                                                        headers={'X-Lease-ID': granted['lease_id']}))
+            await asyncio.wait_for(vllm_started.wait(), 1)
+            await asyncio.wait_for(gateway._late_cancel, 2)
+            assert late == [{'key': 'engine-0', 'cancelled': 0}]  # the late cancel found nothing of its epoch
+            assert not successor.done()
+            release.set()
+            assert (await successor).status_code == 200
+            await engine.http.aclose()
+    asyncio.run(run())
+
+
+def test_borrower_stage_timeout_reopens_the_real_borrowers_phase(tmp_path, monkeypatch):
+    async def run():
+        async with trainer_ingress(tmp_path, monkeypatch, CancelFarm) as (http, gateway, farm, events):
+            gateway.commit_drain_timeout_s = 0.5
+            farm.mode['farm1'] = farm.mode['farm2'] = 'queued'
+            # A group the commit cannot cancel (not tracked by this ingress) holds farm1's end() past the bound.
+            stuck = asyncio.create_task(gateway.borrower.generate(
+                dict(model=gateway.config.model, prompt=[1, 2], n=2, max_tokens=4), farm='http://farm1'))
+            await until(lambda: gateway.borrower.members['http://farm1'].lease.active == 1)
+            commit = await asyncio.wait_for(http.post('/skyrl/v1/upload_lora_adapter?lora_name=v2',
+                                                      content=b'adapter v2'), 5)
+            assert commit.status_code == 503 and 'borrowed generation' in commit.text
+            # The cut-off end() is undone: the phase and every member serve again, admission is open.
+            assert gateway.borrower.phase == 'phase1' and not gateway.updating and gateway.version is None
+            assert all(m.phase == 'phase1' for m in gateway.borrower.held())
+            assert len(gateway.borrower.eligible_members()) == 2
+            assert any(e == 'borrow_phase_reopened' or e == 'phase_reopened' for e, _ in events)
+            farm.mode['farm1'] = farm.mode['farm2'] = 'ok'
+            served = await asyncio.wait_for(http.post('/v1/completions', json=dict(
+                model=gateway.config.model, prompt=[1, 2], n=2, max_tokens=4)), 10)
+            assert served.status_code == 200
+            assert (await asyncio.wait_for(stuck, 5))['choices']
+            retry = await asyncio.wait_for(http.post('/skyrl/v1/upload_lora_adapter?lora_name=v2',
+                                                     content=b'adapter v2'), 10)
+            assert retry.status_code == 200 and gateway.version == 'v2'
+    asyncio.run(run())
+
+
+def test_a_cancelled_upload_reopens_admission_it_closed(tmp_path, monkeypatch):
+    async def run():
+        async with farm(tmp_path, monkeypatch) as (client, gateway, _, __, entered, finish):
+            assert not gateway.config.inference.cancel_inflight_on_commit
+            headers = await leased_with_adapter(client)
+            generation = asyncio.create_task(client.post('/v1/completions', json={'model': 'A', 'block': True},
+                                                         headers=headers))
+            await asyncio.wait_for(entered.wait(), 1)
+            before = set(gateway.inflight)
+            upload = asyncio.create_task(client.post('/skyrl/v1/upload_lora_adapter?lora_name=B&previous_lora_name=A',
+                                                     content=b'weights-B', headers=headers))
+            await until(lambda: gateway.updating, 2)  # draining behind the generation
+            (task,) = set(gateway.inflight) - before
+            task.cancel()
+            assert (await upload).status_code != 200
+            assert not gateway.updating and gateway.version == 'A'
+            assert (await client.post('/v1/completions', json={'model': 'A'}, headers=headers)).status_code == 200
+            finish.set()
+            assert (await generation).status_code == 200
+    asyncio.run(run())
+
+
+def test_a_farm_that_could_not_be_told_is_asked_again(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    async def run():
+        async with farm(tmp_path, monkeypatch) as (client, gateway, _, __, entered, finish):
+            answers = [{'http://farm1': 1, 'http://farm2': None}, {'http://farm1': 0, 'http://farm2': 2}]
+            asked = []
+
+            async def cancel_remote_work(reason):
+                asked.append(reason)
+                return answers[len(asked) - 1]
+            gateway.borrower = SimpleNamespace(cancel_remote_work=cancel_remote_work)
+            for _ in range(3):
+                await gateway.cancel_generation_for_commit('adapter commit v2')
+            assert asked == ['adapter commit v2'] * 2  # again on the next round, then not once all were told
+            gateway.borrower = None
+    asyncio.run(run())
+
+
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def trainer_ingress(tmp_path, monkeypatch, farm_type):
+    """A remote-only trainer ingress with the flag on, the real MultiRunBorrower, two fake farms, phase begun."""
+    import inspect
+    from types import SimpleNamespace
+    from tpu.swarm.ray_train import serving
+    from tpu.swarm.ray_train.multi_borrowing import MultiRunBorrower
+    from tests.tpu_swarm.test_farm_leases import Remote
+    raw = Config.load(base.PROFILE).to_dict()
+    raw['root'] = str(tmp_path)
+    raw['inference'].update(external_pool_urls={raw['model']: ['http://farm1', 'http://farm2']},
+                            external_pool_heartbeat_seconds=1, external_pool_rpc_timeout=2,
+                            external_pool_health_grace_seconds=1, external_pool_lease_seconds=30,
+                            external_pool_prepare_timeout=20, cancel_inflight_on_commit=True)
+    cfg = Config.from_dict(raw)
+    snapshot = dict(fatal_error=None, version=None, versions=[], expected=[], replicas=[], starts={}, exhausted=[])
+    catalog = SimpleNamespace(snapshot=Remote(lambda: snapshot), commit=Remote(lambda *a: None))
+    gateway = serving.Ingress.func_or_class.__mro__[1](cfg.to_dict(), [], catalog, [])
+    farm = farm_type()
+    events = []
+    client = httpx.AsyncClient(transport=httpx.MockTransport(farm))
+    await gateway.http.aclose()
+    gateway.http = client
+    gateway.borrower = MultiRunBorrower(cfg, client, lambda event, **fields: events.append((event, fields)))
+    gateway.scheduler.farms = gateway.borrower.eligible_pools
+    gateway.scheduler.report = lambda event, **fields: events.append((event, fields))
+    monkeypatch.setattr(serving.serve, 'get_replica_context', lambda: SimpleNamespace(servable_object=gateway))
+    app = inspect.getclosurevars(serving.Ingress.func_or_class.__init__).nonlocals['frozen_app_or_func']
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://local') as http:
+            assert (await http.post('/skyrl/v1/borrowing/reservation', json=dict(
+                run_id=cfg.run_id, instance=gateway.borrowing_instance, action='acquire'))).status_code == 200
+            assert (await http.post('/skyrl/v1/borrowing/begin',
+                    json={'phase_id': 'phase1', 'bootstrap': True, 'expected_n': 2})).status_code == 200
+            await until(lambda: len(gateway.borrower.eligible_members()) == 2)
+            yield http, gateway, farm, events
+    finally:
+        await gateway.borrower.close()
+        await client.aclose()
 
 
 def test_trainer_ingress_commit_cancels_borrowed_groups_and_stragglers(tmp_path, monkeypatch):

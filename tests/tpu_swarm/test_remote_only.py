@@ -914,7 +914,7 @@ def test_expired_lease_cancels_inflight_work_and_frees_the_farm(tmp_path, monkey
             quarantined = asyncio.Event()
             gateway.catalog.quarantine = Remote(lambda reason: quarantined.set())
             engine_cancels = []
-            gateway.engines[0].cancel_inflight = Remote(lambda: engine_cancels.append(1) or {'cancelled': 1})
+            gateway.engines[0].cancel_inflight = Remote(lambda epoch=None: engine_cancels.append(1) or {'cancelled': 1})
             lease = (await client.post('/acquire_lease', json={'owner_run': 'lost-trainer'})).json()
             request = asyncio.create_task(client.post('/v1/completions',
                 json={'model': gateway.config.model, 'block': True}, headers={'X-Lease-ID': lease['lease_id']}))

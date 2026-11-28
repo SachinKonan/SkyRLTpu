@@ -21,8 +21,10 @@ from .events import emit
 from .request_protocol import Config as Config_protocol
 from .process import Process
 
-# After our own engine cancel_inflight, engine requests failing within this window are cancels, not engine failures.
-ENGINE_CANCEL_WINDOW_S = 30
+# Payload key (popped by Engine.generate, never sent to vLLM): the ingress's cancel epoch at admission. An engine
+# cancel_inflight(epoch) cancels only completions admitted at or before that epoch, so a cancel that arrives late
+# (its caller timed out) can never reach work admitted after it, e.g. a successor lease's.
+CANCEL_EPOCH_KEY = '_skyrl_cancel_epoch'
 # One engine's cancel_inflight may take this long; a stalled engine is reported and skipped (the drain bound is the
 # backstop).
 ENGINE_CANCEL_TIMEOUT_S = 10
@@ -221,9 +223,11 @@ class Engine:
                 archive.unlink()
             self.version = version
 
-    async def cancel_inflight(self):
-        """Disconnect every in-flight completion so vLLM aborts the work."""
-        pending = [task for task in getattr(self, 'pending', ()) if not task.done()]
+    async def cancel_inflight(self, epoch=None):
+        """Disconnect in-flight completions so vLLM aborts the work: every one, or with ``epoch`` only those the
+        ingress admitted at or before that cancel epoch (CANCEL_EPOCH_KEY)."""
+        pending = [task for task, tag in list(getattr(self, 'pending', {}).items())
+                   if not task.done() and (epoch is None or tag is None or tag <= epoch)]
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
@@ -232,11 +236,12 @@ class Engine:
     async def generate(self, payload):
         if self.retiring:
             raise RuntimeError('engine is retired')
+        epoch = payload.pop(CANCEL_EPOCH_KEY, None) if isinstance(payload, dict) else None
         await self.ensure_adapter(payload["model"])
         if not hasattr(self, 'pending'):
-            self.pending = set()
+            self.pending = {}  # in-flight completion task -> its cancel epoch
         request = asyncio.create_task(self.http.post(self.url + "/v1/completions", json=payload))
-        self.pending.add(request)
+        self.pending[request] = epoch
         try:
             response = await request
             response.raise_for_status()
@@ -268,7 +273,7 @@ class Engine:
                 print(message, flush=True)
             raise RuntimeError(message) from exc
         finally:
-            self.pending.discard(request)
+            self.pending.pop(request, None)
         result = response.json()
         # Which run, hardware and engine produced these tokens. A borrower
         # returns a farm's response verbatim, so the trainer can attribute
@@ -352,8 +357,11 @@ class Ingress:
         # Tracked generation tasks (a subset of inflight) and why a tracked task was cancelled, for the error the
         # caller sees (cancel_inflight_on_commit / lease cancel_work).
         self.generation_tasks = set()
-        self.engine_cancel_until = 0.0
+        # Each engine cancel we issue targets the current epoch and starts a new one; requests carry their
+        # admission epoch to the engine (CANCEL_EPOCH_KEY), so only requests of a cancelled epoch are clean cancels.
+        self.engine_epoch = 0
         self.commit_cancel_reason = None
+        self.commit_cancel_retry = False  # a farm could not be told: ask again on the next straggler round
         # Bounds (instance attributes: Serve pickles this class with a copy of the module globals).
         self.engine_cancel_timeout_s = ENGINE_CANCEL_TIMEOUT_S
         self.commit_drain_timeout_s = COMMIT_DRAIN_TIMEOUT_S
@@ -450,37 +458,37 @@ class Ingress:
             count += 1
         return count
 
-    def engine_cancel_error(self, exc):
-        """An engine request killed by our own cancel_inflight (lease cancel / commit cancel) is a clean cancel,
-        not an engine failure: never let it reach catalog.fail (fatal on restart_limit 0 farms)."""
-        if time.monotonic() < self.engine_cancel_until:
-            return True
-        seen = exc
-        for _ in range(4):
-            if seen is None:
-                break
-            if isinstance(seen, asyncio.CancelledError) or type(seen).__name__ in (
-                    'TaskCancelledError', 'RequestCancelledError', 'CancelledError'):
-                return True
-            seen = getattr(seen, 'cause', None) or seen.__cause__
-        return False
+    def engine_cancel_error(self, epoch):
+        """True when a request admitted in cancel epoch ``epoch`` failed after an engine cancel_inflight we issued
+        for that epoch (lease-expiry cancel, the owner's cancel_work, a commit cancel): a clean cancel, not an engine
+        failure, so it never reaches catalog.fail (fatal on restart_limit 0 farms). Requests admitted after the
+        cancel are later epochs and fail as before; with no cancel issued this is always False."""
+        return epoch < self.engine_epoch
+
+    def engine_payload(self, index, method, payload, epoch):
+        """The payload for engine ``index``, tagged with the admission epoch when that engine can be cancelled."""
+        if method != 'generate' or getattr(self.engines[index], 'cancel_inflight', None) is None:
+            return payload
+        return dict(payload, **{CANCEL_EPOCH_KEY: epoch})
 
     async def cancel_engines(self, lease=None):
-        """Disconnect every local engine's in-flight completions so vLLM aborts them. Requests failing within the
-        next ENGINE_CANCEL_WINDOW_S seconds count as cancelled, not as engine failures (engine_cancel_error).
+        """Disconnect the local engines' in-flight completions admitted so far (this cancel epoch) so vLLM aborts
+        them; those requests then count as cancelled, not as engine failures (engine_cancel_error).
 
         An engine cancel kills ALL of that engine's completions, so with a ``lease`` it runs only while that lease
         still holds the farm, under the condition lock: a handoff (acquire_lease grants under it) and every new
-        admission wait until the engines were told, so a new owner's work is never cancelled. Each engine is
-        bounded by ENGINE_CANCEL_TIMEOUT_S."""
+        admission wait until the engines were told, so a new owner's work is never cancelled. The engines are
+        told concurrently, so the lock is held at most ENGINE_CANCEL_TIMEOUT_S in total. A call abandoned at that
+        bound may still run on the engine later, but it carries this cancel's epoch: work admitted after it (a new
+        owner's included) is a later epoch, which Engine.cancel_inflight leaves alone."""
         cancels = [c for c in (getattr(engine, 'cancel_inflight', None) for engine in self.engines) if c is not None]
         if not cancels:
             return 0
 
-        async def one(cancel):
+        async def one(cancel, epoch):
             try:
                 async with asyncio.timeout(self.engine_cancel_timeout_s):
-                    await cancel.remote()
+                    await cancel.remote(epoch)
                 return 1
             except TimeoutError:
                 emit(self.run / 'inference-events.jsonl', 'engine_cancel_timeout',
@@ -489,16 +497,19 @@ class Ingress:
                 emit(self.run / 'inference-events.jsonl', 'engine_cancel_failed', reason=type(exc).__name__)
             return 0
 
+        async def tell():
+            epoch = self.engine_epoch
+            self.engine_epoch += 1  # admitted from now on: not this cancel's (synchronous with the check above)
+            return sum(await asyncio.gather(*(one(c, epoch) for c in cancels)))
+
         if lease is None:
-            self.engine_cancel_until = time.monotonic() + ENGINE_CANCEL_WINDOW_S
-            return sum(await asyncio.gather(*(one(c) for c in cancels)))
+            return await tell()
         async with self.condition:
             if self.lease is not lease:
                 emit(self.run / 'inference-events.jsonl', 'engine_cancel_skipped', lease_id=lease['lease_id'],
                      reason='lease changed hands')
                 return 0
-            self.engine_cancel_until = time.monotonic() + ENGINE_CANCEL_WINDOW_S
-            return sum(await asyncio.gather(*(one(c) for c in cancels)))
+            return await tell()
 
     async def cancel_lease_work(self, lease, reason, *, owner=False):
         """Cancel in-flight generation admitted under ``lease`` (uploads finish).
@@ -533,8 +544,10 @@ class Ingress:
         self.commit_cancel_reason = reason
         remote = None
         cancel_remote = getattr(self.borrower, 'cancel_remote_work', None)
-        if cancel_remote is not None and (first or groups or count):
+        if cancel_remote is not None and (first or groups or count or self.commit_cancel_retry):
             remote = await cancel_remote(reason)
+            told = remote.values() if isinstance(remote, dict) else [remote]
+            self.commit_cancel_retry = any(value is None for value in told)
         engines = 0
         if not self.borrower and (first or groups or count):
             # A farm (local engines): make vLLM abort them. A farm commit holds upload_lock under the owner's
@@ -549,7 +562,10 @@ class Ingress:
         """cancel_inflight_on_commit: the borrower's end() closes remote admission and waits for the borrowed
         requests (lease.active == 0). A group admitted between the first cancel and that close would hold it for a
         whole generation, so keep cancelling stragglers while it drains; fail with a 503 after
-        COMMIT_DRAIN_TIMEOUT_S instead of waiting forever (nothing has been committed or closed on this ingress)."""
+        COMMIT_DRAIN_TIMEOUT_S instead of waiting forever. Nothing is committed then, and the cut-off end() is
+        undone (MultiRunBorrower.reopen_phase): the members it closed serve the still-open phase again, exactly as
+        before the commit was attempted."""
+        saved = getattr(self.borrower, 'phase_state', lambda: None)()
         ending = asyncio.ensure_future(self.borrower.end())
         deadline = time.monotonic() + self.commit_drain_timeout_s
         try:
@@ -564,7 +580,12 @@ class Ingress:
         finally:
             if not ending.done():  # timed out, or this upload was cancelled: never leave end() running orphaned
                 ending.cancel()
-                await asyncio.gather(ending, return_exceptions=True)
+                try:
+                    await asyncio.gather(ending, return_exceptions=True)
+                finally:
+                    reopen = getattr(self.borrower, 'reopen_phase', None)
+                    if saved is not None and reopen is not None:
+                        reopen(saved)
 
     async def watch_orphaned_lease(self):
         orphan, started, cancelled = None, None, False
@@ -1245,7 +1266,7 @@ class Ingress:
                 # owner or an invalid upload must never cancel the current owner's work.
                 validate()
                 identity, size = await receive()
-                self.commit_cancel_reason = None
+                self.commit_cancel_reason, self.commit_cancel_retry = None, False
                 await self.cancel_generation_for_commit(reason)
                 if self.borrower:
                     await self.end_borrower_for_commit(reason)
@@ -1255,27 +1276,39 @@ class Ingress:
                     await self.borrower.end()
                 previous = validate()
                 identity, size = await receive()
-            async with self.condition:
-                self.require_lease(request.headers.get("x-lease-id"))
-                set_updating = not self.updating
-                self.updating = True
-                if not commit_cancel:
-                    await self.condition.wait_for(lambda: self.active == 0)
-            if commit_cancel:
-                # Admission is closed now (updating): cancel whatever was admitted since, then drain (bounded).
-                await self.cancel_generation_for_commit(reason)
+            set_updating = False
+            try:
                 async with self.condition:
-                    try:
-                        await asyncio.wait_for(self.condition.wait_for(lambda: self.active == 0),
-                                               self.commit_drain_timeout_s)
-                    except (TimeoutError, asyncio.TimeoutError):
-                        if set_updating:
-                            self.updating = False  # nothing was committed: reopen admission on the old adapter
-                        self.condition.notify_all()
-                        emit(self.run / 'inference-events.jsonl', 'commit_drain_timeout', stage='ingress',
-                             version=version, active=self.active, seconds=self.commit_drain_timeout_s)
-                        raise HTTPException(503, f'commit drain timed out: {self.active} request(s) still active '
-                                                 f'after {self.commit_drain_timeout_s}s; nothing committed') from None
+                    self.require_lease(request.headers.get("x-lease-id"))
+                    set_updating = not self.updating
+                    self.updating = True
+                    if not commit_cancel:
+                        await self.condition.wait_for(lambda: self.active == 0)
+                if commit_cancel:
+                    # Admission is closed now (updating): cancel whatever was admitted since, then drain (bounded).
+                    await self.cancel_generation_for_commit(reason)
+                    async with self.condition:
+                        try:
+                            await asyncio.wait_for(self.condition.wait_for(lambda: self.active == 0),
+                                                   self.commit_drain_timeout_s)
+                        except (TimeoutError, asyncio.TimeoutError):
+                            # Nothing was committed: reopen admission on the old adapter. The borrower's phase
+                            # already ended cleanly (its end() completed), so the client's next begin reopens it.
+                            if set_updating:
+                                self.updating = False
+                            self.condition.notify_all()
+                            emit(self.run / 'inference-events.jsonl', 'commit_drain_timeout', stage='ingress',
+                                 version=version, active=self.active, seconds=self.commit_drain_timeout_s)
+                            raise HTTPException(503, f'commit drain timed out: {self.active} request(s) still '
+                                                     f'active after {self.commit_drain_timeout_s}s; nothing '
+                                                     'committed') from None
+            except asyncio.CancelledError:
+                # This upload was cancelled while draining, before any fanout: reopen admission on the committed
+                # adapter if this upload closed it. (A failed fanout still leaves admission closed on purpose.)
+                if set_updating:
+                    self.updating = False
+                    self.notify_soon()
+                raise
             started = time.monotonic()
 
             async def load(url):
@@ -1434,13 +1467,16 @@ class Ingress:
         return await self.finish_admitted("tokenize", payload, lease_id=request.headers.get("x-lease-id"))
 
     async def finish_admitted(self, method, payload, *, local_only=False, lease_id=None, session=None):
+        epoch = self.engine_epoch  # the caller admitted this request just now (no await in between)
+
         async def local(index):
             try:
-                return await getattr(self.engines[index], method).remote(payload)
+                return await getattr(self.engines[index], method).remote(
+                    self.engine_payload(index, method, payload, epoch))
             except Exception as exc:
                 if rejected := request_error(exc):
                     raise HTTPException(rejected.status_code, rejected.detail) from exc
-                if self.engine_cancel_error(exc):
+                if self.engine_cancel_error(epoch):
                     raise HTTPException(409, 'request cancelled') from exc
                 if method == 'generate' and self.config.inference.restart_limit == 0:
                     await self.catalog.fail.remote('local generation failed')
@@ -1481,11 +1517,12 @@ class Ingress:
                 weight = max(1, int(payload.get('n') or 1)) if method == 'generate' else 0
                 index = self.acquire_engine(payload["model"], weight, session)
                 try:
-                    return await getattr(self.engines[index], method).remote(payload)
+                    return await getattr(self.engines[index], method).remote(
+                        self.engine_payload(index, method, payload, epoch))
                 except Exception as exc:
                     if rejected := request_error(exc):
                         raise HTTPException(rejected.status_code, rejected.detail) from exc
-                    if self.engine_cancel_error(exc):
+                    if self.engine_cancel_error(epoch):
                         raise HTTPException(409, 'request cancelled') from exc
                     if method == "generate" and self.config.inference.restart_limit == 0:
                         await self.catalog.fail.remote('local generation failed')
