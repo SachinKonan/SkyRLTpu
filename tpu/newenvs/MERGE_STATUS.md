@@ -7,7 +7,7 @@ code, about 211 commits ahead of `agent/rq4-release`). Only committed work is me
 |---|---|---|---|
 | `worktree-train-faster` (base) | `da34d826` | everything up to "inference.cancel_inflight_on_commit" | |
 | `agent/ahc024-grader` | `91576928` | `6defc114` WIP checkpoint, `3a9aa2fe` probe grader + `feedback.ahc_extract_code`, `7aae2131` overlay ships the AHC grader files, `91576928` SMT-sibling refusal for 1-vCPU-per-case boxes | none (worktree clean) |
-| `agent/kakeya-grader` | `16e75070` | `306bf6aa` Kakeya-128 family (sandboxed runner, bounded JSON results, exact recheck, client env), `16e75070` 300 s budget, exit-class/wall-time metrics, offline probe grader | edits to `tests/tpu_swarm/test_kakeya_probe.py` and `tpu/science/tools/probe_grade_kakeya.py` in SkyRL-Main-infer-kakeya |
+| `agent/kakeya-grader` | `a786f6e6` | `306bf6aa` Kakeya-128 family (sandboxed runner, bounded JSON results, exact recheck, client env), `16e75070` 300 s budget, exit-class/wall-time metrics, offline probe grader (merge `2b506556`); `e80073d3` probe grader refuses duplicate input file names, `a786f6e6` probe summary counts valid programs below AlphaEvolve / the HorizonMath record (merge `22cfcac9`, no conflicts) | none (worktree clean at `a786f6e6`) |
 | discover `agent/newenvs` | `bc05f96` | see the submodule section | |
 
 ## Conflicts resolved
@@ -47,7 +47,7 @@ Everything else new is behind env switches.
 The SkyRL side of the cue (`7d763bbc`): SDK patch field, API types, futures replay, both forwarding routes, the
 vLLM sampling backend, and the reviewed native-contract fingerprints (helpers now pinned too).
 
-## Tests at 2b506556 (+ registry commit)
+## Tests
 
     PYTHONPATH=. uv run --isolated --extra dev --extra jax --extra tinker --extra ray \
         --with-editable third_party/discover pytest -q -p no:cacheprovider <files>
@@ -59,6 +59,8 @@ vLLM sampling backend, and the reviewed native-contract fingerprints (helpers no
   `test_native_training.py::test_reject_unsupported_native_min_thinking_and_tp2_model`, fails the same way on the
   train-faster base `da34d826` (pre-existing).
 - registry: `tpu/newenvs/tests/test_registry.py` 13 passed.
+- after the final Kakeya merge (`22cfcac9`): graders + registry + cue end to end + overlay imports, 158 passed,
+  7 skipped.
 - broad run (tests/tpu_swarm, tpu/science/tests, tests/tinker; without test_tunix_lora_mix, test_pool_reconciliation
   and test_tasks, which need tunix / sky / tpuswarm installed): 114 failed or errored at `34020ccd`. All of those
   were rerun on the base `da34d826` (discover `8980b00`): 111 fail there too (environment-bound: tunix, megatron,
