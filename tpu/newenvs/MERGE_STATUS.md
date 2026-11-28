@@ -11,6 +11,7 @@ code, about 211 commits ahead of `agent/rq4-release`). Only committed work is me
 | `agent/ahc024-grader` | `91576928` | `6defc114` WIP checkpoint, `3a9aa2fe` probe grader + `feedback.ahc_extract_code`, `7aae2131` overlay ships the AHC grader files, `91576928` SMT-sibling refusal for 1-vCPU-per-case boxes | none (worktree clean) |
 | `agent/kakeya-grader` | `a786f6e6` | `306bf6aa` Kakeya-128 family (sandboxed runner, bounded JSON results, exact recheck, client env), `16e75070` 300 s budget, exit-class/wall-time metrics, offline probe grader (merge `2b506556`); `e80073d3` probe grader refuses duplicate input file names, `a786f6e6` probe summary counts valid programs below AlphaEvolve / the HorizonMath record (merge `22cfcac9`, no conflicts) | none (worktree clean at `a786f6e6`) |
 | discover `agent/newenvs` | `bc05f96` | see the submodule section | |
+| `agent/tinker-inkling-erdos` (2 client commits, cherry-picked 2026-11-28) | `67a422ed`, `edef388b` | `2f4834e9` (= `67a422ed`: `TTD_ENSEMBLE_MODELS` accepts `model\|renderer\|tag` for Tinker ids with ':'), `f62303d3` (= `edef388b`: `run_ttd_ensemble` skips the Ray `connect()` for `tpu.science.training_env` envs when `RAY_ADDRESS` is unset) | both commits' `tpu/tinker_inkling/launch_run.sh` hunks: that directory does not exist on this branch (modify/delete conflict, resolved by dropping it). Only `tpu/run_ttd_ensemble.py` changes. |
 
 ## Conflicts resolved
 
@@ -145,6 +146,16 @@ vLLM sampling backend, and the reviewed native-contract fingerprints (helpers no
   - Tests: `test_registry.py` builds and validates all 18 on-prem phase-1 trainer Configs from the seedctl v5p
     template (+ their client environment) and the 6 Inkling client envs; refuses AHC widths != 32; prompt shas;
     the np.trapz alias; admission-load records.
+
+- Inkling client cherry-picks (2026-11-28, `2f4834e9`, `f62303d3`; requested by train-ink: the frozen 41fa430c tree
+  could not run Inkling-2-Mini). `git diff 41fa430c HEAD` touches only `tpu/run_ttd_ensemble.py` (+6/-2), which is
+  not in tpu/science: grader hash unchanged (`cf59ad8f...` full, `24d0b9fd...` slim Kakeya package). On-prem clients
+  are unaffected: `commands.client_environment` always sets `RAY_ADDRESS`, and a ':' spec still splits on ':'.
+  Tests (registry, test_kakeya_grader, test_kakeya_probe, test_ahc, test_runtime_parity, test_overlay_grading_imports,
+  test_native_answer_cue, test_newenvs_farm_grading): 256 passed, 7 skipped, 3 failed. All 3 fail the same way on
+  `41fa430c`: test_runtime_parity::test_all_profiles_preserve_legacy_chunked_prefill_emission (committed
+  `*.json.changes.json` files with `source_profile`, from 2c84dd7c) and two test_kakeya_probe end-to-end tests that
+  time out real sandboxed candidates on the loaded della-vis1 (one of them passed on the 41fa430c rerun: timing).
 
 ## Re-merge later commits
 
