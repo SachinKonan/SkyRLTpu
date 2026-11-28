@@ -21,7 +21,8 @@ GRADING_BUNDLE_FILES = ("__init__.py", "math_grade.py", "math_runner.py", "farm_
                         "unit.py",
                         # New-env families (agent/newenvs): grading_transport/worker dispatch to them.
                         "isolation.py", "kakeya_grade.py", "kakeya_runner.py", "kakeya_verify.py",
-                        "ahc.py", "ahc_ray.py", "ahc_resources.py", "ahc_run.c", "manifests/ahc-v1.json")
+                        "ahc.py", "ahc_ray.py", "ahc_resources.py", "ahc_run.c", "manifests/ahc-v1.json",
+                        "cpu_class.py")
 
 
 def runtime_start(config, source):

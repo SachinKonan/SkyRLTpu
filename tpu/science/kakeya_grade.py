@@ -78,10 +78,15 @@ def grade_kakeya_admitted(spec, families, root=None):
     family = dict(families[FAMILY])
     memory_max = int(family.get('memory_max_gib', family['memory_gib']))
     systemd = bool(spec.get('systemd', True))
-    eval_timeout = int(spec['eval_timeout_seconds'])
+    contract_timeout = int(spec['eval_timeout_seconds'])
+    # The candidate's budget on this host: the contract's (300 s by default) times the host CPU class's ratio
+    # (tpu.science.cpu_class; 1.0 on the EPYC 9B14 reference and until calibration sets the Xeon 8481C one).
+    from .cpu_class import host_timing
+    timing = spec.get('timing') or host_timing()
+    eval_timeout = max(1, round(contract_timeout * float(timing['time_ratio'])))
     verify_seconds = int(spec.get('verify_timeout_seconds') or VERIFY_SECONDS)
     queued = time.monotonic()
-    cpus, lease = admit(family, int(spec.get('admission_timeout_s') or eval_timeout))
+    cpus, lease = admit(family, int(spec.get('admission_timeout_s') or contract_timeout))
     waited = time.monotonic() - queued
     with lease:
         job_id = uuid.uuid4().hex
@@ -145,7 +150,9 @@ def grade_kakeya_admitted(spec, families, root=None):
                        hard_cpus=cpus, hard_memory_gib=memory_max, reserved_memory_gib=family['memory_gib'],
                        job_id=job_id, unit=unit if systemd else None, host=socket.gethostname(),
                        admission=core_pool.VERSION, grading_slots_per_host=family['slots_per_host'],
-                       contract=CONTRACT, ray_executor=True)
+                       contract=CONTRACT, ray_executor=True, contract_eval_timeout_seconds=contract_timeout,
+                       eval_timeout_seconds=eval_timeout, admission_mode='physical' if PHYSICAL_CORES else 'threads',
+                       **{k: timing[k] for k in ('cpu_class', 'cpu_model', 'time_ratio')})
         if ray.is_initialized():
             try:
                 metrics['ray_node_id'] = ray.get_runtime_context().get_node_id()

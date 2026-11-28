@@ -100,6 +100,22 @@ vLLM sampling backend, and the reviewed native-contract fingerprints (helpers no
   (user decision), Inkling 0. Affected suites (core pool, bootstrap users, farm grading config/service, registry,
   graders, overlay imports, cue end to end): 297 passed, 7 skipped.
 
+- AHC on physical cores + per-CPU-class time hook (commit after `b2cd1290`). v6e EPYC 9B14 has SMT (90 / 180,
+  sibling n + 90, one NUMA node), so the AHC branch's "refuse SMT boxes" (`91576928`) is replaced. AHC boxes now
+  take `box_cores = program_cpus // threads_per_core` physical cores through `core_pool.acquire(physical=True,
+  single_node=True)`: one core per case and for the coordinator, siblings locked idle, the box inside one NUMA node.
+  `ahc.evaluate(physical=True)` treats each CPU as a core; direct runs use whole cores inside the box; SMT hosts are
+  graded, never refused. The default AHC family is 1 box per host. The bootstrap refuses AHC boxes that do not fit
+  single NUMA nodes. On a grading-only v5p host that is 2 nodes x 40 whole cores, so the 64-slot box does not fit
+  there; 32-slot boxes (2 per host) do. Time hook: `tpu/science/cpu_class.py` maps the host's CPU model to a class
+  (EPYC 9B14 = reference 1.0, Xeon 8481C = 1.0 until calibration, `SCIENCE_TIME_RATIO_<CLASS>` overrides). AHC's
+  time limit, wall kill and CPU rlimit scale by it (`ahc.timed_contract`), with the ratio in the grade cache key when
+  it is not 1. Kakeya's eval timeout (300 s) scales the same way. Grades record class, model, ratio and effective
+  limits. Ray: physical-core grades book 2 Ray CPUs per core (`core_pool.RAY_CPUS_PER_CORE`). An AHC box is 130 Ray
+  CPUs and a Kakeya grade 2. `cpu_class.py` ships with the grading files, the bundle and the AHC overlay. Tests:
+  synthetic v5p / v6e sysfs and cpuinfo in `test_core_pool_physical.py`; `test_ahc.py`'s SMT refusal test is
+  replaced by one that grades SMT boxes. Affected suites: every failure is one that also fails on the base.
+
 ## Re-merge later commits
 
     cd /scratch/gpfs/ZHUANGL/sk7524/SkyRL-Main-infer-newenvs

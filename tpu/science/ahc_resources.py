@@ -97,10 +97,17 @@ def validate(value):
     return value
 
 
+def box_cores(value):
+    """Physical cores of one box: a coordinator + one per case slot, each with its hyperthread sibling idle."""
+    return value['program_cpus'] // value['threads_per_core']
+
+
 def ray_options(value):
-    """Ray admission for one candidate: exactly the contract's CPU box and GiB."""
+    """Ray admission for one candidate: the box's physical cores booked as both of their hyperthreads
+    (core_pool.RAY_CPUS_PER_CORE; the pool's physical admission holds them), and the box's GiB."""
+    from .core_pool import RAY_CPUS_PER_CORE
     validate(value)
-    return dict(num_cpus=value['program_cpus'], memory=value['program_memory_gib'] * 1024 ** 3)
+    return dict(num_cpus=box_cores(value) * RAY_CPUS_PER_CORE, memory=value['program_memory_gib'] * 1024 ** 3)
 
 
 def manifest():

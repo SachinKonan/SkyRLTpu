@@ -367,6 +367,13 @@ def main():
                     # Each grade holds whole physical cores (siblings idle): more slots than cores would only queue.
                     raise SystemExit(f"{name} grading: {spec['slots_per_host']} slots x {spec['cpus']} physical cores "
                                      f"exceed this host's {core_pool.physical_capacity(pool)} whole pool cores")
+            spec = config.grading_families.get('ahc')
+            per_node = core_pool.physical_cores_per_node(pool) if spec else {}
+            if spec and (spec['cpus'] > max(per_node.values())
+                         or spec['slots_per_host'] > sum(n // spec['cpus'] for n in per_node.values())):
+                # An AHC box lives in one NUMA node (v5p: 2 nodes of 52 cores; v6e: 1 node of 90).
+                raise SystemExit(f"ahc grading: {spec['slots_per_host']} box(es) of {spec['cpus']} cores do not fit "
+                                 f"single NUMA nodes with {sorted(per_node.values())} whole pool cores")
             ray_cpus = len(pool['grading']) + config.ray_service_cpus(rank)
             ray_memory = [f"--memory={pool['memory_gib'] * 1024 ** 3}"]
             emit(log, "grading_pool_installed", rank=rank, grading_cpus=len(pool['grading']),

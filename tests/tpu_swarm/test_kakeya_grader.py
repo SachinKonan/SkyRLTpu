@@ -430,7 +430,8 @@ def test_service_validates_and_dispatches_kakeya(tmp_path, monkeypatch):
             from tpu.science import kakeya_grade
             monkeypatch.setattr(kakeya_grade, 'grade_kakeya', Remote())
             assert svc.dispatch('kakeya', spec) == 'ref'
-            assert seen['resources'] == {'grading_kakeya': 1} and seen['num_cpus'] == 1
+            # One physical core (sibling held idle) is booked as its 2 hyperthreads (core_pool.RAY_CPUS_PER_CORE).
+            assert seen['resources'] == {'grading_kakeya': 1} and seen['num_cpus'] == 2
             assert seen['memory'] == 2 * 1024 ** 3
         finally:
             await svc.close()

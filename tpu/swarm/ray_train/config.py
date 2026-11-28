@@ -95,7 +95,7 @@ MATH_RESERVED_GIB, MATH_KILL_GIB = 4, 8
 KAKEYA_CPUS, KAKEYA_RESERVED_GIB, KAKEYA_KILL_GIB = 1, 2, 4
 # Families whose grade takes whole physical cores with the hyperthread siblings idle (tpu.science.core_pool physical
 # admission): host-sized slots count physical cores, not hyperthreads.
-PHYSICAL_CORE_FAMILIES = ('kakeya',)
+PHYSICAL_CORE_FAMILIES = ('kakeya', 'ahc')
 
 
 @dataclass(frozen=True)
@@ -607,8 +607,9 @@ class Config:
                             cpus=10 if parallel else 4, memory_gib=12 if parallel else 8),
             'placement': dict(slots_per_host=self.science_placement_slots_per_host,
                               cpus=4, memory_gib=4 if modern else 8),
-            # One AHC candidate = one box of 64 one-core case slots + a coordinator core (ahc_resources).
-            'ahc': dict(slots_per_host=2, cpus=AHC_BOX['program_cpus'], memory_gib=AHC_BOX['program_memory_gib']),
+            # One AHC candidate = one box of 64 one-core case slots + a coordinator core (ahc_resources), each a
+            # physical core with its sibling idle: one box per host (v5p 80 / v6e 66 whole cores on grading-only hosts).
+            'ahc': dict(slots_per_host=1, cpus=AHC_BOX['program_cpus'], memory_gib=AHC_BOX['program_memory_gib']),
             'kakeya': dict(slots_per_host=16, cpus=KAKEYA_CPUS, memory_gib=KAKEYA_RESERVED_GIB,
                            memory_max_gib=KAKEYA_KILL_GIB),
         }

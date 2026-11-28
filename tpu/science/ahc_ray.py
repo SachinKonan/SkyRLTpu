@@ -38,8 +38,11 @@ def grade_ahc(source, root, *, resource_contract, suite='search', replica=None, 
         raise AHCInfrastructureError('AHC toolchain not prepared on this host')
     from . import core_pool
     queued = time.monotonic()
-    cpus, lease = core_pool.acquire(resource_contract['program_cpus'], resource_contract['program_memory_gib'],
-                                    deadline_seconds=admission_timeout_s)
+    from .ahc_resources import box_cores
+    # One physical core per case (and for the coordinator), its hyperthread sibling locked idle: on v5p and v6e
+    # alike, so no co-runner on a case's core changes how much search fits in the time limit.
+    cpus, lease = core_pool.acquire(box_cores(resource_contract), resource_contract['program_memory_gib'],
+                                    deadline_seconds=admission_timeout_s, physical=True, single_node=True)
     waited = time.monotonic() - queued
     with lease:
         result = _grade_admitted(source, root, cpus, resource_contract, suite, replica)
@@ -59,7 +62,7 @@ def _grade_admitted(source, root, cpus, resource_contract, suite, replica):
     (folder / 'Main.cpp').write_text(source)
     (folder / 'request.json').write_text(json.dumps(dict(
         task='ahc', source=str(folder / 'Main.cpp'), work=str(folder / 'evaluation'), root=str(root),
-        resource_contract=resource_contract, suite=suite, replica=replica, cpus=list(cpus),
+        resource_contract=resource_contract, suite=suite, replica=replica, cpus=list(cpus), physical=True,
         cache=str(root / '.science/ahc-compile-cache'))))
     seconds = resource_contract['outer_seconds']
     memory_gib = resource_contract['program_memory_gib']

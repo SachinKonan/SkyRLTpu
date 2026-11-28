@@ -66,7 +66,7 @@ def main():
             from .ahc import evaluate
             result=evaluate(source,toolchain=root/'.science/ahc-toolchain',work=request['work'],
                 value=resource_contract,suite_name=request.get('suite','search'),cpus=request['cpus'],
-                cache=request['cache'],replica=request.get('replica'))
+                cache=request['cache'],replica=request.get('replica'),physical=bool(request.get('physical')))
         else:raise ValueError('unknown science task')
     except Exception as exc:
         result=invalid(f'{type(exc).__name__}: {exc}')

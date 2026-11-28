@@ -120,3 +120,84 @@ def test_host_sized_kakeya_counts_physical_cores(tmp_path, cpus, threads, servic
 def test_threads_per_core_reads_the_topology(tmp_path):
     _, cpu_root = topology(tmp_path, 104, V5P_NODES)
     assert core_pool.threads_per_core(range(208), cpu_root) == 2
+
+
+# ------------------------------------------------------------------ AHC boxes: physical cores, one NUMA node
+def test_v6e_holds_one_64_slot_ahc_box_in_its_single_node(tmp_path):
+    root, document, cpu_root = install(tmp_path, cores=90, nodes=('0-179',))
+    assert core_pool.physical_cores_per_node(document, cpu_root) == {0: 66}
+    cpus, lease = core_pool.try_acquire(65, 68, root=root, physical=True, cpu_root=cpu_root, single_node=True)
+    assert len(cpus) == 65 and all(c < 90 for c in cpus)
+    assert core_pool.try_acquire(65, 68, root=root, physical=True, cpu_root=cpu_root, single_node=True) is None
+    lease.close()
+
+
+def test_v5p_ahc_boxes_stay_in_one_numa_node(tmp_path):
+    root, document, cpu_root = install(tmp_path)          # v5p: 2 nodes x (52 - 12 service) = 40 whole cores each
+    assert core_pool.physical_cores_per_node(document, cpu_root) == {0: 40, 1: 40}
+    with pytest.raises(ValueError, match='single-NUMA-node'):
+        core_pool.try_acquire(65, 68, root=root, physical=True, cpu_root=cpu_root, single_node=True)
+    nodes = {int(c): n for c, n in document['nodes'].items()}
+    boxes = [core_pool.try_acquire(33, 36, root=root, physical=True, cpu_root=cpu_root, single_node=True)
+             for _ in range(2)]
+    assert all(box is not None for box in boxes)
+    assert sorted(len({nodes[c] for c in cpus}) for cpus, _ in boxes) == [1, 1]
+    assert {nodes[boxes[0][0][0]], nodes[boxes[1][0][0]]} == {0, 1}
+    assert core_pool.try_acquire(33, 36, root=root, physical=True, cpu_root=cpu_root, single_node=True) is None
+    for _, lease in boxes:
+        lease.close()
+
+
+def test_ahc_books_both_threads_in_ray_and_admits_physically():
+    from tpu.science import ahc_resources as res
+    value = res.contract(slots=64)
+    assert res.box_cores(value) == 65
+    assert res.ray_options(value)['num_cpus'] == 65 * core_pool.RAY_CPUS_PER_CORE == 130
+    source = open(core_pool.__file__.replace('core_pool.py', 'ahc_ray.py')).read()
+    assert 'physical=True, single_node=True' in source
+    assert 'ahc' in PHYSICAL_CORE_FAMILIES
+
+
+def test_grading_dispatch_books_kakeya_as_physical_cores():
+    from pathlib import Path
+    root = Path(core_pool.__file__).resolve().parents[2]
+    for path in ('tpu/swarm/ray_train/grading_service.py', 'tpu/science/grading_transport.py'):
+        text = (root / path).read_text()
+        assert "grade_kakeya.options(num_cpus=family['cpus'], " not in text
+        assert "grade_kakeya.options(num_cpus=family['cpus'] * RAY_CPUS_PER_CORE, " in text
+
+
+# ------------------------------------------------------------------ per-CPU-class time ratio
+def cpuinfo(tmp_path, model):
+    path = tmp_path / f'cpuinfo-{len(model)}'
+    path.write_text(f'processor\t: 0\nvendor_id\t: x\nmodel name\t: {model}\nflags\t\t: fpu\n')
+    return str(path)
+
+
+def test_cpu_classes_and_ratios(tmp_path, monkeypatch):
+    from tpu.science import cpu_class
+    v6e = cpuinfo(tmp_path, 'AMD EPYC 9B14 96-Core Processor')
+    v5p = cpuinfo(tmp_path, 'Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz')
+    assert cpu_class.cpu_class(cpuinfo=v6e) == 'epyc-9b14' and cpu_class.cpu_class(cpuinfo=v5p) == 'xeon-8481c'
+    assert cpu_class.cpu_class(cpuinfo=cpuinfo(tmp_path, 'Something Else')) == 'unknown'
+    assert cpu_class.time_ratio('epyc-9b14', environ={}) == 1.0
+    assert cpu_class.time_ratio('xeon-8481c', environ={}) == 1.0           # until calibration lands
+    assert cpu_class.time_ratio('xeon-8481c', environ={'SCIENCE_TIME_RATIO_XEON_8481C': '1.15'}) == 1.15
+    monkeypatch.setitem(cpu_class.TIME_RATIOS, 'xeon-8481c', 1.2)
+    assert cpu_class.time_ratio('xeon-8481c', environ={}) == 1.2
+    with pytest.raises(ValueError):
+        cpu_class.time_ratio('xeon-8481c', environ={'SCIENCE_TIME_RATIO_XEON_8481C': '9'})
+
+
+def test_ahc_limits_scale_with_the_host_ratio():
+    from tpu.science import ahc, ahc_resources as res
+    value = res.contract(slots=64)
+    assert ahc.timed_contract(value, 1.0) is value                         # v6e reference: AtCoder's 2.0 s
+    slow = ahc.timed_contract(value, 1.25)                                 # e.g. a calibrated v5p ratio
+    assert (slow['time_limit_s'], slow['wall_kill_s'], slow['cpu_rlimit_s']) == (2.5, 4.375, 5)
+    assert res.validate(value) == value and slow['slots'] == 64
+
+
+def test_kakeya_budget_scales_with_the_host_ratio():
+    src = open(core_pool.__file__.replace('core_pool.py', 'kakeya_grade.py')).read()
+    assert "eval_timeout = max(1, round(contract_timeout * float(timing['time_ratio'])))" in src

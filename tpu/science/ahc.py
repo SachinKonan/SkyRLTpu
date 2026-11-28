@@ -589,12 +589,29 @@ def grader_digest():
     return digest.hexdigest()
 
 
+def timed_contract(value, ratio):
+    """The contract's per-case limits on a host whose CPU class runs at ``ratio`` x the reference (cpu_class):
+    time limit and wall kill scale, the CPU rlimit rounds up to whole seconds. Ratio 1.0 returns ``value``."""
+    if ratio == 1.0:
+        return value
+    return dict(value, time_limit_s=round(value['time_limit_s'] * ratio, 3),
+                wall_kill_s=round(value['wall_kill_s'] * ratio, 3),
+                cpu_rlimit_s=-(-round(value['cpu_rlimit_s'] * ratio * 1000) // 1000))
+
+
 def evaluate(source, *, toolchain, work, value=None, suite_name='search', cpus=None, cache=None, replica=None,
-             census=False, source_cap=True):
+             census=False, source_cap=True, physical=False, timing=None):
     """Grade one candidate. Returns the training_env result dict with ``metrics['contract']`` (v4 JSON).
 
     Calibration only: ``census`` runs every case even after a failure and ``source_cap=False`` admits
     published programs longer than the prompt's cap. Time, memory and sandbox limits are unchanged.
+
+    ``physical``: ``cpus`` came from the core pool's physical admission, one thread per physical core whose
+    hyperthread siblings the pool holds idle, so each CPU is a whole core. Otherwise (direct runs) only cores wholly
+    inside ``cpus`` are used, one thread each, siblings idle inside the box. Either way a case owns a physical core
+    on SMT hosts (v5p Xeon 8481C, v6e EPYC 9B14) and SMT-free hosts alike.
+    ``timing`` (default: this host, tpu.science.cpu_class): the time limit, wall kill and CPU rlimit are the
+    contract's times the host class's ratio; the grade records class, ratio and effective limits.
     """
     from .rewards import invalid, valid
     value = validate(value or contract())
@@ -606,17 +623,16 @@ def evaluate(source, *, toolchain, work, value=None, suite_name='search', cpus=N
     work.mkdir(parents=True, exist_ok=False)
     toolchain = Path(toolchain).resolve()
     cpus = sorted(cpus or os.sched_getaffinity(0))
-    cores = physical_cores(cpus)
+    cores = [(c, {c}) for c in cpus] if physical else physical_cores(cpus)
     if len(cores) < 2:
         raise AHCInfrastructureError('an AHC grade needs a coordinator core and at least one case core')
     coordinator, slot_cores = cores[0], cores[1:value['slots'] + 1]
-    smt_shared = any(len(siblings) > 1 for _, siblings in cores) or any(
-        _siblings(c) - set(cpus) for c, _ in slot_cores)
-    if smt_shared and value['threads_per_core'] == 1:
-        # One vCPU per case on an SMT host shares each case's core with whatever its sibling runs, which
-        # changes how much search fits in 2 s. The contract is for SMT-free hosts (v6e EPYC 9B14).
-        raise AHCInfrastructureError('AHC grading with threads_per_core=1 needs SMT-free cores; this box shares '
-                                     'hyperthread siblings (grade on v6e, not v5p)')
+    smt = any(len(_siblings(c)) > 1 for c, _ in cores)
+    if timing is None:
+        from .cpu_class import host_timing
+        timing = host_timing()
+    ratio = float(timing['time_ratio'])
+    run_value = timed_contract(value, ratio)
     os.sched_setaffinity(0, coordinator[1])
     tool = toolchain / 'problems' / problem
     info = manifest()['problems'][problem]
@@ -625,14 +641,18 @@ def evaluate(source, *, toolchain, work, value=None, suite_name='search', cpus=N
     suite_info = info['suites'][suite_name]
     feature_info = dict(features=suite_info.get('features'), baseline_score=info.get('baseline', {}).get('mean_score'),
                         baseline_cases=info.get('baseline', {}).get('cases') if suite_name == 'search' else None)
-    key = grade_key(source, toolchain_digest, value, suite_name, suite_digest, replica)
+    # A grade at a non-reference time ratio is a different grade (its effective limits differ).
+    key = grade_key(source, toolchain_digest, value if ratio == 1.0 else dict(value, host_time_ratio=ratio),
+                    suite_name, suite_digest, replica)
     record = dict(versions=dict(grader=grader_digest(), contract=VERSION, suite=suite_name, suite_sha256=suite_digest,
                                 toolchain=toolchain_digest, tester_sha256=info['tester_sha256']),
                   cache=dict(key=key, replica=replica, compile_hit=False),
-                  log_only=dict(source_sha256=hashlib.sha256(source.encode()).hexdigest(), smt_shared=smt_shared,
-                                coordinator_cpu=coordinator[0], case_cpus=[c for c, _ in slot_cores]))
-    resources_block = dict(slots_leased=len(slot_cores), limits=dict(case_s=value['time_limit_s'],
-                           wall_kill_s=value['wall_kill_s'], mem_mib=value['memory_mib'], tle_policy=value['tle_policy']))
+                  log_only=dict(source_sha256=hashlib.sha256(source.encode()).hexdigest(), smt_host=smt,
+                                admission='physical' if physical else 'whole-cores',
+                                coordinator_cpu=coordinator[0], case_cpus=[c for c, _ in slot_cores], **timing,
+                                contract_time_limit_s=value['time_limit_s']))
+    resources_block = dict(slots_leased=len(slot_cores), limits=dict(case_s=run_value['time_limit_s'],
+                           wall_kill_s=run_value['wall_kill_s'], mem_mib=value['memory_mib'], tle_policy=value['tle_policy']))
     rows, not_run, events = [], [], {}
     compile_s = None
     try:
@@ -646,7 +666,7 @@ def evaluate(source, *, toolchain, work, value=None, suite_name='search', cpus=N
         record['cache']['compile_hit'] = hit
         rows, not_run, events = run_cases(binary, cases, tester=tool / 'tester', launcher=toolchain / 'bin/ahc_run',
                                           slots=[c for c, _ in slot_cores],
-                                          value=value, work=work / 'cases', stop_on_failure=False if census else None)
+                                          value=run_value, work=work / 'cases', stop_on_failure=False if census else None)
         failed = [r for r in rows if r['status'] != 'ok']
         if failed or not_run:
             first = min(failed, key=lambda r: (FAILURE_ORDER.index(r['status']), r['case'])) if failed else None
@@ -659,7 +679,7 @@ def evaluate(source, *, toolchain, work, value=None, suite_name='search', cpus=N
             raise AHCInfrastructureError('incomplete verified case set')
         mean = sum(r['score'] for r in rows) / len(rows)
         score = ahc_reward(problem, mean)
-        feedback = valid_feedback(problem, rows, feature_info, value)
+        feedback = valid_feedback(problem, rows, feature_info, run_value)
         status, phase, error = 'ok', 'aggregate', None
         msg = f'all {len(rows)} cases valid; mean score/case {mean:.1f}'
         result = valid(score, {})
@@ -667,7 +687,7 @@ def evaluate(source, *, toolchain, work, value=None, suite_name='search', cpus=N
     except CandidateFailure as exc:
         status, phase, error = exc.status, exc.phase, dict(kind=exc.extra.get('kind', exc.status),
                                                            where=exc.phase, excerpt=exc.message[:360])
-        feedback = failure_feedback(problem, rows, not_run, exc.status, exc.phase, exc.message, value)
+        feedback = failure_feedback(problem, rows, not_run, exc.status, exc.phase, exc.message, run_value)
         msg = f'{exc.status}: {exc.message}'[:600]
         result = invalid(msg, phase=exc.phase)
         score_value = None

@@ -32,7 +32,8 @@ def test_contract_validates_exactly():
     for bad in (dict(value, time_limit_s=3.0), dict(value, slots=0), dict(value, extra=1), dict(value, tle_policy='x')):
         with pytest.raises(ValueError):
             res.validate(bad)
-    assert res.ray_options(value) == dict(num_cpus=65, memory=68 * 1024 ** 3)
+    # 65 physical cores (coordinator + 64 case slots), each booked as its 2 hyperthreads (sibling held idle).
+    assert res.ray_options(value) == dict(num_cpus=130, memory=68 * 1024 ** 3)
     assert res.contract(tle_policy='max')['wall_reruns'] == 0
 
 
@@ -207,12 +208,30 @@ def test_probe_grader_reads_every_row_schema():
     assert probe.judge_class(dict(status='verify_failed')) == 'WA'
 
 
-def test_one_vcpu_slots_refuse_smt_hosts(monkeypatch, tmp_path):
-    """threads_per_core=1 boxes on a host with hyperthread siblings are an infra error, never a grade."""
-    monkeypatch.setattr(ahc, 'physical_cores', lambda cpus: [(c, {c, c + 100}) for c in cpus])
-    monkeypatch.setattr(ahc, '_siblings', lambda c: {c, c + 100})
-    with pytest.raises(res.AHCInfrastructureError, match='SMT-free'):
-        ahc.evaluate(COPY_SOURCE, toolchain=tmp_path, work=tmp_path / 'w', value=res.contract(slots=2), cpus=[0, 1, 2])
+def test_smt_hosts_grade_one_case_per_physical_core(monkeypatch, tmp_path):
+    """SMT hosts (v5p Xeon 8481C and v6e EPYC 9B14 both have siblings) are graded, never refused: a direct run uses
+    only whole cores inside the box (one thread each, sibling idle), a pool-admitted run treats each CPU as a core
+    whose sibling the pool holds idle. Stops right after the core split (no toolchain here)."""
+    monkeypatch.setattr(ahc, 'physical_cores', lambda cpus: [(c, {c, c + 100}) for c in cpus if c + 100 in cpus])
+    monkeypatch.setattr(ahc, '_siblings', lambda c: {c % 100, c % 100 + 100})
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def stop(cpus):
+        seen.setdefault('coordinator', set(cpus))
+        raise Stop()
+    monkeypatch.setattr(ahc.os, 'sched_setaffinity', lambda pid, cpus: stop(cpus))
+    timing = dict(cpu_class='epyc-9b14', cpu_model='AMD EPYC 9B14', time_ratio=1.0)
+    with pytest.raises(Stop):   # direct: cpus 0-2 + siblings 100-102 = three whole cores
+        ahc.evaluate(COPY_SOURCE, toolchain=tmp_path, work=tmp_path / 'w', value=res.contract(slots=2),
+                     cpus=[0, 1, 2, 100, 101, 102], timing=timing)
+    assert seen.pop('coordinator') == {0, 100}
+    with pytest.raises(Stop):   # pool-admitted: one thread per core
+        ahc.evaluate(COPY_SOURCE, toolchain=tmp_path, work=tmp_path / 'w2', value=res.contract(slots=2),
+                     cpus=[5, 6, 7], physical=True, timing=timing)
+    assert seen.pop('coordinator') == {5}
 
 
 COPY_SOURCE = (PROMPTS / 'ahc024_seed_copy.cpp').read_text()
@@ -342,7 +361,7 @@ def test_config_ahc_family_defaults():
     config = Config(run_id='t', accelerator='tpu-v6e-8', hosts=1, bucket='gs://b', base_bundle='x',
                     base_bundle_sha256='0' * 64, grading=Grading(families={'ahc': {}}),
                     client_env={'TTD_ENV': 'science_ahc'})
-    assert config.grading_families['ahc'] == dict(slots_per_host=2, cpus=65, memory_gib=68, memory_max_gib=68)
+    assert config.grading_families['ahc'] == dict(slots_per_host=1, cpus=65, memory_gib=68, memory_max_gib=68)
     assert config.science_task == 'ahc' and config.grading_science_task == 'ahc'
     assert res.contract()['program_cpus'] == 65 and res.contract()['program_memory_gib'] == 68
 

@@ -102,7 +102,7 @@ GRADING_FILES = {'tpu/swarm/ray_train/__init__.py', 'tpu/swarm/ray_train/events.
                  'tpu/science/feedback.py',
                  # feedback.py / grading_transport.py / worker.py import these on the AHC and routing paths.
                  'tpu/science/routing_suite.py', 'tpu/science/ahc.py', 'tpu/science/ahc_ray.py',
-                 'tpu/science/ahc_resources.py'}
+                 'tpu/science/ahc_resources.py', 'tpu/science/cpu_class.py'}
 DATABASE_FILES = {"skyrl/tinker/db_models.py"}
 # Opt-in (client_env TTD_ENGINE_DB_RETRY=1): engine that retries 'database is locked' instead of exiting, for trainers
 # whose tinker.db sits on a slow shared disk (OD v4-64 head, 2026-11-10).
@@ -127,7 +127,7 @@ SCIENCE_FILES = {'tpu/run_ttd_ensemble.py', 'third_party/discover/ttt_discover/r
 # AHC (ALE-Bench) client env + grader: shipped when a profile runs or grades AHC, so an AHC run can sit on an
 # older base bundle. The toolchain itself comes from the science-ahc tarball (package_training.AHC_BUNDLE_SHA256).
 AHC_FILES = {'tpu/science/' + name for name in (
-    'ahc.py', 'ahc_ray.py', 'ahc_resources.py', 'ahc_run.c', 'prepare_ahc_host.sh', 'manifests/ahc-v1.json',
+    'ahc.py', 'ahc_ray.py', 'ahc_resources.py', 'cpu_class.py', 'ahc_run.c', 'prepare_ahc_host.sh', 'manifests/ahc-v1.json',
     'prompts/ahc/ahc024.txt', 'prompts/ahc/ahc024_seed_copy.cpp', 'prompts/ahc/ahc024_seed_rowcol.cpp',
     'prompts/ahc/ahc024_seed_rowcol.grade.json')}
 

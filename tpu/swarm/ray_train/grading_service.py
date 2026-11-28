@@ -33,6 +33,7 @@ import socket
 import time
 
 from .request_protocol import Config as ProtocolConfig
+from tpu.science.core_pool import RAY_CPUS_PER_CORE  # physical-core grades book both threads
 
 REQUEST_ID = re.compile(r'[0-9a-f]{32}')
 IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
@@ -316,7 +317,7 @@ class GradingService:
         if task == 'kakeya':
             from tpu.science.kakeya_grade import grade_kakeya
             family = self.families['kakeya']
-            return grade_kakeya.options(num_cpus=family['cpus'], memory=family['memory_gib'] * 1024 ** 3,
+            return grade_kakeya.options(num_cpus=family['cpus'] * RAY_CPUS_PER_CORE, memory=family['memory_gib'] * 1024 ** 3,
                                         resources={'grading_kakeya': 1}, scheduling_strategy='SPREAD'
                                         ).remote(spec, self.families, root)
         if task == 'routing':
@@ -675,7 +676,7 @@ class GradingService:
                         spec = dict(program_code=reference_program(), function_name='run', eval_timeout_seconds=60,
                                     verify_timeout_seconds=60, verify_exact=True, admission_timeout_s=600,
                                     stdout_limit_bytes=1024, systemd=bool(self.settings.local_systemd))
-                        ref = grade_kakeya.options(num_cpus=family['cpus'], memory=family['memory_gib'] * 1024 ** 3,
+                        ref = grade_kakeya.options(num_cpus=family['cpus'] * RAY_CPUS_PER_CORE, memory=family['memory_gib'] * 1024 ** 3,
                                                    resources={'grading_kakeya': 1}, scheduling_strategy=strategy
                                                    ).remote(spec, self.families, self.worker_root)
                         result = await self.awaitable(ref)

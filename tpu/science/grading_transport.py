@@ -44,6 +44,7 @@ import uuid
 import httpx
 
 from tpu.swarm.ray_train.request_protocol import Config, Contract, Lost, Refused, State, Ticket, drive
+from tpu.science.core_pool import RAY_CPUS_PER_CORE  # physical-core grades book both threads
 
 INFRA_MARKERS = ('infrastructure', 'admission timed out', 'before the candidate started', 'without a result file',
                  'WorkerCrashedError', 'RayActorError', 'NodeDiedError', 'OwnerDiedError', 'ObjectLostError',
@@ -228,7 +229,7 @@ class LocalRayPool(Pool):
             from tpu.science.kakeya_grade import grade_kakeya
             family = self.families['kakeya']
             spec = dict(request.spec, systemd=self.systemd, admission_timeout_s=request.admission_timeout_s)
-            return grade_kakeya.options(num_cpus=family['cpus'], memory=family['memory_gib'] * 1024 ** 3,
+            return grade_kakeya.options(num_cpus=family['cpus'] * RAY_CPUS_PER_CORE, memory=family['memory_gib'] * 1024 ** 3,
                                         resources={'grading_kakeya': 1}, scheduling_strategy='SPREAD'
                                         ).remote(spec, self.families, self.root)
         if request.task == 'routing':
