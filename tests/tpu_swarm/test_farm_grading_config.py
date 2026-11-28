@@ -56,7 +56,7 @@ def test_farm_science_families_use_their_contracts(tmp_path):
 @pytest.mark.parametrize('change', [
     dict(families={'other': {}}),
     dict(families={'math': {'slots_per_host': 0}}),
-    dict(families={'math': {'slots_per_host': 65}}),
+    dict(families={'math': {'slots_per_host': 81}}),   # cap 80 on an engine farm (160 only when grading_only)
     dict(families={'math': {'unknown': 1}}),
     dict(families=AC2, farm_transport=True),
     dict(families=AC2, max_infra_retries=0),
@@ -65,6 +65,42 @@ def test_farm_science_families_use_their_contracts(tmp_path):
 def test_reject_invalid_grading_settings(tmp_path, change):
     with pytest.raises(ValueError):
         farm_config(tmp_path, **change)
+
+
+def test_math_slot_cap_is_80_on_engine_farms(tmp_path):
+    assert farm_config(tmp_path, families={'math': {'slots_per_host': 80}}, reserve_gib=512).grading_families[
+        'math']['slots_per_host'] == 80
+    with pytest.raises(ValueError, match='at most 80 slots'):
+        farm_config(tmp_path, families={'math': {'slots_per_host': 81}}, reserve_gib=512)
+
+
+ASSIGNED_FARM = 'tpu/swarm/ray_train/profiles/tvg-farm-gemma-v6e128-h00.json'   # an assigned single-host v6e farm
+
+
+def assigned_grading_only(tmp_path, slots, **overrides):
+    """An engine-less farm on one assigned TPU host that only grades (grading_only)."""
+    raw = Config.load(ASSIGNED_FARM).to_dict()
+    raw['root'] = str(tmp_path)
+    raw['cache']['reserve_gib'] = 768
+    raw['grading'] = dict(raw.get('grading') or {}, families={'math': {'slots_per_host': slots}})
+    raw.update(dict(grading_only=True), **overrides)
+    return raw
+
+
+def test_grading_only_farm_has_no_engines_and_the_160_math_cap(tmp_path):
+    try:
+        cfg = Config.from_dict(assigned_grading_only(tmp_path, 160))
+    except ValueError as exc:
+        pytest.skip(f'base profile not convertible to an assigned single-host farm here: {exc}')
+    assert cfg.grading_only and cfg.engines_per_host == 0
+    with pytest.raises(ValueError, match='160 grading_only'):
+        Config.from_dict(assigned_grading_only(tmp_path, 161))
+
+
+@pytest.mark.parametrize('overrides', [dict(inference_only=False), dict(assigned_host_ips=[]), dict(grading_only=1)])
+def test_grading_only_requires_a_single_assigned_inference_only_farm(tmp_path, overrides):
+    with pytest.raises(ValueError):
+        Config.from_dict(assigned_grading_only(tmp_path, 16, **overrides))
 
 
 def test_farm_grading_requires_lease_systemd_and_reserve(tmp_path):
