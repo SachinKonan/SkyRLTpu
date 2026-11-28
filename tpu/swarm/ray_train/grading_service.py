@@ -10,7 +10,7 @@ its own FIFO queue and the queues are dispatched round-robin, at most one Ray
 task per family slot, so one run cannot take every slot. The ingress
 never executes candidates; it dispatches the same Ray tasks trainer hosts use
 (``tpu.science.math_grade.grade_math``, ``tpu.science.ray_cpu.grade``,
-``tpu.science.placement_ray.grade_cpu_case``) with per-family Ray slot tokens
+``tpu.science.placement_ray.grade_cpu_case``, ``tpu.science.kakeya_grade.grade_kakeya``) with per-family Ray slot tokens
 declared by ``bootstrap.workload_resources``.
 
 Failure classes are explicit: ``error.class == 'infrastructure'`` (worker or
@@ -45,7 +45,10 @@ OPEN_QUEUE_FACTOR = 1.5
 # clients, requests a client moved elsewhere, and cancels that never arrived.
 REQUEST_TTL_S = ProtocolConfig.from_env().request_ttl_s
 # tpu/science files that run on the trainer/client, not in the graders.
-CLIENT_ONLY = frozenset({'grading_transport.py', 'training_env.py', 'feedback.py', 'grading_dedup.py'})
+CLIENT_ONLY = frozenset({'grading_transport.py', 'training_env.py', 'feedback.py', 'grading_dedup.py',
+                         'kakeya_env.py'})
+# Kakeya candidate budget bounds (seconds): the prompt's run() budget, not the unit lifetime.
+KAKEYA_TIMEOUT_RANGE = (1, 900)
 
 
 def grader_sha256(root=None):
@@ -220,6 +223,8 @@ class GradingService:
                         admission_timeout_s=admission,
                         stdout_limit_bytes=min(limit, int(spec.get('stdout_limit_bytes') or limit)),
                         systemd=bool(self.settings.local_systemd))
+        if task == 'kakeya':
+            return self.validate_kakeya(spec, limit)
         source = spec.get('source')
         if not isinstance(source, str) or not source or len(source.encode()) > MAX_PROGRAM_BYTES:
             raise ValueError('source must be a nonempty string of at most 1 MiB')
@@ -250,6 +255,30 @@ class GradingService:
         return dict(source=source, case=case, resource_contract=contract, slots_per_host=slots,
                     admission_timeout_s=admission, helper=helper)
 
+    def validate_kakeya(self, spec, limit):
+        code, name = spec.get('program_code'), spec.get('function_name')
+        if not isinstance(code, str) or not code or len(code.encode()) > MAX_PROGRAM_BYTES:
+            raise ValueError('program_code must be a nonempty string of at most 1 MiB')
+        if not isinstance(name, str) or not IDENTIFIER.fullmatch(name):
+            raise ValueError('function_name must be a Python identifier')
+        timeout = spec.get('eval_timeout_seconds')
+        low, high = KAKEYA_TIMEOUT_RANGE
+        if type(timeout) is not int or not low <= timeout <= high:
+            raise ValueError(f'eval_timeout_seconds must be an integer in [{low},{high}]')
+        verify_seconds = spec.get('verify_timeout_seconds', 60)
+        if type(verify_seconds) is not int or not 1 <= verify_seconds <= 300:
+            raise ValueError('verify_timeout_seconds must be an integer in [1,300]')
+        exact = spec.get('verify_exact', True)
+        if type(exact) is not bool:
+            raise ValueError('verify_exact must be a boolean')
+        admission = spec.get('admission_timeout_s', timeout)
+        if type(admission) is not int or admission < 1:
+            raise ValueError('admission_timeout_s must be a positive integer')
+        return dict(program_code=code, function_name=name, eval_timeout_seconds=timeout,
+                    verify_timeout_seconds=verify_seconds, verify_exact=exact, admission_timeout_s=admission,
+                    stdout_limit_bytes=min(limit, int(spec.get('stdout_limit_bytes') or limit)),
+                    systemd=bool(self.settings.local_systemd))
+
     # -- dispatch (monkeypatchable seam) ---------------------------------
     def dispatch(self, task, spec):
         """Return a Ray ObjectRef (or any awaitable) for one candidate."""
@@ -260,6 +289,12 @@ class GradingService:
             return grade_math.options(num_cpus=family['cpus'], memory=family['memory_gib'] * 1024 ** 3,
                                      resources={'grading_math': 1}, scheduling_strategy='SPREAD'
                                      ).remote(spec, self.families, root)
+        if task == 'kakeya':
+            from tpu.science.kakeya_grade import grade_kakeya
+            family = self.families['kakeya']
+            return grade_kakeya.options(num_cpus=family['cpus'], memory=family['memory_gib'] * 1024 ** 3,
+                                        resources={'grading_kakeya': 1}, scheduling_strategy='SPREAD'
+                                        ).remote(spec, self.families, root)
         if task == 'routing':
             from tpu.science.ray_cpu import grade
             family = self.families['routing']
@@ -594,6 +629,20 @@ class GradingService:
                         result = await self.awaitable(ref)
                         ok = isinstance(result, dict) and result.get('result') == [1.0] * 1000
                         self.readiness[f'{name}@{ip}'] = 'ok' if ok else f'reference mismatch: {str(result)[:200]}'
+                    elif name == 'kakeya':
+                        # Keich's construction through the full path (sandbox, JSON channel, exact recheck).
+                        from tpu.science.kakeya_grade import grade_kakeya
+                        from tpu.science.kakeya_verify import reference_program, check_reference
+                        family = self.families['kakeya']
+                        spec = dict(program_code=reference_program(), function_name='run', eval_timeout_seconds=60,
+                                    verify_timeout_seconds=60, verify_exact=True, admission_timeout_s=600,
+                                    stdout_limit_bytes=1024, systemd=bool(self.settings.local_systemd))
+                        ref = grade_kakeya.options(num_cpus=family['cpus'], memory=family['memory_gib'] * 1024 ** 3,
+                                                   resources={'grading_kakeya': 1}, scheduling_strategy=strategy
+                                                   ).remote(spec, self.families, self.worker_root)
+                        result = await self.awaitable(ref)
+                        problem = check_reference(result)
+                        self.readiness[f'{name}@{ip}'] = 'ok' if problem is None else f'reference mismatch: {problem}'
                     elif name == 'placement':
                         from tpu.science.placement_runtime import validate_runtime, REFERENCE_SOURCE, check_reference
                         from tpu.science.placement_resources import contract, ray_options

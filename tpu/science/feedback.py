@@ -6,6 +6,8 @@ import re
 def feedback_limit(task):
     if task == 'routing':
         return 12000
+    if task == 'kakeya':
+        return KAKEYA_FEEDBACK_CHARS
     return 10000 if task == 'placement' else 3000
 
 
@@ -130,3 +132,92 @@ def diagnostic_message(task, result):
         return '; '.join(f"{row['metrics'].get('case')}: {case_error(row)}"
                          for row in result['metrics']['cases'] if row['correctness'] != 1)
     return result['msg']
+
+
+# ---- Kakeya-128 (v4 shared contract) ------------------------------------------------------------
+
+# 0.9k tokens at the 1.62 chars/token measured on these blocks (Qwen3.5, Gemma-4, Muse, Inkling tokenizers):
+# a full valid block (both tables) is ~1.35k chars / ~830 Qwen tokens, so only odd error text is ever cut.
+KAKEYA_FEEDBACK_CHARS = 1450
+
+
+def _kakeya_score_line(contract):
+    from .kakeya_verify import KEICH, RECORD_AREA
+    score = contract.get('score')
+    area = 'n/a' if score is None else f'{score:.10f}'
+    reward = contract.get('reward') or 0
+    reward = '0' if not reward else f'{reward:.6f}'
+    return (f"status: {contract['status']} | reward {reward} | union area {area} "
+            f"(baseline Keich {KEICH:.10f}, record {RECORD_AREA:.7f})")
+
+
+def _kakeya_tables(feedback, *, blocks=True, bands=True):
+    lines = []
+    if bands and feedback.get('bands'):
+        lines += ['', 'union by x-band (band k: x in [k/8, (k+1)/8]; overlap_x = sum of widths / union_len)',
+                  'band  union_len  overlap_x  area_share']
+        for row in feedback['bands']:
+            overlap = f"{row['overlap_x']:.2f}x"
+            lines.append(f"{row['band']:<5d} {row['union_len']:<9.4f}  {overlap:<9s}  {100 * row['area_share']:.1f}%")
+    elif feedback.get('bands'):
+        total = sum(row['union_len'] for row in feedback['bands']) / 8
+        lines += ['', f"union by x-band: table omitted; mean union length {total:.4f}"]
+    if blocks and feedback.get('blocks'):
+        lines += ['', 'slope blocks (block k: slopes 16k..16k+15; excl_area = area lost if the block is removed)',
+                  'block  excl_area  share  mean_b    span_b']
+        for row in feedback['blocks']:
+            share = f"{100 * row['share']:.1f}%"
+            lines.append(f"{row['block']:<6d} {row['excl_area']:.6f}   {share:<5s}  "
+                         f"{row['mean_b']:<+9.5f} {row['span_b']:.5f}")
+    return lines
+
+
+def _kakeya_resources(contract):
+    r = contract.get('resources') or {}
+    limits = r.get('limits') or {}
+    parts = []
+    if r.get('wall_s') is not None:
+        parts.append(f"wall {r['wall_s']:.1f} s of {limits.get('case_s', '?')} s")
+    if r.get('cpu_s') is not None:
+        parts.append(f"cpu {r['cpu_s']:.1f} s on {limits.get('cpus', 1)} core")
+    if r.get('peak_mem_gib') is not None:
+        parts.append(f"peak {r['peak_mem_gib']:.2f} GiB of {limits.get('mem_gib', '?')} GiB")
+    return 'resources: ' + ', '.join(parts) if parts else None
+
+
+def render_kakeya(contract, max_chars=KAKEYA_FEEDBACK_CHARS):
+    """The model-visible block for one Kakeya grade, truncated in the v4 order until it fits ``max_chars``:
+    stdout tail, then the error excerpt to 160 chars, then the slope-block table, then the x-band table."""
+    fb = contract.get('feedback') or {}
+    error = contract.get('error') or {}
+    levels = [dict(stdout=True, excerpt=360, blocks=True, bands=True),
+              dict(stdout=False, excerpt=360, blocks=True, bands=True),
+              dict(stdout=False, excerpt=160, blocks=True, bands=True),
+              dict(stdout=False, excerpt=160, blocks=False, bands=True),
+              dict(stdout=False, excerpt=160, blocks=False, bands=False)]
+    text = ''
+    for level in levels:
+        lines = ['=== Evaluator feedback ===', _kakeya_score_line(contract)]
+        if contract['status'] == 'ok':
+            lines.append('verdict: ' + fb.get('verdict', 'valid'))
+            for key in ('checks', 'change'):
+                if fb.get(key):
+                    lines.append(('checks: ' if key == 'checks' else 'change vs parent: ') + fb[key])
+            lines += _kakeya_tables(fb, blocks=level['blocks'], bands=level['bands'])
+            lines.append('')
+        else:
+            lines.append('where: ' + (error.get('where') or contract.get('phase', 'run')))
+            if error.get('excerpt'):
+                lines.append('error: ' + error['excerpt'][:level['excerpt']])
+            if level['stdout'] and fb.get('stdout_tail'):
+                lines.append('stdout tail: ' + fb['stdout_tail'][-500:])
+        resources = _kakeya_resources(contract)
+        if resources:
+            lines.append(resources)
+        if fb.get('fix_hint'):
+            lines.append('fix hint: ' + fb['fix_hint'])
+        lines.append('=== end feedback ===')
+        text = '\n'.join(lines)
+        if len(text) <= max_chars:
+            return text
+    return text

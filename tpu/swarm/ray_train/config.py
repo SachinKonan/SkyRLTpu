@@ -74,17 +74,23 @@ class Cache:
     sync_seconds: int = 60
 
 
-GRADING_FAMILIES = ('math', 'routing', 'placement')
+GRADING_FAMILIES = ('math', 'routing', 'placement', 'kakeya')
 # Older profiles and bundles call the math sandbox family 'ac2'.
 FAMILY_ALIASES = {'ac2': 'math'}
 # Sandbox tasks whose programs run through the math executor (flat numeric results).
 SANDBOX_ENVS = ('ac_inequalities', 'erdos_min_overlap')
+# Construction tasks with their own grading family (sandboxed runner, bounded JSON results): TTD_ENV -> family.
+# Kept apart from SANDBOX_ENVS so the math family and its grader stay exactly as live Erdős runs use them.
+CONSTRUCTION_ENVS = {'kakeya_thin_triangles': 'kakeya'}
 # Math programs reserve 4 GiB in the core pool but are killed only above 8 GiB.
 # The legacy grader enforced no memory limit at all (its Ray 1 GiB was only
 # bookkeeping), so the headroom preserves that unbounded behaviour for the rare
 # program that spikes, while admission still packs hosts by the 4 GiB norm.
 # Science contracts (routing, placement) keep kill limit == reservation.
 MATH_RESERVED_GIB, MATH_KILL_GIB = 4, 8
+# Kakeya-128 candidates are single-threaded numpy (peak ~0.3 GiB): 1 CPU, 2 GiB reserved, killed above 4 GiB,
+# so a v5p host (~2 GiB per CPU) fills every CPU with a slot.
+KAKEYA_CPUS, KAKEYA_RESERVED_GIB, KAKEYA_KILL_GIB = 1, 2, 4
 
 
 @dataclass(frozen=True)
@@ -532,12 +538,16 @@ class Config:
                             cpus=10 if parallel else 4, memory_gib=12 if parallel else 8),
             'placement': dict(slots_per_host=self.science_placement_slots_per_host,
                               cpus=4, memory_gib=4 if modern else 8),
+            'kakeya': dict(slots_per_host=16, cpus=KAKEYA_CPUS, memory_gib=KAKEYA_RESERVED_GIB,
+                           memory_max_gib=KAKEYA_KILL_GIB),
         }
         declared = self.grading.families or {}
         if not declared and self.default_sandbox_grading:
             # Trainers grade sandbox programs through the shared core pool by
             # default, with the legacy local capacity (16 per host).
             declared = {'math': {}}
+        elif not declared and self.default_construction_grading:
+            declared = {CONSTRUCTION_ENVS[self.client_env['TTD_ENV']]: {}}
         result = {}
         for name, raw in declared.items():
             name = FAMILY_ALIASES.get(name, name)
@@ -552,6 +562,13 @@ class Config:
         return (not self.inference_only and self.systemd_runtime and not self.science_task
                 and not self.is_recurrent_gemma and 'TTD_EVAL_BACKEND' not in self.client_env
                 and self.client_env.get('TTD_ENV') in SANDBOX_ENVS)
+
+    @property
+    def default_construction_grading(self):
+        """Kakeya-style trainers grade through their own family's pool unless a profile declares families."""
+        return (not self.inference_only and self.systemd_runtime and not self.science_task
+                and 'TTD_EVAL_BACKEND' not in self.client_env
+                and self.client_env.get('TTD_ENV') in CONSTRUCTION_ENVS)
 
     @property
     def grading_science_task(self):
@@ -578,11 +595,14 @@ class Config:
                 raise ValueError(f'grading family {name} limits must be positive integers (slots 0: from the host)')
             if spec['memory_max_gib'] < spec['memory_gib']:
                 raise ValueError(f'grading family {name}: memory_max_gib must be at least memory_gib')
-            if name != 'math' and spec['memory_max_gib'] != spec['memory_gib']:
+            if name not in ('math', 'kakeya') and spec['memory_max_gib'] != spec['memory_gib']:
                 raise ValueError(f'grading family {name}: science contracts kill at their reservation')
         if 'math' in families and not (families['math']['slots_per_host'] <= 64 and families['math']['cpus'] <= 8
                                        and families['math']['memory_max_gib'] <= 64):
             raise ValueError('math grading: at most 64 slots, 8 CPUs and 64 GiB per host')
+        if 'kakeya' in families and not (families['kakeya']['slots_per_host'] <= 256 and families['kakeya']['cpus'] <= 4
+                                         and families['kakeya']['memory_max_gib'] <= 16):
+            raise ValueError('kakeya grading: at most 256 slots, 4 CPUs and 16 GiB per host')
         for key in ('max_infra_retries', 'queue_factor', 'max_requests', 'result_retention_seconds',
                     'long_poll_seconds', 'farm_refresh_seconds', 'stdout_limit_bytes'):
             if type(getattr(g, key)) is not int or getattr(g, key) < 1:
@@ -764,7 +784,7 @@ class Config:
     @property
     def has_math_environment(self):
         env = self.client_env.get("TTD_ENV")
-        return (env in ("erdos_min_overlap", "circle_packing") or
+        return (env in ("erdos_min_overlap", "circle_packing") or env in CONSTRUCTION_ENVS or
                 env == "ac_inequalities" and self.client_env.get("TTD_PROBLEM_TYPE") in ("ac1", "ac2"))
 
     @property

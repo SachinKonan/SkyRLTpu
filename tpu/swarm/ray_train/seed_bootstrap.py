@@ -21,6 +21,7 @@ TASKS = {
     'circle_packing': ('examples.circle_packing.env', 'CirclePackingEnv'),
     'science_routing': ('tpu.science.training_env', 'RoutingTrainingEnv'),
     'science_placement': ('tpu.science.training_env', 'PlacementTrainingEnv'),
+    'kakeya_thin_triangles': ('tpu.science.kakeya_env', 'KakeyaEnv'),
     'recurrent_gemma': ('pallas_arena.rl.env', 'RecurrentGemmaEnv'),
 }
 

@@ -67,6 +67,7 @@ PROBLEM_PROMPT_FILES = {
     "erdos_min_overlap": "third_party/discover/examples/erdos_min_overlap/env.py",
     "ac_inequalities": "third_party/discover/examples/ac_inequalities/env.py",
     "circle_packing": "third_party/discover/examples/circle_packing/env.py",
+    "kakeya_thin_triangles": "tpu/science/kakeya_env.py",
 }
 
 NATIVE_FILES = {"skyrl/tinker/dispatch.py", "skyrl/tinker/extra/external_inference.py",
@@ -93,7 +94,11 @@ GRADING_FILES = {'tpu/swarm/ray_train/__init__.py', 'tpu/swarm/ray_train/events.
                  'third_party/discover/ttt_discover/tinker_utils/dataset_builder.py',
                  'third_party/discover/examples/ac_inequalities/env.py',
                  # Erdős returns its triple through the flat sandbox wrapper.
-                 'third_party/discover/examples/erdos_min_overlap/env.py'}
+                 'third_party/discover/examples/erdos_min_overlap/env.py',
+                 # The kakeya family: client env, sandboxed runner, its Ray task and the shared validator.
+                 'tpu/science/kakeya_env.py', 'tpu/science/kakeya_grade.py', 'tpu/science/kakeya_runner.py',
+                 'tpu/science/kakeya_verify.py', 'tpu/science/isolation.py', 'tpu/science/unit.py',
+                 'tpu/science/feedback.py'}
 DATABASE_FILES = {"skyrl/tinker/db_models.py"}
 CHECKPOINT_FILES = {"skyrl/utils/checkpoint_mirror.py"}
 # The updated backend also returns per-datum trainer/sampler logprob summaries.
