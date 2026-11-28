@@ -223,12 +223,12 @@ class MomoRunner:
         k = min(self.cfg.parents_per_job, rem // self.cfg.children)
         if k <= 0:
             return False
-        healthy = self._healthy()
+        healthy = self._available()
         if not healthy:
             return False
         if self.blocked is not None:
             if self.blocked not in healthy:
-                self.blocked = None                 # it went into backoff: the pick lapses
+                self.blocked = None                 # it went into backoff or is held: the pick lapses
             elif self.queues[self.blocked].qsize() >= self._queue_cap(self.blocked):
                 return False                        # still full: wait (the pick is not given to another model)
         parents = self.pool.select(k)
@@ -236,13 +236,14 @@ class MomoRunner:
             return False
         writers = [self.pool.writer.get(p['id'], '?') for p in parents]
         if self.blocked is not None:
-            adapter = self.sel.choose(writers, allowed_models={self.blocked})
+            model = self.blocked
             self.blocked = None
         else:
-            adapter = self.sel.choose(writers, allowed_models=healthy)
-            if self.queues[adapter.model].qsize() >= self._queue_cap(adapter.model):
-                self.blocked = adapter.model        # fair: dispatch waits until this model has queue room
+            model = self.sel.choose_model(writers, allowed_models=healthy)
+            if self.queues[model].qsize() >= self._queue_cap(model):
+                self.blocked = model                # fair: dispatch waits until this model has queue room
                 return False
+        adapter = self.sel.next_adapter(model)
         self.pool.reserve([p['id'] for p in parents])
         self.max_pending_seen = max(self.max_pending_seen, max(self.pool.pending.values()))
         programs = len(parents) * self.cfg.children
@@ -265,8 +266,13 @@ class MomoRunner:
         job to another model, so each model's share of jobs (and updates) follows the selector, not model speed."""
         if self.blocked is not None:
             return self.queues[self.blocked].qsize() < self._queue_cap(self.blocked) \
-                or self.blocked not in self._healthy()
-        return bool(self._healthy())
+                or self.blocked not in self._available()
+        return bool(self._available())
+
+    def _available(self) -> set[str]:
+        """Models the selector may pick: healthy and not held (a model replaying an interrupted update, or inside
+        its short publish, is skipped until its new version is live; a pick waiting on it lapses)."""
+        return {m for m in self._healthy() if m not in self.open or self.open[m].is_set()}
 
     async def _dispatcher(self):
         while True:
@@ -327,10 +333,12 @@ class MomoRunner:
         todo = [m for m in self.trainable if self.train[m].get('intent')]
         if not todo:
             return
-        logger.warning('replaying interrupted updates of %s (their jobs held; other models dispatch)', todo)
+        logger.warning('replaying interrupted updates of %s (held until they publish; others dispatch)', todo)
         for m in todo:
             self.published[m] = False
-            self.updating[m] = asyncio.create_task(self._update_task(m))
+            if not self.cfg.train_frozen:
+                self.open[m].clear()       # held until the replay publishes: its jobs would only wait in the
+            self.updating[m] = asyncio.create_task(self._update_task(m))   # trainer re-stream, then be cancelled
 
     async def _update(self, model: str):
         st = self.train[model]

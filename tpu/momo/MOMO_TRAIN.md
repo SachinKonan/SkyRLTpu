@@ -208,3 +208,19 @@ Spec: train = {"every_jobs": K, "frozen": bool, "update_timeout_seconds": s}; mi
 checkpoints are not resumable.
 Expected latency per update, if the trainer keeps up with streaming: Gemma/Qwen ~2-4 min (last group's fb ~2-3 min
 + optim ~1 s + save/commit ~0.5-1 min), Inkling ~1-2 min; the GCS writeback wait (~1-2 min) runs after the publish.
+
+## MOMO-train v3 (user decisions 2026-11-28; supersedes the hold rules of v2 above)
+- While a model TRAINS it keeps sampling its old weights (no hold). Jobs that commit before the publish are
+  search-only (`stale_jobs`, jobs.jsonl `trained: false`); they never train a version.
+- When the new weights are ready (hooks.before_publish) the model is held for the short publish: its queued jobs
+  wait, its still-running jobs are cancelled (refunded, parent locks released, not failures), the adapter is
+  committed (trainers run cancel_inflight_on_commit, so the commit's drain is immediate), then the hold lifts and
+  v+1 jobs count toward the next update.
+- An interrupted update replays in the background on --resume; the replaying model is held and not offered to the
+  selector until it publishes (its jobs would only wait in the trainer's re-stream); the others dispatch.
+- Fair dispatch: the selector picks among all available models; a job for a busy model waits in its queue (up to
+  max_waiting_per_model); when the picked model's queue is full, dispatch WAITS for it (runner.blocked) instead of
+  giving the job to a faster model, so job shares and update counts follow the selector, not model speed. A held
+  model (replay / publish) is skipped and a pick waiting on it lapses. A hung model is bounded by job_timeout.
+- Known: a job in flight at the cut may already have streamed some groups into the gradient and then commit as
+  stale or be cancelled (on-policy data; user: fine). Inkling still trains faster on Tinker: report update counts.

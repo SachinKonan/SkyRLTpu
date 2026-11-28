@@ -436,3 +436,13 @@ def test_a_pick_for_a_busy_model_waits_for_it(pool_sources):
     asyncio.run(runner.run())
     assert runner.completed_programs == 6 * 256
     assert [e[1] for e in events] == ['qwen'] * 6          # gemma never got qwen's picks
+
+
+def test_probing_a_model_does_not_advance_its_adapter_round_robin():
+    sel = selector(0)
+    m = sel.adapters[0].model
+    before = sel.rr[m]
+    sel.choose_model(['gemma'], allowed_models={m})
+    assert sel.rr[m] == before
+    first, second = sel.next_adapter(m), sel.next_adapter(m)
+    assert sel.rr[m] == before + 2 and (len(sel.by_model[m]) == 1 or first != second)

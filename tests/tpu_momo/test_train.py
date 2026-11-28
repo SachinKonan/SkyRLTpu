@@ -209,7 +209,7 @@ def test_interrupted_update_is_replayed_with_the_same_jobs_while_other_models_ru
     with pytest.raises(RuntimeError):
         asyncio.run(r.run())
     intent = json.load(open(tmp_path / 'ck.json'))['train']['gemma']['intent']['jobs']
-    r2, events2 = make(sources, tmp_path, script=['qwen', 'gemma'] * 6, jobs=12, every=2, slots=1)
+    r2, events2 = make(sources, tmp_path, script=['qwen', 'gemma'] * 6, jobs=12, every=2, slots=1, waiting=1)
     r2 = MomoRunner.resume(str(tmp_path / 'ck.json'), r2.sel, r2.exp, r2.slots, r2.cfg)
     for e in r2.exp.values():
         e.runner_ref[0] = r2
@@ -219,9 +219,9 @@ def test_interrupted_update_is_replayed_with_the_same_jobs_while_other_models_ru
     assert list(replay[2]) == intent                       # same job ids
     pub = next(i for i, e in enumerate(events2) if e[0] == 'publish' and e[1] == 'gemma')
     assert [e for e in events2[:pub] if e[0] == 'start' and e[1] == 'qwen']        # qwen did not wait for it
-    early = {e[2] for e in events2[:pub] if e[0] == 'start' and e[1] == 'gemma'}    # gemma kept sampling v0
-    trained = {j for u in out['updates']['gemma'] for j in u['jobs']}
-    assert not early & (trained - set(intent))             # ... but those jobs never trained the next version
+    # a replaying model is held and not offered to the selector (its jobs would only wait in the trainer's
+    # re-stream); with fair dispatch (waiting=1) its picks must not stall qwen either
+    assert not [e for e in events2[:pub] if e[0] == 'start' and e[1] == 'gemma']
     assert r2.incarnation == 2 and out['updates']['gemma'][0]['jobs'] == intent
 
 
@@ -378,3 +378,12 @@ def test_stopping_during_an_update_does_not_spawn_another(sources, tmp_path):
         assert not r.updating and r.stopping
     asyncio.run(main())
     assert json.load(open(tmp_path / 'ck.json'))['train']['gemma']['intent']['jobs']
+
+
+def test_fair_dispatch_with_training_does_not_stall(sources, tmp_path):
+    """Fair dispatch (waiting=1) together with updates and the publish hold: every job runs, no stall."""
+    r, events = make(sources, tmp_path, script=['gemma', 'qwen'] * 12, jobs=16, every=2, slots=1, waiting=1)
+    r.exp['gemma'].train_delay = 0.1
+    out = asyncio.run(asyncio.wait_for(r.run(), 30))
+    assert out['completed_programs'] == 16 * 8 * 4 and out['updates']['gemma'] and out['updates']['qwen']
+    assert r.blocked is None and not r.pool.pending

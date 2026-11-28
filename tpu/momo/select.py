@@ -93,10 +93,13 @@ class TableSelector:
         return best
 
     def choose(self, parent_writers: list[str], allowed_models: set[str] | None = None) -> Adapter:
-        m = self.choose_model(parent_writers, allowed_models)
-        ads = self.by_model[m]
-        a = ads[self.rr[m] % len(ads)]
-        self.rr[m] += 1
+        return self.next_adapter(self.choose_model(parent_writers, allowed_models))
+
+    def next_adapter(self, model: str) -> Adapter:
+        """The model's next adapter (round-robin); call only when a job is actually dispatched to it."""
+        ads = self.by_model[model]
+        a = ads[self.rr[model] % len(ads)]
+        self.rr[model] += 1
         return a
 
     def record(self, adapter: Adapter, parent_writer: str, win: bool) -> None:
