@@ -136,6 +136,7 @@ class RunConfig:
     # MOMO-train (module docstring); train_every_jobs = K jobs of a model per update of that model, 0 = off
     train_every_jobs: int = 0
     train_frozen: bool = False           # the same schedule with updates skipped (control arm)
+    update_timeout: float | None = 7200.0  # one model's update (train + publish + writeback); then the run stops
     job_prefix: str = ''                 # external job ids '<prefix>:<job>' (JOB_ID, train())
     updates_path: str | None = None      # jsonl, one row per update
 
@@ -216,6 +217,9 @@ class MomoRunner:
         if k <= 0:
             return False
         healthy = self._healthy()
+        # An updating model holds its queued jobs; it keeps being selectable until it has a full slate of them
+        # (its slots, started right after the publish), then the other models take the picks until it publishes.
+        healthy -= {m for m in self.updating if self.queues[m].qsize() >= self.slots.get(m, 1)}
         if not healthy:
             return False
         parents = self.pool.select(k)
@@ -283,6 +287,7 @@ class MomoRunner:
         finally:
             self.updating.pop(model, None)
             self.changed.set()
+            self._maybe_update(model)      # v+1 jobs may already be K (committed during the writeback wait)
 
     async def _replay_intents(self):
         """--resume: finish the updates a previous incarnation started (train intent in the checkpoint) before any
@@ -309,7 +314,8 @@ class MomoRunner:
             self.checkpoint()          # before train(): a lost reply or a kill replays these job ids on --resume
             self.open[model].clear()   # hold this model's queued jobs: they would sample the old version
             try:
-                info = await self.exp[model].train(jobs, _Hooks(self, model)) or {}
+                info = await asyncio.wait_for(self.exp[model].train(jobs, _Hooks(self, model)),
+                                              self.cfg.update_timeout) or {}
             finally:
                 self.open[model].set()
             info = json.loads(json.dumps(info, default=str))     # goes into the JSON checkpoint
@@ -449,7 +455,9 @@ class MomoRunner:
         if model in self.train:
             st = self.train[model]
             version = self.exp[model].job_version(job.ext)
-            if version == st['update'] and model not in self.updating:
+            # current = the version the expander serves now and the model is not between its cut and its publish
+            # (after the publish, v+1 jobs count for the next update even while the writeback wait still runs)
+            if version is not None and version == self.exp[model].version and self.open[model].is_set():
                 st['pending'].append(job.ext)
             else:                  # sampled by an older version, or committed while the model updates: search only
                 st['stale'] = st.get('stale', 0) + 1

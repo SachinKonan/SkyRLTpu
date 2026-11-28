@@ -116,7 +116,7 @@ ADAPTER_KEYS = {'farm': {'name', 'model', 'tar', 'ingress_ready', 'ingress_url'}
                 'tinker': {'name', 'model', 'sampler_path', 'key_name'},
                 'farm_train': {'name', 'model'}}
 FARM_KINDS = ('farm', 'farm_train')          # rollouts + grading in this process (client_env, ModelSpec)
-TRAIN_KEYS = {'every_jobs', 'frozen'}
+TRAIN_KEYS = {'every_jobs', 'frozen', 'update_timeout_seconds'}
 PROBLEM_ENV = {'circuit': 'science_placement', 'erdos': 'erdos_min_overlap'}
 
 # TTD_ENV -> (module, class): the same map as tpu/run_ttd_ensemble.py for the problems MOMO runs.
@@ -173,6 +173,8 @@ def _check_train(spec: dict) -> None:
     _check_keys(t, TRAIN_KEYS, {'every_jobs'}, 'train')
     if not _pos_int(t['every_jobs']):
         raise SpecError('train.every_jobs must be a positive integer')
+    if 'update_timeout_seconds' in t:
+        _number(t['update_timeout_seconds'], 'train.update_timeout_seconds')
     if 'frozen' in t and not isinstance(t['frozen'], bool):
         raise SpecError('train.frozen must be true or false')
     for m in trainable:
@@ -608,6 +610,7 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                     max_identical_failures=int(spec.get('max_identical_failures', 8)),
                     train_every_jobs=int(tr.get('every_jobs', 0)),
                     train_frozen=bool(tr.get('frozen', False)),
+                    update_timeout=float(tr.get('update_timeout_seconds', 7200)),
                     job_prefix=spec.get('block') or '', updates_path=str(out / 'updates.jsonl'))
     adapters = []
     for a in spec['adapters']:

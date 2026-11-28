@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 from dataclasses import dataclass, field
 
 from .pool import ChildResult, ParentResult
@@ -398,24 +399,29 @@ class TrainableFarmExpander(FarmExpander):
         return os.path.join(self.settings.log_path, 'stream', f'v{version:04d}')
 
     async def _stream(self, version: int, ext: str, index: int, tg) -> None:
-        st = self.stream_stats
         if version != self.version or self.cut:
-            st['stale'] += 1
+            self.stream_stats['stale'] += 1
             return
         rewards = tg.group.get_total_rewards()
         if len(set(rewards)) <= 1:
-            st['constant'] += 1                  # zero advantage everywhere: no gradient (tvg skips its fb too)
+            self.stream_stats['constant'] += 1   # zero advantage everywhere: no gradient (tvg skips its fb too)
             return
         try:
             data, metrics = await self._prepare(tg)
         except ValueError as exc:                # the estimator refused this group: deterministic, skip it
             logger.warning('%s: group %s_%d not trainable: %s', self.adapter_name, ext, index, exc)
-            st['errors'] += 1
+            self.stream_stats['errors'] += 1
             return
-        st['too_long'] += int(metrics.get('train/dropped_too_long', 0) or 0)
+        self.stream_stats['too_long'] += int(metrics.get('train/dropped_too_long', 0) or 0)
         if not data:
             return
+        # Persist + enqueue run as their own task: a job cancelled meanwhile (sibling failure, timeout, publish)
+        # cannot leave a pickle without its fb or an fb the trainer holds but nobody retrieves.
+        await asyncio.shield(asyncio.ensure_future(self._persist_and_enqueue(version, ext, index, tg, data)))
+
+    async def _persist_and_enqueue(self, version, ext, index, tg, data):
         async with self._lock:
+            st = self.stream_stats
             if version != self.version or self.cut:
                 st['stale'] += 1
                 return
@@ -457,7 +463,13 @@ class TrainableFarmExpander(FarmExpander):
         logger.info('%s: training client from %s (version %d), sampler saved', self.adapter_name, self.state_path,
                     self.version)
         async with self._lock:
-            await self._restream()
+            try:
+                await self._restream()
+            except BaseException:
+                # some groups may already sit in this client's gradient: drop it, the retry starts from the state
+                self.service = self.training = self.sampling = None
+                self._futs = []
+                raise
 
     # ------------------------------------------------------------------ MOMO
     def session(self, adapter, children):
@@ -516,6 +528,7 @@ class TrainableFarmExpander(FarmExpander):
         self.state_path, self.sampler_path = ckpt['state_path'], ckpt.get('sampler_path')
         stats = dict(self.stream_stats)          # incl. groups graded during the update (stale: not streamed)
         self._reset_stream()
+        await asyncio.to_thread(shutil.rmtree, self._stream_dir(self.version), True)
         t_pub = _time.monotonic()
         await hooks.after_publish()              # queued jobs start on the new version
         wb = await self._wait_for_writeback()    # before MOMO's checkpoint names this state
@@ -590,7 +603,8 @@ class HttpTinkerExpander(Expander):
     MOMO-train (train_url set, one trainable adapter): /sample sends the CURRENT sampler_path (the adapter's step-12
     sampler until the first update; recorded per job with its version) and the job_id (only then: v1/v2 payloads are
     unchanged); train(job_ids, hooks) POSTs {adapter, job_ids, base_sampler_path, expected_update} to train_url + '/train' and reads {update,
-    sampler_path, state_path, n_groups, n_datums, n_dropped, seconds}. The shim is idempotent per job_ids, so a lost
+    sampler_path, state_path, n_streamed_groups, n_datums, n_stale/late/constant/refused_groups, seconds}. The shim
+    streams fb per graded group (its own Tinker training client) and /train is cut + optim + save + publish. The shim is idempotent per job_ids, so a lost
     reply (transport error, 5xx, 429) is retried IN PLACE with the same job ids for up to train_retry_seconds; any
     other 4xx (409 guards, 404 unknown jobs, 400 bad body) is fatal. skipped: true or 0 groups = a skipped update
     (sampler and version kept). /sample keeps running during /train (old version); when the reply arrives the new
@@ -666,8 +680,9 @@ class HttpTinkerExpander(Expander):
                                delay)
                 await asyncio.sleep(delay)
                 delay = min(60.0, delay * 2)
-        if out.get('skipped') or not out.get('n_groups'):   # no step, no new version (n_groups may be > 0 on a skip)
-            return dict(skipped=str(out.get('reason') or 'shim trained on 0 groups'), n_groups=out.get('n_groups', 0),
+        n_groups = out.get('n_streamed_groups', out.get('n_groups'))
+        if out.get('skipped') or not n_groups:   # no step, no new version
+            return dict(skipped=str(out.get('reason') or 'shim trained on 0 groups'), n_groups=n_groups or 0,
                         n_datums=out.get('n_datums'), shim_update=out.get('update'), version=self.version)
         if not out.get('sampler_path'):
             raise RuntimeError(f'inkling /train returned no sampler_path: {str(out)[:300]}')
@@ -676,8 +691,9 @@ class HttpTinkerExpander(Expander):
         self.state_path = out.get('state_path') or self.state_path
         self.version += 1
         await hooks.after_publish()              # queued Inkling jobs start on the new sampler
-        # the shim's n_dropped = constant-reward groups (no learning signal), not over-length sequences
-        return dict(n_groups=out.get('n_groups'), n_datums=out.get('n_datums'), constant_reward_dropped=out.get('n_dropped'),
+        return dict(n_groups=n_groups, n_datums=out.get('n_datums'), stream_constant=out.get('n_constant_groups'),
+                    stream_stale=out.get('n_stale_groups'), stream_late=out.get('n_late_groups'),
+                    stream_refused=out.get('n_refused_groups'),
                     trainer_seconds=out.get('seconds'), shim_update=out.get('update'), version=self.version,
                     state_path=self.state_path, sampler_path=self.sampler_path)
 

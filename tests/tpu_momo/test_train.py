@@ -304,3 +304,26 @@ def test_rollout_parent_keeps_the_trajectory_group(monkeypatch):
     assert pr.trajectory.tags == ['circuit'] and pr.trajectory.parent_id == 'p1'
     back = pickle.loads(pickle.dumps(pr.trajectory))
     assert back.builder is None and back.env_group_builder().logging_tags() == ['circuit']
+
+
+def test_hold_blocks_starts_during_an_update_and_caps_the_held_queue(sources, tmp_path):
+    # gemma jobs are fast and the update slow: without the hold many gemma jobs would start (and finish) on the old
+    # version during the update; with it only jobs that left the hold before it closed (<= slots) can start.
+    r, events = make(sources, tmp_path, script=['gemma'] * 40, jobs=16, every=2, slots=2)
+    g = r.exp['gemma']
+    g.sleep = 0.002
+    seen = []
+
+    async def slow(exp):
+        for _ in range(30):
+            seen.append(r.queues['gemma'].qsize())
+            await asyncio.sleep(0.01)
+    g.on_train = slow
+    out = asyncio.run(r.run())
+    tr = [i for i, e in enumerate(events) if e[0] == 'train']
+    pub = [i for i, e in enumerate(events) if e[0] == 'publish']
+    for a, b in zip(tr, pub):
+        started = [e for e in events[a:b] if e[0] == 'start' and e[1] == 'gemma']
+        assert len(started) <= 2, started
+    assert seen and max(seen) <= 2                      # held queue capped at the model's slots
+    assert out['completed_programs'] == 16 * 8 * 4

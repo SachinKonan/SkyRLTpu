@@ -199,10 +199,12 @@ Sequence per update (TPU): cut streaming -> optim_step (waits for the queued fbs
 cancels the model's in-flight jobs; train-faster's cancel_inflight_on_commit makes the trainer ingress + farms abort
 their work so the commit's drain is immediate) -> save_weights_for_sampler (commit v+1) -> swap -> hooks.after_publish
 (held jobs start) -> trainer-DB GCS writeback wait -> checkpoint + updates.jsonl row.
-Resume: each streamed group is pickled under <out>/train/<model>/stream/v<version>/ before its fb is enqueued
-(TPU: after the enqueue); a restarted MOMO reloads the version's state and re-streams those files (exact
+Resume: each streamed group is pickled under <out>/train/<model>/stream/v<version>/ right before its fb is enqueued
+(one uncancellable unit; a publish clears the new version's dir); a restarted MOMO reloads the version's state and re-streams those files (exact
 accumulator); a train intent (job ids) replays an interrupted update before any dispatch.
-Spec: train = {"every_jobs": K, "frozen": bool}; min_jobs / barrier_timeout_seconds are refused. Barrier-era
+While a model updates it stays selectable until it holds a full slate (its slots) of queued jobs; then the other
+models take the picks. An update has a watchdog (train.update_timeout_seconds, default 7200): past it the run stops.
+Spec: train = {"every_jobs": K, "frozen": bool, "update_timeout_seconds": s}; min_jobs / barrier_timeout_seconds are refused. Barrier-era
 checkpoints are not resumable.
 Expected latency per update, if the trainer keeps up with streaming: Gemma/Qwen ~2-4 min (last group's fb ~2-3 min
 + optim ~1 s + save/commit ~0.5-1 min), Inkling ~1-2 min; the GCS writeback wait (~1-2 min) runs after the publish.

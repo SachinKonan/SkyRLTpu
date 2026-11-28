@@ -98,7 +98,8 @@ class Hooks:
 
 def test_http_tinker_job_id_train_and_sampler_swap():
     # MOMO-train contract with train-ink's shim: /sample carries job_id + the newest sampler_path; /train
-    # {adapter, job_ids} -> {update, sampler_path, state_path, n_groups, n_datums, n_dropped, seconds}.
+    # {adapter, job_ids} -> {update, sampler_path, state_path, n_streamed_groups, n_datums, n_*_groups, seconds}
+    # (field names exactly as tpu/tinker_inkling/inkling_momo_train.py replies).
     from tpu.momo.runner import JOB_ID
     posts = []
 
@@ -108,8 +109,9 @@ def test_http_tinker_job_id_train_and_sampler_swap():
             posts.append((self.path, body))
             if self.path == '/train':
                 out = {'update': 1, 'sampler_path': 'tinker://x:train:0/sampler_weights/momo-000013',
-                       'state_path': 'tinker://x:train:0/weights/momo-000013', 'n_groups': 16, 'n_datums': 500,
-                       'n_dropped': 12, 'seconds': 300.5}
+                       'state_path': 'tinker://x:train:0/weights/momo-000013', 'n_streamed_groups': 16,
+                       'n_datums': 500, 'n_constant_groups': 12, 'n_stale_groups': 0, 'n_late_groups': 3,
+                       'n_refused_groups': 0, 'seconds': 300.5}
             else:
                 out = {'children': [[[None, None, None, '[dropped: grading infrastructure]'], ['c', 0.4, None, 'o']]
                                     for _ in body['parent_states']]}
@@ -151,7 +153,8 @@ def test_http_tinker_job_id_train_and_sampler_swap():
                                      'expected_update': 1}
     assert p2 == '/sample' and s2['job_id'] == 'circuit-b1:j00005' and s2['sampler_path'].endswith('momo-000013')
     assert res[0].children[0].value is None and res[0].children[0].code == ''      # dropped child = invalid
-    assert info['n_groups'] == 16 and info['n_datums'] == 500 and info['constant_reward_dropped'] == 12
+    assert info['n_groups'] == 16 and info['n_datums'] == 500 and info['stream_constant'] == 12
+    assert info['stream_late'] == 3
     assert ex.train_state() == {'version': 1, 'sampler_path': 'tinker://x:train:0/sampler_weights/momo-000013',
                                 'state_path': 'tinker://x:train:0/weights/momo-000013'}
     ex2 = HttpTinkerExpander(base, train_url=base, train_adapter='mini-s1-a12')
@@ -178,8 +181,8 @@ def scripted_shim(script):
                     return
                 code = what if isinstance(what, int) else 200
                 out = {'update': 1, 'sampler_path': 'tinker://x/s/momo-000013', 'state_path': 'tinker://x/w/13',
-                       'n_groups': 0 if what == 'zero' else 16, 'n_datums': 0 if what == 'zero' else 500,
-                       'n_dropped': 0, 'seconds': 1.0} if code == 200 else {'detail': 'base_sampler_path mismatch'}
+                       'n_streamed_groups': 0 if what == 'zero' else 16, 'n_datums': 0 if what == 'zero' else 500,
+                       'n_constant_groups': 0, 'seconds': 1.0} if code == 200 else {'detail': 'base_sampler_path mismatch'}
                 if what == 'skip':          # the real shim's skip: groups kept but the estimator refused, no new version
                     out.update(update=0, sampler_path='tinker://x/s/000012', n_datums=0, skipped=True,
                                reason='estimator: boom')
