@@ -141,6 +141,8 @@ async def main():
        f'pre-cut group with a lagging stream task is awaited and trained (streamed {r2["n_streamed_groups"]}, '
        f'late {r2["n_late_groups"]})')
     ok(not t.stream_tasks and not list(t._vdir().glob('*.pkl')), 'nothing left over for v2')
+    ok(r2['n_precut_awaited'] == 1 and r2['precut_wait_s'] > 0.5,
+       f"row records the awaited pre-cut task and its wait ({r2['n_precut_awaited']}, {r2['precut_wait_s']}s)")
     v2 = t.newest()
     # 7. restart mid-version: persisted groups of v2 are re-streamed on the new process's client before the step
     await stream(t, 'b:1:j6', v2, [G([0.1, 0.9]), G([0.0, 0.5, 0.2])])

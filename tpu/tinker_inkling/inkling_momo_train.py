@@ -439,6 +439,7 @@ class Trainer:
             async with self.fb_lock:
                 self.stream_open = False
                 cut_files = set(self._vdir().glob('*.pkl'))      # persisted before the cut (incl. earlier late groups)
+            pre_wait_s = 0.0
             try:
                 pre = [t for t in self.stream_tasks if getattr(t, 'pre_cut', False)]
                 if pre:
@@ -447,7 +448,8 @@ class Trainer:
                         raise StreamWait(f'{len(pending)} group(s) graded before the cut are still being streamed after '
                                          f'{STREAM_WAIT_S:.0f}s; not stepping (retry /train)')
                     cut_files |= {p for t in done if (p := t.result()) is not None}
-                    _log(f'/train: awaited {len(pre)} pre-cut stream task(s) in {time.time() - t0:.1f}s')
+                    pre_wait_s = round(time.time() - t0, 1)
+                    _log(f'/train: awaited {len(pre)} pre-cut stream task(s) in {pre_wait_s}s')
                 cut_files = sorted(cut_files)
                 if self.fb_tasks:
                     await asyncio.gather(*self.fb_tasks)          # _consume never raises; failures set dirty
@@ -458,6 +460,7 @@ class Trainer:
                 row = dict(update=self.update, jobs_key=key, job_ids=list(job_ids), base_sampler_path=newest,
                            n_streamed_groups=c['streamed'], n_datums=c['datums'], n_stale_groups=c['stale'],
                            n_late_groups=c['late'], n_constant_groups=c['constant'], n_refused_groups=c['refused'],
+                           n_precut_awaited=len(pre), precut_wait_s=pre_wait_s,
                            n_groups=c['streamed'], n_dropped=c['constant'] + c['refused'],
                            sampler_path=newest, state_path=self.state_path, skipped=False, published=None, at=_now())
                 # 4. nothing streamed -> skip (no new version)
