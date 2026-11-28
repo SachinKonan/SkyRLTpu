@@ -282,8 +282,13 @@ set +e
 PID=$!
 echo "[launch_run] client pid $PID (pgid $(ps -o pgid= -p $PID | tr -d ' '), sid $(ps -o sid= -p $PID | tr -d ' '))"
 # strace: every signal delivered to any thread (with sender pid/uid for catchable ones) and how the process ends.
-strace -f -qq -e trace=none -e signal=all -o "$DIAG_DIR/strace.log" -p "$PID" 2>"$DIAG_DIR/strace.err" &
-SPID=$!
+# Opt-in since 2026-11-28: strace -f slows every syscall of the traced client and cost ~18% CPU per run inside
+# della-vis1's 7-CPU user cgroup (58% of periods throttled) while the clients' Tinker heartbeats were timing out.
+SPID=""
+if [[ "${LAUNCH_STRACE:-0}" == 1 ]]; then
+  strace -f -qq -e trace=none -e signal=all -o "$DIAG_DIR/strace.log" -p "$PID" 2>"$DIAG_DIR/strace.err" &
+  SPID=$!
+fi
 # Outside view every 10 s: state, rss, threads; records the last time the process was seen alive.
 ( while kill -0 "$PID" 2>/dev/null; do
     echo "$(date -u +%FT%TZ) $(ps -o stat=,etime=,rss=,nlwp= -p "$PID" 2>/dev/null)" >> "$DIAG_DIR/ps.log"; sleep 10
@@ -291,6 +296,6 @@ SPID=$!
 wait "$PID"
 rc=$?
 echo "[launch_run] client exited rc=$rc at $(date -u +%FT%TZ) (128+N = killed by signal N)"
-sleep 2; kill "$SPID" 2>/dev/null
+sleep 2; [[ -n "$SPID" ]] && kill "$SPID" 2>/dev/null
 exit $rc
 }
