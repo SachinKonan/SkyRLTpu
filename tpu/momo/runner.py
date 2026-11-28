@@ -270,6 +270,8 @@ class MomoRunner:
         if (model in self.updating or len(st['pending']) < self.cfg.train_every_jobs or self.fatal
                 or self._remaining() < self.cfg.children):
             return
+        if not self.cfg.train_frozen:
+            self.open[model].clear()   # at once: the committing worker must not start another old-version job
         task = asyncio.create_task(self._update_task(model))
         self.updating[model] = task
 
@@ -277,7 +279,12 @@ class MomoRunner:
         try:
             await self._update(model)
         except asyncio.CancelledError:
-            raise
+            if asyncio.current_task().cancelling():      # the run itself is stopping
+                raise
+            exc = RuntimeError('update cancelled from inside train()')
+            logger.error('update of %s failed: %r', model, exc)
+            if not self.fatal:
+                self.fatal = RuntimeError(f'update failed for {model}: {error_signature(exc)}')
         except Exception as exc:
             logger.error('update of %s failed: %r', model, exc)
             # Earlier updates are checkpointed; this model keeps its pending jobs and its train intent, so --resume
@@ -286,6 +293,7 @@ class MomoRunner:
                 self.fatal = RuntimeError(f'update failed for {model}: {error_signature(exc)}')
         finally:
             self.updating.pop(model, None)
+            self.open[model].set()         # whatever happened, held workers are released (fatal stops them)
             self.changed.set()
             self._maybe_update(model)      # v+1 jobs may already be K (committed during the writeback wait)
 
@@ -536,6 +544,15 @@ class MomoRunner:
                                  state=dict(st.get('state') or {}), stale=int(st.get('stale', 0)))
             if st.get('intent'):
                 self.train[m]['intent'] = dict(st['intent'])
+                # Jobs committed after the interrupted publish were sampled by a version the replay re-makes
+                # (different weights): search-only now, never trained.
+                keep = set(st['intent']['jobs'])
+                lost = [j for j in self.train[m]['pending'] if j not in keep]
+                if lost:
+                    logger.warning('%s: %d jobs sampled by the interrupted update\'s version are dropped from '
+                                   'training', m, len(lost))
+                    self.train[m]['pending'] = [j for j in self.train[m]['pending'] if j in keep]
+                    self.train[m]['stale'] += len(lost)
             if self.train[m]['state']:
                 self.exp[m].restore_train_state(self.train[m]['state'])
 

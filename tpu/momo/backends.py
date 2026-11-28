@@ -435,7 +435,7 @@ class TrainableFarmExpander(FarmExpander):
     async def _restream(self) -> None:
         """Resume: the accumulated gradient of the current version = its persisted groups, streamed again."""
         d = self._stream_dir(self.version)
-        files = sorted(os.listdir(d)) if os.path.isdir(d) else []
+        files = sorted(f for f in os.listdir(d) if f.endswith('.pkl')) if os.path.isdir(d) else []   # not *.tmp
         for name in files:
             tg = await asyncio.to_thread(_load_pickle, os.path.join(d, name))
             data, _ = await self._prepare(tg)

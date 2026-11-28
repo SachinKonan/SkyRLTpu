@@ -327,3 +327,28 @@ def test_hold_blocks_starts_during_an_update_and_caps_the_held_queue(sources, tm
         assert len(started) <= 2, started
     assert seen and max(seen) <= 2                      # held queue capped at the model's slots
     assert out['completed_programs'] == 16 * 8 * 4
+
+
+def test_cancelled_error_inside_train_stops_the_run(sources, tmp_path):
+    r, events = make(sources, tmp_path, script=['gemma'] * 12, jobs=12, every=2, slots=1)
+
+    async def boom(exp):
+        raise asyncio.CancelledError()       # e.g. a dependency's future cancelled under the trainer client
+    r.exp['gemma'].on_train = boom
+    with pytest.raises(RuntimeError, match='update failed for gemma'):
+        asyncio.run(r.run())
+    assert json.load(open(tmp_path / 'ck.json'))['train']['gemma']['intent']['jobs']
+
+
+def test_resume_drops_jobs_sampled_by_the_interrupted_updates_version(sources, tmp_path):
+    r, _ = make(sources, tmp_path, script=['gemma'] * 4, jobs=4, every=2, slots=1)
+    r.exp['gemma'].fail_train = True
+    with pytest.raises(RuntimeError):
+        asyncio.run(r.run())
+    d = json.load(open(tmp_path / 'ck.json'))
+    intent = d['train']['gemma']['intent']['jobs']
+    d['train']['gemma']['pending'] = intent + ['b1:1:j00099']      # committed after the lost publish
+    json.dump(d, open(tmp_path / 'ck.json', 'w'))
+    r2, _ = make(sources, tmp_path, script=['gemma'] * 2, jobs=2, every=2, slots=1)
+    r2 = MomoRunner.resume(str(tmp_path / 'ck.json'), r2.sel, r2.exp, r2.slots, r2.cfg)
+    assert r2.train['gemma']['pending'] == intent and r2.train['gemma']['stale'] == 1

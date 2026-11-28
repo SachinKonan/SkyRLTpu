@@ -301,3 +301,21 @@ def test_writeback_wait_survives_a_missing_gcloud(monkeypatch):
     monkeypatch.setattr(backends.asyncio, 'create_subprocess_exec', no_exec)
     assert asyncio.run(exp._backup_generation()) is None
     assert asyncio.run(exp._wait_for_writeback())['writeback_timeout'] is True     # warns, never raises
+
+
+def test_restream_skips_partial_pickles(ingress, monkeypatch, tmp_path):
+    fake = ingress(committed=())
+    clients = []
+    rewards = {'p1': [0.0, 1.0]}
+    exp, adapter, log = trainable(monkeypatch, fake, rollout_with(rewards, clients), tmp_path)
+
+    async def first():
+        await run_job(exp, adapter, 'b:1:j1', [{'id': 'p1'}])
+        await exp.aclose()
+    asyncio.run(first())
+    d = tmp_path / 'train' / 'stream' / 'v0000'
+    (d / 'b_1_j9_00.pkl.tmp').write_bytes(b'trunc')                 # a kill mid-write
+    exp2, _, log2 = trainable(monkeypatch, fake, rollout_with(rewards, clients), tmp_path)
+    exp2.restore_train_state(exp.train_state())
+    info = asyncio.run(exp2.train(['b:1:j1'], Hooks(log2)))
+    assert info['n_groups'] == 1 and [x for x in log2 if x[0] == 'fb'] == [('fb', 2)]
