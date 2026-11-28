@@ -6,7 +6,8 @@ dispatch (whenever outstanding work < max_outstanding and budget is left):
     reserve parents; charge budget (len(parents) x children programs); put the job on adapter.model's queue
     fair dispatch: a job for a busy model waits in that model's queue (up to max_waiting_per_model, default 1);
     when the picked model's queue is full, dispatch waits for it rather than giving the job to another model, so
-    job shares follow the selector, not model speed
+    job shares follow the selector, not model speed; after max_block_seconds (default 600) the pick lapses and the
+    selector re-picks among the other models (counted as block_lapses)
 worker (one per slot of each model):
     wait out the model's failure backoff, then
     job -> expander[model].expand(adapter, parents, children) within job_timeout -> graded children
@@ -129,6 +130,8 @@ class RunConfig:
                                          # circuit 4e-3 cost ~ 1e-3 in value = 1/(1+cost) at cost ~1)
     max_outstanding: int = 16            # queued + running jobs; keep ~ total slots so parents stay fresh
     max_waiting_per_model: int = 1       # queue depth per model; a pick for a full queue makes dispatch wait (0 = no limit)
+    max_block_seconds: float = 600.0     # a pick waits at most this long for its busy model, then the selector re-picks
+                                         # among the others (0 = wait forever: strict fairness)
     max_failures: int = 50               # failed jobs (refunded) before the run aborts
     checkpoint_every: int = 4
     checkpoint_path: str | None = None
@@ -194,6 +197,8 @@ class MomoRunner:
         self.superseded = 0                      # jobs cancelled + refunded at a publish of their model
         self.published: dict[str, bool] = {}     # model -> its running update has published the new version
         self.blocked: str | None = None          # the selector picked this model while its queue was full
+        self.blocked_since = 0.0
+        self.block_lapses = 0                    # picks given to another model after max_block_seconds
         self.stopping = False
         self.inflight: dict[str, Job] = {}
         self.incarnation = 1                     # +1 per resume (MOMO-train checkpoints persist it)
@@ -226,11 +231,17 @@ class MomoRunner:
         healthy = self._available()
         if not healthy:
             return False
+        skip = None                                 # a model whose pick waited too long: re-pick among the others
         if self.blocked is not None:
             if self.blocked not in healthy:
                 self.blocked = None                 # it went into backoff or is held: the pick lapses
             elif self.queues[self.blocked].qsize() >= self._queue_cap(self.blocked):
-                return False                        # still full: wait (the pick is not given to another model)
+                if not self._block_expired():
+                    return False                    # still full: wait (the pick is not given to another model)
+                skip, self.blocked = self.blocked, None
+                self.block_lapses += 1
+                logger.info('pick for %s waited %.0f s: re-picking among the other models', skip,
+                            time.monotonic() - self.blocked_since)
         parents = self.pool.select(k)
         if not parents:
             return False
@@ -239,9 +250,13 @@ class MomoRunner:
             model = self.blocked
             self.blocked = None
         else:
-            model = self.sel.choose_model(writers, allowed_models=healthy)
+            choices = healthy - {skip} if skip else healthy
+            if not choices:
+                return False
+            model = self.sel.choose_model(writers, allowed_models=choices)
             if self.queues[model].qsize() >= self._queue_cap(model):
                 self.blocked = model                # fair: dispatch waits until this model has queue room
+                self.blocked_since = time.monotonic()
                 return False
         adapter = self.sel.next_adapter(model)
         self.pool.reserve([p['id'] for p in parents])
@@ -260,13 +275,23 @@ class MomoRunner:
         """Jobs a model may hold waiting for a free slot: max_waiting_per_model (0 = no limit)."""
         return self.cfg.max_waiting_per_model or 1 << 30
 
+    def _block_expired(self) -> bool:
+        lim = self.cfg.max_block_seconds
+        return bool(lim) and time.monotonic() - self.blocked_since >= lim
+
+    def _block_wait(self) -> float | None:
+        """Seconds until a waiting pick expires (None if none waits or strict fairness)."""
+        if self.blocked is None or not self.cfg.max_block_seconds:
+            return None
+        return max(0.01, self.cfg.max_block_seconds - (time.monotonic() - self.blocked_since))
+
     def _room(self) -> bool:
         """Fair dispatch: the selector picks among all healthy models; a job for a busy model waits in its queue (up
         to max_waiting_per_model). When the picked model's queue is full, dispatch WAITS for it instead of giving the
         job to another model, so each model's share of jobs (and updates) follows the selector, not model speed."""
         if self.blocked is not None:
             return self.queues[self.blocked].qsize() < self._queue_cap(self.blocked) \
-                or self.blocked not in self._available()
+                or self.blocked not in self._available() or self._block_expired()
         return bool(self._available())
 
     def _available(self) -> set[str]:
@@ -281,6 +306,9 @@ class MomoRunner:
             while self.outstanding < self.cfg.max_outstanding and self._room() and self._dispatch_one():
                 pass
             wait = self._backoff_wait()
+            bw = self._block_wait()
+            if bw is not None:
+                wait = bw if wait is None else min(wait, bw)
             if self.outstanding == 0:
                 if self._remaining() < self.cfg.children:
                     return
@@ -637,6 +665,7 @@ class MomoRunner:
                     **(dict(updates={m: st['updates'] for m, st in self.train.items()},
                             stale_jobs={m: st.get('stale', 0) for m, st in self.train.items()},
                             superseded_jobs=self.superseded,
+                            block_lapses=self.block_lapses,
                             train_frozen=self.cfg.train_frozen, incarnation=self.incarnation)
                        if self.cfg.train_every_jobs else {}),
                     model_share={m: n / self.jobs_done for m, n in sorted(self.model_jobs.items())} if self.jobs_done else {})
