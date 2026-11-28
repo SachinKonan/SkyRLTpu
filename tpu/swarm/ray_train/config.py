@@ -478,6 +478,8 @@ class Config:
     # Never render this as a SkyPilot provisioning request.
     assigned_host_ips: list[str] = field(default_factory=list)
     physical_node: str = ""
+    # Engine-less farm on an assigned TPU host (grading only): no engines, no model or caches, the chips stay untouched.
+    grading_only: bool = False
     inference_only: bool = False
     inference_only_ranks: list[int] | None = None
     arena_samples: int = 0
@@ -641,9 +643,11 @@ class Config:
                 raise ValueError(f'grading family {name}: memory_max_gib must be at least memory_gib')
             if name != 'math' and spec['memory_max_gib'] != spec['memory_gib']:
                 raise ValueError(f'grading family {name}: science contracts kill at their reservation')
-        if 'math' in families and not (families['math']['slots_per_host'] <= 64 and families['math']['cpus'] <= 8
-                                       and families['math']['memory_max_gib'] <= 64):
-            raise ValueError('math grading: at most 64 slots, 8 CPUs and 64 GiB per host')
+        # 80 (was 64): a 208-core v5p host has 160 grading cores after the 24 + 12 * engines service block = 80 x 2.
+        # 160: an engine-less (grading_only) v6e-128 host has 180 - 24 = 156 grading cores = 155 x 1 + 1 placement.
+        if 'math' in families and not (families['math']['slots_per_host'] <= (160 if self.grading_only else 80)
+                                       and families['math']['cpus'] <= 8 and families['math']['memory_max_gib'] <= 64):
+            raise ValueError('math grading: at most 80 slots (160 grading_only), 8 CPUs and 64 GiB per host')
         for key in ('max_infra_retries', 'queue_factor', 'max_requests', 'result_retention_seconds',
                     'long_poll_seconds', 'farm_refresh_seconds', 'stdout_limit_bytes'):
             if type(getattr(g, key)) is not int or getattr(g, key) < 1:
@@ -1402,6 +1406,9 @@ class Config:
                 self._validate_od_v4_64_partition()
         elif self.physical_node:
             raise ValueError("physical_node requires assigned_host_ips")
+        if type(self.grading_only) is not bool or (self.grading_only and not (
+                self.inference_only and self.assigned_host_ips and self.hosts == 1 and self.grading.families)):
+            raise ValueError("grading_only requires a single assigned-host inference-only farm with grading families")
         if not self.assigned_host_ips and expected.get(self.accelerator) != self.hosts and not self.od_v4_64_subset:
             raise ValueError("accelerator/host count mismatch")
         if self.zone and self.zone not in ACCELERATOR_ZONES.get(self.accelerator, ()):
@@ -1730,6 +1737,8 @@ class Config:
         # v6e-8 is the sole single-VM eight-chip TPU shape supported by this
         # executor. The multihost slices expose four chips on every VM.
         # A CPU host has no chips: it serves no engines (a grading-only farm).
+        if self.grading_only:
+            return 0  # an assigned TPU host used only for grading: no engines, TPU devices never opened
         return 8 if self.accelerator == "tpu-v6e-8" else 0 if self.accelerator == "cpu" else 4
 
     @property
