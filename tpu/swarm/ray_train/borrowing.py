@@ -716,17 +716,26 @@ class Borrower:
         lease = self.lease
         if lease is None or lease.lost.is_set():
             return 0
+        # Mark the requests in flight on this lease BEFORE asking: the farm may fail them (and generate() see it)
+        # before its 200 arrives. Unmarked again unless the farm acknowledges.
+        marked = {rid for rid, held in self.requests_in_flight.items() if held is lease} - self.commit_cancelled
+        self.commit_cancelled |= marked
+        acknowledged = False
         try:
             response = await self.http.post(lease.url + '/skyrl/v1/lease/cancel_work', headers=lease.headers,
                                             json={'reason': reason}, timeout=self.settings.external_pool_rpc_timeout)
             if response.status_code == 200:
-                # The farm cancelled everything it held under this lease: the requests in flight on it now fail
-                # because of us, and generate() must not charge them to the farm.
+                # The farm cancelled everything it held under this lease (those submitted meanwhile included): the
+                # requests in flight on it fail because of us, and generate() must not charge them to the farm.
+                acknowledged = True
                 self.commit_cancelled |= {rid for rid, held in self.requests_in_flight.items() if held is lease}
                 return response.json().get('cancelled', 0)
             self._event('remote_cancel_refused', service=lease.url, status=response.status_code)
         except Exception as exc:
             self._event('remote_cancel_failed', service=lease.url, reason=type(exc).__name__)
+        finally:
+            if not acknowledged:
+                self.commit_cancelled -= marked
         return None
 
     async def end(self, phase=None):

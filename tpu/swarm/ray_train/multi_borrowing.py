@@ -146,6 +146,7 @@ class MultiRunBorrower:
         self.phase_archive = None
         self.phase_expected_n = 1
         self.closed = False
+        self.ending = 0  # end() calls in progress (reopen_phase never races one)
         self.lock = asyncio.Lock()
         self.wake = asyncio.Event()
         self.reconcile_task = None
@@ -520,13 +521,15 @@ class MultiRunBorrower:
         RunBorrower.end closes each member's remote admission (phase = None) before it waits for the member's
         groups, so a cancelled end() leaves this phase open with closed members: every group would get None until
         the next successful commit. Reopen the members that end() closed, for the phase that is still open; a phase
-        whose end() completed stays ended (the client's next begin reopens it)."""
+        whose end() completed stays ended (the client's next begin reopens it). Nothing is reopened while another
+        end() is in progress (it is closing the phase anyway), and closed or yielding members stay closed."""
         phase, members = saved
-        if phase is None or self.phase != phase:
+        if phase is None or self.phase != phase or self.ending or self.closed:
             return False
         for url, (member_phase, model, archive, expected_n) in members.items():
             member = self.members.get(url)
-            if member is not None and member_phase is not None and member.phase is None:
+            if (member is not None and member_phase == phase and member.phase is None and not member.closed
+                    and url not in self.yielding):
                 member.phase, member.model = member_phase, model
                 member.phase_archive, member.phase_expected_n = archive, expected_n
                 member.touch(member_phase)
@@ -537,12 +540,21 @@ class MultiRunBorrower:
     async def end(self, phase=None):
         if phase is not None and phase != self.phase:
             return False
-        await asyncio.gather(*(m.end(phase) for m in list(self.members.values())), return_exceptions=True)
-        async with self.lock:
-            if phase is not None and phase != self.phase:
-                return False
-            self.phase = self.model = None
-            self.phase_archive = None
+        self.ending += 1
+        try:
+            await asyncio.gather(*(m.end(phase) for m in list(self.members.values())), return_exceptions=True)
+            async with self.lock:
+                if phase is not None and phase != self.phase:
+                    return False
+                ended, self.phase, self.model = self.phase, None, None
+                self.phase_archive = None
+                # A member reopened meanwhile (reopen_phase) must not keep the ended phase: the next begin would
+                # find it 'another sampling phase'.
+                for member in self.members.values():
+                    if ended is not None and member.phase == ended:
+                        member.phase = member.model = member.phase_archive = None
+        finally:
+            self.ending -= 1
         await asyncio.gather(*(m.release_idle('sampling phase ended') for m in list(self.members.values())),
                              return_exceptions=True)
         if self.journal is not None and self.reclaim_task is None:

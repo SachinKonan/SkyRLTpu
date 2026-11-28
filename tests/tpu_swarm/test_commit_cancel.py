@@ -604,6 +604,60 @@ def test_only_requests_an_acknowledged_cancel_covered_go_uncharged(tmp_path):
     with_multi_farm(CancelFarm, tmp_path, operation)
 
 
+def test_a_group_failing_before_the_cancel_ack_is_not_charged(tmp_path):
+    async def operation(borrower, farm, archive, events):
+        await borrower.reserve()
+        await borrower.begin('phase-1', 'Qwen/Qwen3.5-27B', archive, expected_n=2)
+        await until(lambda: len(eligible(borrower)) == 2)
+        farm.mode['farm1'] = farm.mode['farm2'] = 'queued'
+        member = borrower.members['http://farm1']
+        group = asyncio.create_task(borrower.generate(PAYLOAD, farm='http://farm1'))
+        await until(lambda: member.lease.active == 1)
+
+        async def fail_first(host):
+            if host == 'farm1':
+                await until(group.done, 3)  # the farm fails the group and generate() sees it BEFORE the 200
+        farm.on_cancel_work = fail_first
+        await borrower.cancel_remote_work('adapter commit v2')
+        assert group.result() is None and member.lease.ready and not member.lease.lost.is_set()
+        assert not any(e.endswith('health_paused') or e.endswith('heartbeat_failed') for e, _ in events)
+        assert member.commit_cancelled == set()
+    with_multi_farm(CancellingFarm, tmp_path, operation)
+
+
+def test_reopen_never_strands_a_member_while_another_end_runs(tmp_path):
+    async def operation(borrower, farm, archive, events):
+        await borrower.reserve()
+        await borrower.begin('phase-1', 'Qwen/Qwen3.5-27B', archive, expected_n=2)
+        await until(lambda: len(eligible(borrower)) == 2)
+        farm.mode['farm1'] = 'queued'
+        member = borrower.members['http://farm1']
+        stuck = asyncio.create_task(borrower.generate(PAYLOAD, farm='http://farm1'))
+        await until(lambda: member.lease.active == 1)
+        client_end = asyncio.create_task(borrower.end('phase-1'))  # the client ends the phase; blocked on farm1
+        await asyncio.sleep(0.1)
+        saved = borrower.phase_state()
+        commit_end = asyncio.create_task(borrower.end())  # the commit's end(), cut off by its drain timeout
+        await asyncio.sleep(0.1)
+        commit_end.cancel()
+        await asyncio.gather(commit_end, return_exceptions=True)
+        assert borrower.reopen_phase(saved) is False  # another end() is closing the phase
+        farm.mode['farm1'] = 'ok'
+        await asyncio.wait_for(asyncio.gather(stuck, client_end), 10)
+        assert borrower.phase is None and all(m.phase is None for m in borrower.members.values())
+        # A member reopened anyway (e.g. just before the client's end()) is cleared by that end().
+        await borrower.begin('phase-2', 'Qwen/Qwen3.5-27B', archive, expected_n=2)
+        await until(lambda: len(eligible(borrower)) == 2)
+        saved = borrower.phase_state()
+        borrower.members['http://farm1'].phase = None  # as a cut-off end() leaves it
+        assert borrower.reopen_phase(saved) is True and borrower.members['http://farm1'].phase == 'phase-2'
+        await borrower.end('phase-2')
+        assert all(m.phase is None for m in borrower.members.values())
+        await borrower.begin('phase-3', 'Qwen/Qwen3.5-27B', archive, expected_n=2)
+        assert not any(e.endswith('member_begin_failed') for e, _ in events)
+    with_multi_farm(CancelFarm, tmp_path, operation)
+
+
 def test_late_engine_cancel_never_reaches_a_successor_lease(tmp_path, monkeypatch):
     """A detached cancel RPC (its caller timed out, the engine runs it later) is fenced inside the engine."""
     from types import SimpleNamespace
