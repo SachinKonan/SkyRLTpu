@@ -93,6 +93,9 @@ MATH_RESERVED_GIB, MATH_KILL_GIB = 4, 8
 # Kakeya-128 candidates are single-threaded numpy (peak ~0.3 GiB): 1 CPU, 2 GiB reserved, killed above 4 GiB,
 # so a v5p host (~2 GiB per CPU) fills every CPU with a slot.
 KAKEYA_CPUS, KAKEYA_RESERVED_GIB, KAKEYA_KILL_GIB = 1, 2, 4
+# Families whose grade takes whole physical cores with the hyperthread siblings idle (tpu.science.core_pool physical
+# admission): host-sized slots count physical cores, not hyperthreads.
+PHYSICAL_CORE_FAMILIES = ('kakeya',)
 
 
 @dataclass(frozen=True)
@@ -746,20 +749,24 @@ class Config:
     def grading_host_sized(self):
         return any(f['slots_per_host'] == 0 for f in self.grading_families.values())
 
-    def for_host(self, cpus, memory_bytes):
+    def for_host(self, cpus, memory_bytes, threads_per_core=1):
         """This profile with host-sized families resolved for one host (``cpus`` allowed, ``memory_bytes``).
 
         The pool is every allowed CPU but the service block and the job's memory but the service GiB; each
         host-sized family gets as many slots as that pool holds (families share it; admission is by count).
-        A family the host cannot hold once is left out."""
+        A PHYSICAL_CORE_FAMILIES grade takes whole cores with idle siblings, so its slots count the physical cores
+        not shared with a service CPU: cpus // threads_per_core - service_cpus (each service CPU on its own core,
+        as core_pool.layout picks them; conservative otherwise). A family the host cannot hold once is left out."""
         if not self.grading_host_sized:
             return self
         g = self.grading
         pool_cpus, pool_gib = cpus - g.service_cpus, memory_bytes // 1024 ** 3 - g.service_memory_gib
+        pool_cores = cpus // max(1, threads_per_core) - g.service_cpus
         families = {}
         for name, spec in self.grading_families.items():
             if spec['slots_per_host'] == 0:
-                spec = dict(spec, slots_per_host=min(pool_cpus // spec['cpus'], pool_gib // spec['memory_gib']))
+                units = pool_cores if name in PHYSICAL_CORE_FAMILIES else pool_cpus
+                spec = dict(spec, slots_per_host=min(units // spec['cpus'], pool_gib // spec['memory_gib']))
                 if spec['slots_per_host'] < 1 or spec['memory_max_gib'] > pool_gib:
                     continue
             families[name] = spec

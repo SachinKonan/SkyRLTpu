@@ -109,11 +109,15 @@ def test_muse_is_an_onprem_rl28k_model():
     assert _decoded(R.client_env("ahc024", "muse")["TTD_ANSWER_CUE"]) == R.CPP_ANSWER_CUE
 
 
-@pytest.mark.parametrize("model", ["gemma", "qwen", "muse"])
-def test_onprem_leaves_reject_truncated_unset(model):
-    # Pending the user's decision (tvg circuit profiles use 1, Inkling uses 0).
-    for problem in R.PROBLEMS:
-        assert "TTD_REJECT_TRUNCATED" not in R.client_env(problem, model)
+@pytest.mark.parametrize("problem", sorted(R.PROBLEMS))
+def test_reject_truncated_is_1_on_prem_and_0_for_inkling(problem):
+    # User decision 2026-11-27: the on-prem rule of every tvg profile; Inkling keeps its production 0.
+    for model in ("gemma", "qwen", "muse"):
+        assert R.client_env(problem, model)["TTD_REJECT_TRUNCATED"] == "1"
+        assert R.profile_fields(problem, model)["client_env"]["TTD_REJECT_TRUNCATED"] == "1"
+        assert R.MODELS[model].recipe["reject_truncated"] == "1"
+    assert R.client_env(problem, "inkling")["TTD_REJECT_TRUNCATED"] == "0"
+    assert R.MODELS["inkling"].recipe["reject_truncated"] == "0"
 
 
 def test_phase1_run_list():

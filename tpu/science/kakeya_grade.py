@@ -24,6 +24,9 @@ import uuid
 import ray
 
 from . import core_pool
+
+# Fable B3: a Kakeya slot is one physical core with its SMT sibling idle.
+PHYSICAL_CORES = True
 from . import unit as supervisor
 from .math_grade import STARTED_MARKER, GradingInfrastructureFailure, default_root
 
@@ -55,7 +58,10 @@ def unit_command(unit, root, request_path, result_path, cpus, memory_gib, second
 def admit(family, deadline_seconds):
     """(cpus, lease) from the host core pool; a host without one cannot grade this family."""
     try:
-        cpus, lease = core_pool.acquire(family['cpus'], family['memory_gib'], deadline_seconds=deadline_seconds)
+        # One Kakeya grade = family['cpus'] whole physical cores, hyperthread siblings left idle (no co-runner on
+        # the core changes how much search fits in the budget). Without SMT this is the plain pool admission.
+        cpus, lease = core_pool.acquire(family['cpus'], family['memory_gib'], deadline_seconds=deadline_seconds,
+                                        physical=PHYSICAL_CORES)
     except ValueError as exc:
         raise GradingInfrastructureFailure(f'grade does not fit this host core pool: {exc}') from exc
     except core_pool.PoolUnavailable as exc:

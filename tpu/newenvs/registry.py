@@ -106,7 +106,7 @@ _RL28K_GEN = dict(context_window=28672, phase1_max_tokens=22528, temperature=1.0
                   fixed_think_tokens=None, fixed_total_tokens=None)
 _RL28K_RECIPE = dict(learning_rate="4e-5", lora_rank=32, loss_fn="importance_sampling",
                      adv_estimator="piecewise_valid_entropic_centered_adaptive", piecewise_rho="0.5",
-                     piecewise_invalid_reward="0")
+                     piecewise_invalid_reward="0", reject_truncated="1")
 _RL28K_ENV = {
     **_CAMPAIGN_ENV,
     "TTD_LOSS_FN": "importance_sampling",
@@ -116,6 +116,8 @@ _RL28K_ENV = {
     "TTD_ANSWER_ONLY_CODE": "1",
     "TTD_MIN_THINK_TOKENS": "0",
     "TTD_QWEN_SAMPLE_GROUP_CHUNK_SIZE": "0",
+    # User decision 2026-11-27: the on-prem rule of every tvg Erdős / circuit profile (Inkling keeps its own 0).
+    "TTD_REJECT_TRUNCATED": "1",
     # The rl28k budget is native (farm-enforced); a fixed budget would change it.
     "TTD_FIXED_THINK_TOKENS": "0", "TTD_FIXED_TOTAL_TOKENS": "0", "TTD_FIXED_BUDGET_FIT": "0",
 }

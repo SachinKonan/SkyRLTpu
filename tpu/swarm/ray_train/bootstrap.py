@@ -251,7 +251,8 @@ def main():
     host_sized = config.grading_host_sized
     if host_sized:
         # Grading sized by this host (e.g. a della CPU worker): slots follow its CPUs and job memory.
-        config = config.for_host(len(os.sched_getaffinity(0)), memory_limit())
+        from tpu.science import core_pool
+        config = config.for_host(len(os.sched_getaffinity(0)), memory_limit(), core_pool.threads_per_core())
     moved = moved_ports(config)
     if moved != (None, None):
         config = config.with_ports(*moved)  # several farms on one host (e.g. a shared Slurm node)
@@ -359,6 +360,13 @@ def main():
             from tpu.science import core_pool
             pool = core_pool.install(config.grading_service_cpus, config.grading_memory_gib,
                                      minimum=core_pool.SERVICE_MIN if config.engines_per_host else 1)
+            from .config import PHYSICAL_CORE_FAMILIES
+            for name in PHYSICAL_CORE_FAMILIES:
+                spec = config.grading_families.get(name)
+                if spec and spec['slots_per_host'] * spec['cpus'] > core_pool.physical_capacity(pool):
+                    # Each grade holds whole physical cores (siblings idle): more slots than cores would only queue.
+                    raise SystemExit(f"{name} grading: {spec['slots_per_host']} slots x {spec['cpus']} physical cores "
+                                     f"exceed this host's {core_pool.physical_capacity(pool)} whole pool cores")
             ray_cpus = len(pool['grading']) + config.ray_service_cpus(rank)
             ray_memory = [f"--memory={pool['memory_gib'] * 1024 ** 3}"]
             emit(log, "grading_pool_installed", rank=rank, grading_cpus=len(pool['grading']),

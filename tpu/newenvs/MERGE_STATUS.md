@@ -89,6 +89,17 @@ vLLM sampling backend, and the reviewed native-contract fingerprints (helpers no
   memory-bound when GiB is short), the Kakeya cap 256 holds with grading_only, and AHC's 65-CPU box sits next to it.
   Suites: farm-grading config + service, registry, graders, overlay imports, cue end to end: 203 passed, 7 skipped.
 
+- Kakeya slot rule (Fable B3), commit after `b4f01fef`: one Kakeya grade = one physical core with its SMT sibling
+  idle. `core_pool.try_acquire/acquire(physical=True)` locks every hyperthread of the chosen cores (one NUMA node
+  when possible), pins to the core's first thread, and skips cores shared with a service CPU; `kakeya_grade` admits
+  that way (`PHYSICAL_CORES`). `Config.for_host(cpus, memory, threads_per_core)` sizes host-sized Kakeya slots by
+  physical cores (v5p 104 - 24 = 80, v6e 90 - 24 = 66), and the bootstrap refuses more Kakeya slots than whole pool
+  cores. The earlier `test_newenvs_farm_grading` figure of 156 counted hyperthreads; it is now 66 on v6e.
+  Tests: `tests/tpu_swarm/test_core_pool_physical.py` (synthetic v5p/v6e sysfs). The two Kakeya admission tests'
+  `core_pool.acquire` stubs now take `physical` and require it. Registry: on-prem `TTD_REJECT_TRUNCATED=1`
+  (user decision), Inkling 0. Affected suites (core pool, bootstrap users, farm grading config/service, registry,
+  graders, overlay imports, cue end to end): 297 passed, 7 skipped.
+
 ## Re-merge later commits
 
     cd /scratch/gpfs/ZHUANGL/sk7524/SkyRL-Main-infer-newenvs

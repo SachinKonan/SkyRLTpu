@@ -362,8 +362,9 @@ def test_unit_command_shape():
 @needs_bwrap
 def test_grade_admitted_without_systemd(tmp_path, monkeypatch):
     from tpu.science import core_pool, kakeya_grade
-    monkeypatch.setattr(core_pool, 'acquire', lambda cpus, gib, deadline_seconds: (
-        sorted(os.sched_getaffinity(0))[:cpus], nullcontext()))
+    monkeypatch.setattr(core_pool, 'acquire', lambda cpus, gib, deadline_seconds, physical=False: (
+        sorted(os.sched_getaffinity(0))[:cpus] if physical else pytest.fail('Kakeya must use physical admission'),
+        nullcontext()))
     monkeypatch.setenv('PYTHONPATH', str(REPO))
     spec = dict(program_code=kv.reference_program(), function_name='run', eval_timeout_seconds=30, systemd=False)
     result = kakeya_grade.grade_kakeya_admitted(spec, FAMILIES, root=tmp_path)
@@ -638,8 +639,9 @@ def test_reward_end_to_end_on_the_local_runner(monkeypatch):
 def test_grade_admitted_under_the_no_sudo_unit(tmp_path, monkeypatch):
     """The della path: SCIENCE_GRADING_ISOLATION=bwrap runs the runner under tpu.science.unit, candidate nested."""
     from tpu.science import core_pool, kakeya_grade
-    monkeypatch.setattr(core_pool, 'acquire', lambda cpus, gib, deadline_seconds: (
-        sorted(os.sched_getaffinity(0))[:cpus], nullcontext()))
+    monkeypatch.setattr(core_pool, 'acquire', lambda cpus, gib, deadline_seconds, physical=False: (
+        sorted(os.sched_getaffinity(0))[:cpus] if physical else pytest.fail('Kakeya must use physical admission'),
+        nullcontext()))
     monkeypatch.setenv('SCIENCE_GRADING_ISOLATION', 'bwrap')
     monkeypatch.setattr(kakeya_grade.supervisor, 'environment',
                         lambda: dict(PATH='/usr/bin:/bin', SCIENCE_GRADING_ISOLATION='bwrap', PYTHONPATH=str(REPO)))

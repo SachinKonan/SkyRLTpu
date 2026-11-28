@@ -1,5 +1,6 @@
-"""New-env families on train-faster's grading_only farms (engine-less assigned host): Kakeya one core per grade from
-the host's grading pool, AHC its 65-CPU box, next to the math cap rules of test_farm_grading_config."""
+"""New-env families on train-faster's grading_only farms (engine-less assigned host): Kakeya one physical core per
+grade (sibling idle) from the host's grading pool, AHC its 65-CPU box, next to the math cap rules of
+test_farm_grading_config."""
 import pytest
 
 from tpu.swarm.ray_train.bootstrap import workload_resources
@@ -23,21 +24,24 @@ def grading_only(tmp_path, families, reserve_gib=768, **grading):
         raise
 
 
-def test_grading_only_farm_hosts_kakeya_one_core_per_grade(tmp_path):
-    # 180 allowed CPUs on a v6e-128 host, 24 for services (no engines): 156 one-core Kakeya grades.
-    cfg = grading_only(tmp_path, {'kakeya': dict(KAKEYA, slots_per_host=156)})
+def test_grading_only_farm_hosts_kakeya_one_physical_core_per_grade(tmp_path):
+    # v6e-128 host: 90 physical cores (180 threads), 24 service CPUs (no engines) on 24 distinct cores, so 66 whole
+    # pool cores; each Kakeya grade takes one with its sibling idle (core_pool physical admission). The bootstrap
+    # refuses more Kakeya slots than the host's whole pool cores (test_core_pool_physical).
+    cfg = grading_only(tmp_path, {'kakeya': dict(KAKEYA, slots_per_host=66)})
     assert cfg.grading_only and cfg.engines_per_host == 0 and cfg.grading_service_cpus == 24
-    assert cfg.grading_families['kakeya'] == dict(KAKEYA, slots_per_host=156)
-    assert workload_resources(cfg, 0)['grading_kakeya'] == 156
+    assert cfg.grading_families['kakeya'] == dict(KAKEYA, slots_per_host=66)
+    assert workload_resources(cfg, 0)['grading_kakeya'] == 66
 
 
-def test_host_sized_kakeya_takes_every_pool_core(tmp_path):
-    # slots_per_host 0: sized on the host from its pool (allowed CPUs - service block): one grade per core.
+def test_host_sized_kakeya_counts_physical_cores_not_threads(tmp_path):
+    # slots_per_host 0: sized on the host from its pool; Kakeya counts whole physical cores (siblings idle).
     cfg = grading_only(tmp_path, {'kakeya': dict(KAKEYA, slots_per_host=0)}, service_cpus=24, service_memory_gib=64)
     assert cfg.grading_host_sized
-    sized = cfg.for_host(180, 720 * 1024 ** 3)
-    assert sized.grading_families['kakeya']['slots_per_host'] == 180 - 24      # min(156 cores, 656 GiB // 2)
-    tight = cfg.for_host(180, (64 + 100) * 1024 ** 3)
+    assert cfg.for_host(180, 720 * 1024 ** 3, threads_per_core=2).grading_families['kakeya']['slots_per_host'] == 66
+    assert cfg.for_host(208, 720 * 1024 ** 3, threads_per_core=2).grading_families['kakeya']['slots_per_host'] == 80
+    assert cfg.for_host(180, 720 * 1024 ** 3).grading_families['kakeya']['slots_per_host'] == 156   # no SMT
+    tight = cfg.for_host(180, (64 + 100) * 1024 ** 3, threads_per_core=2)
     assert tight.grading_families['kakeya']['slots_per_host'] == 100 // 2       # memory-bound host
 
 
