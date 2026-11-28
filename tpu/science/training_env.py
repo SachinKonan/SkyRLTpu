@@ -387,6 +387,43 @@ class AHCTrainingEnv(ScienceTrainingEnv):
         from .feedback import ahc_prompt
         return ahc_prompt(self.initial_state)
 
+    def parse_code(self, content):
+        """C++ extraction (feedback.ahc_extract_code); ttt_discover's answer-only path matches Python fences only."""
+        from .feedback import ahc_answer_family, ahc_extract_code
+        return ahc_extract_code(content, ahc_answer_family())
+
+    async def step(self, action, step_idx):
+        """ttt_discover Environment.step with the C++ extraction of ``parse_code``; everything else unchanged."""
+        import tinker
+        from ttt_discover.rl.types import StepResult
+        from ttt_discover.tinker_utils import logtree
+        from ttt_discover.tinker_utils.dataset_builder import logger
+        message, parse_success = self.renderer.parse_response(action)
+        parsed_code = self.parse_code(message['content'])
+        correct_format = float(parse_success) and float(self.check_format(parsed_code))
+        outs = await self.check_answer(parsed_code, step_idx)
+        logtree.log_text(f"Problem: {self.get_question()[:200]}...")
+        logtree.log_text(f"Response: {message['content']}")
+        logtree.log_text(f"Format Valid: {'✓' if correct_format else '✗'}, Reward: {outs.reward:.4f}, "
+                         f"Correctness: {outs.correctness:.4f}, Raw Score: {outs.raw_score:.4f}, Msg: {outs.msg}")
+        metrics = self._build_metrics(outs, correct_format, message, parsed_code)
+        result = StepResult(reward=outs.reward, episode_done=True, next_observation=tinker.ModelInput.empty(),
+                            next_stop_condition=self.stop_condition, metrics=metrics)
+        if outs.correctness > 0:
+            try:
+                next_state = self._create_next_state(step_idx, parsed_code, outs)
+                member_tag = getattr(self.config, 'member_tag', None)
+                if member_tag is not None and getattr(next_state, 'origin', None) is None:
+                    next_state.origin = member_tag
+                self.sampler.update_states([next_state], [self.initial_state], save=False)
+            except Exception as e:
+                logger.warning(f"Failed to create next state: {e}")
+                if hasattr(self.sampler, 'record_failed_rollout'):
+                    self.sampler.record_failed_rollout(self.initial_state)
+        elif hasattr(self.sampler, 'record_failed_rollout'):
+            self.sampler.record_failed_rollout(self.initial_state)
+        return result
+
 
 class PlacementTrainingEnv(ScienceTrainingEnv):
     pass

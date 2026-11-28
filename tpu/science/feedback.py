@@ -267,6 +267,44 @@ def ahc_seed(name='rowcol'):
     return code, (reward('ahc024', baseline['mean_score']) if name == 'rowcol' else None), ''
 
 
+# Answer boundaries of the model families (as ttt_discover.answer_only_code; the inkling fork adds inkling/gptoss).
+AHC_ANSWER_SEPARATORS = {'qwen': '</think>', 'gemma': '<channel|>', 'gptoss': '<|channel|>final<|message|>'}
+AHC_ANSWER_ONLY_FAMILIES = ('muse', 'inkling')
+_AHC_FENCE = re.compile(r'```(?:cpp|c\+\+)[ \t]*\n(.*?)```', re.S)
+
+
+def ahc_extract_code(content, family):
+    """The candidate C++ of one reply, as the AHC client env extracts it (answer-only, like Erdős rl28k).
+
+    ``content`` is the renderer's parsed message content. Qwen/Gemma/gpt-oss content still holds the
+    thinking, so only the text after the family's last answer boundary counts; Muse/Inkling content
+    is already the answer channel. ``family='full'`` (TTD_ANSWER_ONLY_CODE unset) searches the whole
+    content. The last COMPLETE ```cpp (or ```c++) block wins; a missing boundary or an unclosed block
+    gives '' (no code, reward 0), never a fallback into the reasoning.
+    """
+    answer = content
+    if family in AHC_ANSWER_SEPARATORS:
+        separator = AHC_ANSWER_SEPARATORS[family]
+        if separator not in answer:
+            return ''
+        answer = answer.rsplit(separator, 1)[-1]
+    elif family not in AHC_ANSWER_ONLY_FAMILIES + ('full',):
+        raise ValueError(f'unsupported answer family {family!r}')
+    blocks = _AHC_FENCE.findall(answer)
+    if not blocks or not blocks[-1].strip():
+        return ''
+    return blocks[-1].strip('\n') + '\n'
+
+
+def ahc_answer_family(environment=None):
+    """The family ahc_extract_code uses in the client: TTD_ANSWER_MODEL_FAMILY when answer-only, else 'full'."""
+    import os
+    environment = os.environ if environment is None else environment
+    if environment.get('TTD_ANSWER_ONLY_CODE', '0') != '1':
+        return 'full'
+    return environment['TTD_ANSWER_MODEL_FAMILY']
+
+
 def ahc_prompt(state, *, repair=False):
     """The v4 AHC024 template with the parent's code, scores and rendered feedback.
 

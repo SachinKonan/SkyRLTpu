@@ -132,6 +132,81 @@ def test_prompt_template_placeholders():
     assert '12,000 characters' in template
 
 
+def test_extract_code_is_answer_only_and_last_complete_block():
+    from tpu.science.feedback import ahc_answer_family, ahc_extract_code
+    good, other = 'int main(){return 0;}', 'int main(){return 1;}'
+    reply = f'<think>try\n```cpp\n{other}\n```\n</think>\nplan\n```cpp\n{other}\n```\nfinal\n```c++\n{good}\n```\n'
+    assert ahc_extract_code(reply, 'qwen') == good + '\n'
+    # Code only inside the reasoning never counts; a truncated (unclosed) last block is no code.
+    assert ahc_extract_code(f'<think>```cpp\n{good}\n```</think>\nno code here', 'qwen') == ''
+    assert ahc_extract_code(f'```cpp\n{good}\n```', 'qwen') == ''  # no </think> boundary
+    assert ahc_extract_code(f'<think>x</think>\n```cpp\n{good}\n', 'qwen') == ''
+    assert ahc_extract_code(f'thought<channel|>```cpp\n{good}\n```', 'gemma') == good + '\n'
+    assert ahc_extract_code(f'```cpp\n{good}\n```', 'muse') == good + '\n'
+    assert ahc_extract_code(f'```cpp\n{good}\n```', 'inkling') == good + '\n'
+    assert ahc_extract_code(f'```python\n{good}\n```', 'muse') == ''
+    with pytest.raises(ValueError):
+        ahc_extract_code('', 'llama')
+    assert ahc_answer_family({}) == 'full'
+    assert ahc_answer_family(dict(TTD_ANSWER_ONLY_CODE='1', TTD_ANSWER_MODEL_FAMILY='gemma')) == 'gemma'
+
+
+def test_training_env_step_grades_the_answer_only_cpp(monkeypatch):
+    """AHCTrainingEnv.step: C++ from after the last boundary is graded; reasoning-only code is graded as ''."""
+    pytest.importorskip('tinker')
+    pytest.importorskip('ttt_discover')
+    import asyncio
+    from types import SimpleNamespace
+    from tpu.science import training_env
+    from ttt_discover import State
+    from ttt_discover.tinker_utils.dataset_builder import VerifyResult
+    monkeypatch.setenv('TTD_ANSWER_ONLY_CODE', '1')
+    monkeypatch.setenv('TTD_ANSWER_MODEL_FAMILY', 'qwen')
+    graded, updates, failed = [], [], []
+
+    async def check_answer(code, step):
+        graded.append(code)
+        ok = bool(code)
+        return VerifyResult(reward=0.3 if ok else 0.0, msg='m', correctness=float(ok), raw_score=0.3 if ok else 0.0,
+                            result_construction=None, stdout='', metrics={})
+
+    env = training_env.AHCTrainingEnv.__new__(training_env.AHCTrainingEnv)
+    env.renderer = SimpleNamespace(parse_response=lambda action: (dict(role='assistant', content=action), True),
+                                   get_stop_sequences=lambda: [])
+    env.check_answer, env.get_question = check_answer, lambda: 'q'
+    env._build_metrics = lambda outs, fmt, message, code: dict(format=fmt)
+    env._create_next_state = lambda step, code, outs: State(timestep=step, construction=None, code=code, value=outs.reward)
+    env.sampler = SimpleNamespace(update_states=lambda new, parents, save: updates.append(new[0].code),
+                                  record_failed_rollout=lambda parent: failed.append(parent))
+    env.initial_state, env.config = 'parent', SimpleNamespace(member_tag=None)
+    good = 'int main(){return 0;}'
+    result = asyncio.run(env.step(f'<think>```cpp\nint x;\n```</think>\n```cpp\n{good}\n```', 0))
+    assert graded[-1] == updates[-1] == good + '\n' and result.reward == 0.3 and result.metrics['format']
+    result = asyncio.run(env.step(f'<think>```cpp\n{good}\n```\n', 1))  # thinking never closed
+    assert graded[-1] == '' and result.reward == 0.0 and failed == ['parent'] and not result.metrics['format']
+
+
+def test_probe_grader_reads_every_row_schema():
+    """ops/probe_grade_ahc: content field, family and no-code reasons per probe row schema."""
+    from tpu.science.ops import probe_grade_ahc as probe
+    good = 'int main(){return 0;}'
+    qwen = dict(model='qwen', parsed_content=f'r</think>\n```cpp\n{good}\n```', completion_text='raw', finish_reason='stop')
+    muse = dict(model='muse', model_id='meta-models/Muse-Glimmer-30B', parsed_content=None, completion_text=f'```cpp\n{good}\n```')
+    ink = dict(model='thinkingmachines/Inkling-2-Mini:peft:65536:free', thinking_text=f'```cpp\n{good}\n```',
+               answer_text='no code', finish_reason='length')
+    assert [probe.family_of(r) for r in (qwen, muse, ink)] == ['qwen', 'muse', 'inkling']
+    assert probe.label_of(ink) == 'Inkling-2-Mini' and probe.truncated(ink) and not probe.truncated(qwen)
+    assert probe.extraction(probe.content_of(qwen, 'qwen')[0], 'qwen') == (good + '\n', None)
+    assert probe.extraction(probe.content_of(muse, 'muse')[0], 'muse') == ('', 'parse_error')
+    assert probe.extraction(probe.content_of(ink, 'inkling')[0], 'inkling') == ('', 'no_cpp_block')
+    assert probe.extraction('r</think>\n```cpp\nint main(', 'qwen') == ('', 'unclosed_block')
+    assert probe.extraction('```cpp\nx\n```', 'gemma') == ('', 'no_answer_boundary')
+    with pytest.raises(ValueError):  # Muse's raw decode holds its reasoning: never extract from it
+        probe.content_of(dict(model='muse', completion_text='x'), 'muse')
+    assert probe.judge_class(dict(status='invalid_output', error_kind='source_cap')) == 'CAP'
+    assert probe.judge_class(dict(status='verify_failed')) == 'WA'
+
+
 # ------------------------------------------------------------------ sandbox (pinned toolchain)
 @pytest.fixture(scope='module')
 def built(tmp_path_factory):
