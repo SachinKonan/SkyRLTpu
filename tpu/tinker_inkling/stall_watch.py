@@ -11,6 +11,7 @@ import glob, json, os, statistics as S, subprocess, sys, time
 R = '/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling-runs'
 O = os.path.dirname(os.path.abspath(__file__))
 GRADE_STALL_MIN, STEP_FLOOR_MIN, RESTART_GAP_H, REALERT_H, HEARTBEAT_MIN = 40, 120, 2.0, 2.0, 15
+HB_RESTART_GAP_H = 0.75
 TAIL_BYTES = 4 << 20
 DRY = '--dry' in sys.argv
 now = time.time()
@@ -116,12 +117,13 @@ for run in active_runs():
     hb = heartbeat_fail_s(run)
     if hb is not None and hb > HEARTBEAT_MIN * 60 and now - up > HEARTBEAT_MIN * 60 and run not in restarts:
         msg = f'{run}: Tinker session heartbeat failing for {hb / 60:.0f} min'
-        if now - rs.get('restart', 0) > RESTART_GAP_H * 3600:
-            rs['restart'] = now
+        # Unambiguous wedge (a fresh client works): allow a restart every HB_RESTART_GAP_H, not RESTART_GAP_H.
+        if now - rs.get('hb_restart', 0) > HB_RESTART_GAP_H * 3600:
+            rs['hb_restart'] = rs['restart'] = now
             restarts.append(run)
             msg += ' -> restarted its unit (resumes from last checkpoint)'
         else:
-            msg += ' (restarted < 2 h ago; NOT restarting again -- needs a look)'
+            msg += f' (restarted < {HB_RESTART_GAP_H * 60:.0f} min ago; NOT restarting again -- needs a look)'
         alerts.append(msg)
     ss = steps(run)
     if len(ss) >= 3:
