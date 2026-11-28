@@ -10,7 +10,7 @@ import glob, json, os, statistics as S, subprocess, sys, time
 
 R = '/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling-runs'
 O = os.path.dirname(os.path.abspath(__file__))
-GRADE_STALL_MIN, STEP_FLOOR_MIN, RESTART_GAP_H, REALERT_H = 40, 120, 2.0, 2.0
+GRADE_STALL_MIN, STEP_FLOOR_MIN, RESTART_GAP_H, REALERT_H, HEARTBEAT_MIN = 40, 120, 2.0, 2.0, 15
 TAIL_BYTES = 4 << 20
 DRY = '--dry' in sys.argv
 now = time.time()
@@ -62,6 +62,28 @@ def steps(run):
     return sorted(os.path.getmtime(f) for f in glob.glob(f'{R}/{run}/tinker_log/{run}/member_*/trajectories/*_step_*.jsonl.gz'))
 
 
+def heartbeat_fail_s(run):
+    """Seconds of failing Tinker heartbeat from the newest such log line, if that line was written in the last 5 min."""
+    path = f'{R}/{run}.log'
+    try:
+        if now - os.path.getmtime(path) > 300:
+            return None
+        with open(path, 'rb') as f:
+            f.seek(max(0, os.path.getsize(path) - 256 * 1024))
+            tail = f.read().decode(errors='replace').splitlines()
+    except OSError:
+        return None
+    for line in reversed(tail[-400:]):
+        if 'Session heartbeat failed for' in line:
+            try:
+                return float(line.split('Session heartbeat failed for', 1)[1].split()[0])
+            except (IndexError, ValueError):
+                return None
+        if 'TrainingClient initialized' in line or 'Starting sampling' in line:
+            return None                                    # a (re)start after the last failure line
+    return None
+
+
 def started(run):
     """Unit start time (epoch) so a freshly (re)started run is not flagged before it can complete anything."""
     out = subprocess.run(['systemctl', '--user', 'show', f'tinker-run-{run}', '-p', 'ActiveEnterTimestampMonotonic'],
@@ -88,6 +110,19 @@ for run in active_runs():
             else:
                 msg += ' (restarted < 2 h ago; NOT restarting again -- needs a look)'
             alerts.append(msg)
+    # Wedged Tinker session (2026-11-28 09:00Z, kakeya s1): the client's own Tinker calls time out while a fresh client
+    # on the same key works; the SDK logs "Session heartbeat failed for N seconds" and nothing progresses. Restart the
+    # unit (resumes from its checkpoint) once the heartbeat has been failing > HEARTBEAT_MIN and the line is recent.
+    hb = heartbeat_fail_s(run)
+    if hb is not None and hb > HEARTBEAT_MIN * 60 and now - up > HEARTBEAT_MIN * 60 and run not in restarts:
+        msg = f'{run}: Tinker session heartbeat failing for {hb / 60:.0f} min'
+        if now - rs.get('restart', 0) > RESTART_GAP_H * 3600:
+            rs['restart'] = now
+            restarts.append(run)
+            msg += ' -> restarted its unit (resumes from last checkpoint)'
+        else:
+            msg += ' (restarted < 2 h ago; NOT restarting again -- needs a look)'
+        alerts.append(msg)
     ss = steps(run)
     if len(ss) >= 3:
         med = S.median(b - a for a, b in zip(ss, ss[1:]))
