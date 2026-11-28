@@ -323,6 +323,11 @@ def run(args):
 
 # ---- summary -----------------------------------------------------------------------------------------
 
+# kakeya_verify.ALPHAEVOLVE_AREA / RECORD_AREA (copied so --summarize needs no numpy; a test pins them).
+ALPHAEVOLVE_AREA = 0.1148103258186177
+RECORD_AREA = 0.1091479892
+TIE = 1e-12
+
 def percentile(values, q):
     values = sorted(values)
     if not values:
@@ -350,6 +355,8 @@ def model_summary(rows):
     return dict(
         n=n, valid=len(valid), valid_pct=100.0 * len(valid) / n if n else 0.0,
         below_keich=sum(1 for r in valid if r.get('below_keich')),
+        below_alphaevolve=sum(1 for a in areas if a < ALPHAEVOLVE_AREA - TIE),
+        below_record=sum(1 for a in areas if a < RECORD_AREA - TIE),
         best_area=min(areas) if areas else None, median_area=percentile(areas, 0.5),
         best_reward=max(rewards) if rewards else None, median_reward=percentile(rewards, 0.5),
         median_valid_reward=percentile([r['reward'] for r in valid], 0.5),
@@ -381,11 +388,12 @@ def summarize(output):
     summary = {model: model_summary(group) for model, group in sorted(by_model.items())}
     summary['ALL'] = model_summary(rows)
     (output / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
-    lines = ['| model | n | valid % | <Keich | best area | median area | best reward | median reward | '
+    lines = ['| model | n | valid % | <Keich | <AlphaEvolve | <record | best area | median area | best reward | median reward | '
              'wall p50 / p90 / max (s) | timeouts | truncated | forced think | no code (truncated) | static rej |',
-             '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+             '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
     for model, s in summary.items():
-        lines.append(f"| {model} | {s['n']} | {s['valid_pct']:.1f} | {s['below_keich']} | {fmt(s['best_area'], '.10f')} | "
+        lines.append(f"| {model} | {s['n']} | {s['valid_pct']:.1f} | {s['below_keich']} | {s['below_alphaevolve']} | "
+                     f"{s['below_record']} | {fmt(s['best_area'], '.10f')} | "
                      f"{fmt(s['median_area'], '.10f')} | {fmt(s['best_reward'], '.6f')} | {fmt(s['median_reward'], '.6f')} | "
                      f"{fmt(s['wall_p50'], '.1f')} / {fmt(s['wall_p90'], '.1f')} / {fmt(s['wall_max'], '.1f')} | "
                      f"{s['timeouts']} | {s['truncated']} | {s['forced_think']} | {s['no_code']} ({s['truncated_no_code']}) | "

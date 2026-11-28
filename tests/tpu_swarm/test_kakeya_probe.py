@@ -80,6 +80,10 @@ def test_extraction_helpers_import_only_the_standard_library():
     assert names <= {'argparse', 'hashlib', 'json', 'math', 'os', 'pathlib', 'queue', 're', 'sys', 'threading', 'time'}
 
 
+def test_reference_areas_match_the_validator():
+    assert probe.ALPHAEVOLVE_AREA == kv.ALPHAEVOLVE_AREA and probe.RECORD_AREA == kv.RECORD_AREA and probe.TIE == kv.TIE
+
+
 def test_percentile_and_cpus():
     assert probe.percentile([], 0.5) is None
     assert probe.percentile([1, 2, 3, 4], 0.5) == 2.5
@@ -203,6 +207,7 @@ def test_probe_grades_sampler_rows_end_to_end(tmp_path, monkeypatch):
     assert summary['ALL']['best_area'] == pytest.approx(kv.KEICH, abs=1e-15) and summary['ALL']['n'] == 5
     assert summary['ALL']['wall_max'] >= 3 and summary['ALL']['wall_p50'] is not None
     assert '| inkling | 1 | 0.0 |' in (out / 'summary.md').read_text()
+    assert summary['qwen']['below_alphaevolve'] == 0 and summary['qwen']['below_record'] == 0
     # Resume: nothing is regraded.
     probe.main(['--input', *inputs, '--output', str(out), '--workers', '1', '--budget', '3'])
     assert len((out / 'graded.jsonl').read_text().splitlines()) == 5
