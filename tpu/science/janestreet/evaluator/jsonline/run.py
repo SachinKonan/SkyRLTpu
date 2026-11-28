@@ -35,7 +35,8 @@ def _group_drift(params, initial):
 
 
 def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
-               wall_limit_s=None, python=None, address_space_gib=6):
+               wall_limit_s=None, python=None, address_space_gib=6,
+               check_determinism=True):
     """Score one rule (or no adaptation, when `source` is None) over the window."""
     handles = HandleTable()
     ev = Evaluator(store, workers, handles, secret, pass_cap, wall_limit_s)
@@ -46,6 +47,9 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
         w.passes = []
         w.passes_this_morning = 0.
     memory = {arch: {} for arch in workers}
+    # Inputs and output of the first morning, replayed at the end to catch a rule
+    # that carries hidden state between calls: a pure rule must answer identically.
+    first_morning = {}
     child = None
     stdout = ''
     started = time.monotonic()
@@ -53,6 +57,7 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
     python_seconds = 0.
     status = 'ok'
     failure = None
+    determinism = {}
     daily = []
     sse = energy = 0.
     try:
@@ -88,8 +93,14 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
                         'day': ev._day_payload(previous, worker, worker.predictions[previous]),
                         'key': handles.put('key', worker.day_key(previous))}, worker)
                     python_seconds += time.monotonic() - t0
-                    worker.params = worker.check_params(
+                    returned = worker.check_params(
                         handles.get(reply['params'], {'params'}).value)
+                    if check_determinism and arch not in first_morning:
+                        first_morning[arch] = {
+                            'day': previous, 'memory': memory[arch],
+                            'pred': worker.predictions[previous],
+                            'result': returned}
+                    worker.params = returned
                     memory[arch] = reply['memory']
                     _check_memory_size(handles, memory[arch], worker, 'adapt')
                     # Everything else this morning made is unreachable now; drop
@@ -113,6 +124,32 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
             for worker in workers.values():        # only the last 10 days are reachable
                 for old in [d for d in worker.predictions if d < day - 10]:
                     del worker.predictions[old]
+        if child is not None and first_morning and status == 'ok':
+            for arch, snapshot in first_morning.items():
+                worker = workers[arch]
+                worker.start_morning()
+                reply = ev.serve(child, {
+                    'cmd': 'adapt',
+                    'params': handles.put('params', worker.initial),
+                    'initial_params': handles.put('params', worker.initial, read_only=True),
+                    'memory': snapshot['memory'],
+                    'day': ev._day_payload(snapshot['day'], worker, snapshot['pred']),
+                    'key': handles.put('key', worker.day_key(snapshot['day']))}, worker)
+                again = handles.get(reply['params'], {'params'}).value
+                difference = float(np.max(
+                    np.asarray(worker.tools.max_abs_diff(snapshot['result'], again))))
+                worker.passes.pop()      # the replay is the evaluator's cost, not the rule's
+                worker.passes_this_morning = 0.
+                determinism[arch] = difference
+                if difference > 0.:
+                    raise CandidateError(
+                        'nondeterministic',
+                        'replaying one morning with the same inputs gave different '
+                        f'parameters (largest difference {difference:.3g}); the rule '
+                        'must be a function of what it is given',
+                        where=f'adapt, {arch}',
+                        hint='remove state kept outside `memory` -- module-level '
+                             'variables, counters and caches persist between calls')
     except CandidateError as exc:
         status = exc.status
         failure = {'status': exc.status, 'message': exc.message,
@@ -136,6 +173,7 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
               'wall_s': time.monotonic() - started,
               'candidate_python_and_rpc_s': python_seconds,
               'rpc_s': ev.rpc_seconds, 'rpc_calls': ev.rpc_calls,
+              'determinism_max_param_diff': determinism,
               'live_handles': len(handles), 'handle_bytes': handles.device_bytes(),
               'peak_hbm_gib': _peak_hbm(),
               'stdout_tail': stdout[-4000:]}

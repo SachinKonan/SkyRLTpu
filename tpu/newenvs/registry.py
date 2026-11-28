@@ -216,9 +216,10 @@ MODELS = {
 PHASES = {
     "phase1": dict(models=("inkling", "gemma", "qwen", "muse"), seeds=(1, 2, 3), problems=("kakeya", "ahc024"),
                    stop_step=12),
-    # Jane Street joins MOMO phase 1 on its own TPU grading farms (same models, seeds and step-12 stop).
-    "phase1js": dict(models=("inkling", "gemma", "qwen", "muse"), seeds=(1, 2, 3), problems=("janestreet",),
-                     stop_step=12),
+    # Jane Street joins MOMO phase 1 on its own TPU grading farms. User 2026-11-28: start 4 runs (Gemma, Qwen, Muse,
+    # Inkling) at seed 1 only; seeds 2-3 are held until the user says so (move them into seeds then).
+    "phase1js": dict(models=("inkling", "gemma", "qwen", "muse"), seeds=(1,), held_seeds=(2, 3),
+                     problems=("janestreet",), stop_step=12),
 }
 
 

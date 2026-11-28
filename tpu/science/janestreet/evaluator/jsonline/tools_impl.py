@@ -109,6 +109,9 @@ class ArchTools:
                 lambda u: u * jnp.minimum(1., mx / (global_norm_1(x) + 1e-6)), x)))
         self.where = jax.jit(V(lambda c, x, y: jax.tree_util.tree_map(
             lambda u, w: jnp.where(c, u, w), x, y)))
+        self.max_abs_diff = jax.jit(V(lambda x, y: jnp.max(jnp.stack(
+            [jnp.max(jnp.abs(u - w)) for u, w in
+             zip(jax.tree_util.tree_leaves(x), jax.tree_util.tree_leaves(y))]))))
         self.get_out = jax.jit(V(lambda p: (p['out']['w'], p['out']['b'])))
         self.set_out = jax.jit(V(lambda p, w, b: {
             **p, 'out': {'w': w.astype(p['out']['w'].dtype),

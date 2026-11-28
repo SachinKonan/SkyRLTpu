@@ -25,7 +25,7 @@ def js(tmp_path, monkeypatch):
     return S
 
 
-def fake_worker(S, chip, r2, seen):
+def fake_worker(S, chip, r2, seen, status='ok'):
     """A worker_service stand-in on chip ``chip``: one NDJSON request per connection."""
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(S.socket_path(chip)))
@@ -41,11 +41,14 @@ def fake_worker(S, chip, r2, seen):
             with conn, conn.makefile('rwb', buffering=0) as stream:
                 request = json.loads(stream.readline())
                 seen.append((chip, request))
-                record = dict(status='ok', days=201, weighted_r2=r2, u=1.0,
-                              daily=[dict(weighted_r2=0.02), dict(weighted_r2=-0.01)])
-                stream.write((json.dumps(dict(request_id=request['request_id'], status='ok', reward=0.5,
-                                              weighted_r2=r2, graded=1, record=record,
-                                              feedback='=== Evaluator feedback ===\nstatus: ok\n=== end feedback ===')
+                ok = status == 'ok'
+                record = dict(status=status, days=201, weighted_r2=r2 if ok else None, u=1.0 if ok else None,
+                              daily=[dict(weighted_r2=0.02), dict(weighted_r2=-0.01)] if ok else [],
+                              failure=None if ok else dict(status=status, message='replaying one morning gave '
+                                                           'different parameters', where='adapt, stacked'))
+                stream.write((json.dumps(dict(request_id=request['request_id'], status=status, reward=0.5 if ok else 0.,
+                                              weighted_r2=r2 if ok else None, graded=1, record=record,
+                                              feedback=f'=== Evaluator feedback ===\nstatus: {status}\n=== end feedback ===')
                               ) + '\n').encode())
     threading.Thread(target=serve, daemon=True).start()
     return listener
@@ -183,3 +186,30 @@ def test_js_trainer_and_farm_profiles_validate_and_their_overlays_install(tmp_pa
     assert janestreet_host(farm, 0) and workload_resources(farm, 0)['grading_janestreet'] == 4
     for tag, config in (('trainer', trainer), ('farm', farm)):
         _install(manifest(ROOT, config), ROOT, tmp_path, tag)
+
+
+def test_nondeterministic_is_a_reward_zero_candidate_failure(js):
+    """envsjs 324eb9b: a rule with hidden state fails the first-morning replay; reward 0, shown, never regraded."""
+    pytest.importorskip('ttt_discover')
+    from tpu.science.janestreet import env as E, grade as G
+    assert 'nondeterministic' in G.CANDIDATE_STATUSES and 'nondeterministic' not in G.INFRA_STATUSES
+    seen = []
+    listener = fake_worker(js, 0, None, seen, status='nondeterministic')
+    try:
+        row = E.grade_code(E.S.SEED_RULE.read_text(), grade=lambda code, key: (
+            G.grade_janestreet_admitted(dict(source=code, admission_timeout_s=5, family_sha256=js.family_sha256())),
+            False))
+    finally:
+        listener.close()
+    assert (row['reward'], row['correctness'], row['raw_score']) == (0.0, 0.0, 0.0)
+    assert row['metrics']['janestreet/status'] == 'nondeterministic' and row['result_construction'] is None
+    assert row['msg'].startswith('nondeterministic: replaying one morning')
+    assert 'status: nondeterministic' in row['stdout'] and 'daily R^2' not in row['stdout']
+    assert 'nondeterministic' in (ROOT / 'tpu/science/janestreet/evaluator/jsonline/run.py').read_text()
+
+
+def test_phase1js_starts_four_seed1_runs_and_holds_seeds_2_3():
+    from tpu.newenvs import registry as R
+    runs = R.run_list('phase1js')
+    assert sorted(r['run'] for r in runs) == [f'phase1js-janestreet-{m}-s1' for m in ('gemma', 'inkling', 'muse', 'qwen')]
+    assert R.PHASES['phase1js']['held_seeds'] == (2, 3)

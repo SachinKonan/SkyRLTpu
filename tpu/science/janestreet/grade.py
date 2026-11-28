@@ -29,6 +29,10 @@ except Exception:                                  # tests without the grading p
         pass
 
 INFRA_STATUSES = ('evaluator_error', 'bad_request', 'infra_error')
+# Candidate verdicts the evaluator returns (reward 0 for all but ok). Any other non-infrastructure status is also a
+# reward-0 candidate failure, so a new evaluator status can never be regraded in a loop.
+CANDIDATE_STATUSES = ('ok', 'runtime_error', 'compile_error', 'invalid_output', 'resource_exceeded', 'timeout',
+                      'child_died', 'verify_failed', 'nondeterministic')
 SUMMARY_KEYS = ('status', 'days', 'weighted_r2', 'reward', 'u', 'passes', 'drift', 'wall_s', 'grade_wall_s',
                 'rpc_s', 'candidate_python_and_rpc_s', 'failure')
 
