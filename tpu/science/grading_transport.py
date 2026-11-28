@@ -88,7 +88,7 @@ class _BatchUnsupported(Exception):
 # Every protocol threshold (poll misses, queue limit, retry cap, jitter, registry staleness): one config.
 CONFIG = Config.from_env()
 # Each family's own wall-clock cap for one grade: routing outer envelope, placement case envelope.
-DEFAULT_TIME_CAPS = {'routing': 2100, 'placement': 510, 'math': 600}
+DEFAULT_TIME_CAPS = {'routing': 2100, 'placement': 510, 'math': 600, 'ahc': 240}
 
 
 def time_cap(request):
@@ -203,6 +203,14 @@ class LocalRayPool(Pool):
             return grade_math.options(num_cpus=family['cpus'], memory=family['memory_gib'] * 1024 ** 3,
                                      resources={'grading_math': 1}, scheduling_strategy='SPREAD'
                                      ).remote(spec, self.families, self.root)
+        if request.task == 'ahc':
+            from tpu.science.ahc_ray import grade_ahc
+            from tpu.science.ahc_resources import ray_options
+            spec = request.spec
+            return grade_ahc.options(**ray_options(spec['resource_contract']), scheduling_strategy='SPREAD').remote(
+                spec['source'], self.root, resource_contract=spec['resource_contract'],
+                suite=spec.get('suite', 'search'), replica=spec.get('replica'),
+                admission_timeout_s=request.admission_timeout_s)
         if request.task == 'routing':
             from tpu.science.ray_cpu import grade
             spec = request.spec

@@ -12,6 +12,9 @@ from tpu.swarm.ray_train.config import Config
 
 
 CPU_BUNDLE_SHA256 = '2445286f0b92ee4977d839f69359baf7b8d483523e4b3e172bb493c6163f9c50'
+# AHC toolchain (ahc_toolchain.sh): GCC 12.2.0 + ACL/Boost/Eigen/GMP + problem gen/tester + pinned suites,
+# extracted to .science/ahc-toolchain. Set when the tarball is staged in each region's bucket.
+AHC_BUNDLE_SHA256 = None
 # A farm grades placement for whichever trainer leases it, so it carries the
 # campaign's circuit grader exactly: CPU five-minute runtime, fast proxy
 # helper and the three-start ibm17 inputs.
@@ -22,7 +25,7 @@ FARM_PLACEMENT_STARTS = 'abuplace-xplace-three-starts-v1'
 def science_tasks(config):
     """Science grader environments this profile's hosts must prepare."""
     if config.inference_only:
-        return sorted({'routing', 'placement'} & set(config.grading_families))
+        return sorted({'routing', 'placement', 'ahc'} & set(config.grading_families))
     return [config.science_task] if config.science_task else []
 
 
@@ -69,6 +72,20 @@ export SCIENCE_WORKER_ROOT="$code"
   touch "$code/.science/routing-prepared"
 fi
 '''
+    if 'ahc' in tasks:
+        if not AHC_BUNDLE_SHA256:
+            raise ValueError('AHC_BUNDLE_SHA256 is unset: stage science-ahc-<sha>.tar.gz in the region bucket first')
+        env.update(SCIENCE_AHC_BUNDLE=f'{config.bucket}/code-bundles/science-ahc-{AHC_BUNDLE_SHA256}.tar.gz',
+                   SCIENCE_AHC_SHA256=AHC_BUNDLE_SHA256)
+        prep += '''if [ ! -f "$code/.science/ahc-prepared" ]; then
+  CLOUDSDK_STORAGE_CHECK_HASHES=never gcloud storage cp "$SCIENCE_AHC_BUNDLE" "$code/ahc-runtime.tar.gz"
+  printf '%s  %s\\n' "$SCIENCE_AHC_SHA256" "$code/ahc-runtime.tar.gz" | sha256sum -c -
+  tar -xzf "$code/ahc-runtime.tar.gz" -C "$code" .science/ahc-toolchain
+  rm "$code/ahc-runtime.tar.gz"
+  bash "$code/tpu/science/prepare_ahc_host.sh"
+  touch "$code/.science/ahc-prepared"
+fi
+'''
     if 'placement' in tasks:
         if 'routing' in tasks:
             # Placement pins differ from routing's; keep them in their own venv.
@@ -100,6 +117,11 @@ def package(profile, output):
                  'prompts/placement-jax-v6e.txt', 'prompts/placement-jax-cpu.txt', 'prompts/placement-fast-proxy-cpu-v1.txt',
                  'prompts/placement-fast-proxy-cpu-ibm17-v2.txt', 'manifests/routing-v1.json'):
         files['tpu/science/' + name] = root / 'tpu/science' / name
+    if 'ahc' in tasks:
+        for name in ('prepare_ahc_host.sh', 'ahc_toolchain.sh', 'ahc_run.c', 'manifests/ahc-v1.json'):
+            files['tpu/science/' + name] = root / 'tpu/science' / name
+        for path in sorted((root / 'tpu/science/prompts/ahc').iterdir()):
+            files['tpu/science/prompts/ahc/' + path.name] = path
     if 'placement' in tasks and placement['helper'] == 'fast_proxy_v1':
         for name in ('__init__.py', 'build.py', 'congestion.c', 'LICENSE-AbuPlace', 'README.md'):
             files['tpu/science/fast_proxy/' + name] = root / 'tpu/science/fast_proxy' / name

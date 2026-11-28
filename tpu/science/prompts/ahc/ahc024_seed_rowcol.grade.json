@@ -1,0 +1,15 @@
+{
+ "reward": 0.1935702315067426,
+ "observation": "=== Evaluator feedback ===\nstatus: ok | reward 0.1936 | mean score/case 1397.5 = mean kept cells K 1103.5 (seed 1397.5, human rank-1 2236.1)\nverdict: valid on 150/150 cases; +0.0% score/case vs seed; K must fall to ~265 to match the winner\napprox. standing (search-set mean vs contest per-case means):\n  rank-1 2236 | rank-10 2188 | rank-50 2028 | rank-100 1900 | rank-150 1757 | >> YOU 1398 << | median 1345\nscore/case quantiles:  min 1095  p10 1259  p25 1317  p50 1388  p75 1478  p90 1540  max 1660\nby instance structure (rank tertiles of the cases):\n  bucket                         cases  mean score  mean K  K vs seed\n  ward-graph edges low (243-252)    50        1393    1108      +0.00\n  ward-graph edges mid (252-257)    50        1399    1102      +0.00\n  ward-graph edges high (257-265)   50        1400    1101      +0.00\n  border wards low (26-31)          50        1401    1100      +0.00\n  border wards mid (31-35)          50        1395    1106      +0.00\n  border wards high (35-42)         50        1396    1105      +0.00\nworst 5 cases:  case  score     K  edges  border  time_s\n               #19    1095  1406    246      35    0.01\n               #16    1133  1368    253      32    0.01\n               #106   1141  1360    256      32    0.01\n               #3     1205  1296    243      37    0.01\n               #138   1205  1296    248      37    0.01\nruntime/case (cpu): p50 0.01 s  p90 0.01 s  max 0.01 s | >1.90 s: 0 | limit 2.00 s cpu\nresources: wall 1.6 s for 150 cases on 8 slots (19 rounds); cpu 1 s; peak 1 MiB of 1024 MiB per case\n=== end feedback ===",
+ "graded_on": "della-gpu login (AMD EPYC 7H12), 8 slots; scores are deterministic, runtime lines are host-specific",
+ "mean_score": 1397.46,
+ "suite": "search",
+ "versions": {
+  "grader": "27078199663b83bcb5621c61a63bb33e8ec5a4e542d9b70764f2297cc944ad52",
+  "contract": "ahc-v1",
+  "suite": "search",
+  "suite_sha256": "210ad19519e896a2111a136255b13695fe9893eda5a3600c95fb9102a3e98097",
+  "toolchain": "64a04a93267e12a4709e0b1395f9ca14a851ce1cf77505c9d8732ddcf0661dff",
+  "tester_sha256": "c139a64699d47819dda04c9a7f750be36678181c89f2519a323906e0d19bc532"
+ }
+}

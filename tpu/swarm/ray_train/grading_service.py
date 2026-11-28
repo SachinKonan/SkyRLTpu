@@ -232,6 +232,21 @@ class GradingService:
         contract = spec.get('resource_contract')
         if contract is not None and not isinstance(contract, dict):
             raise ValueError('resource_contract must be an object or null')
+        if task == 'ahc':
+            from tpu.science.ahc_resources import SEARCH_SUITES, SUITES, validate as validate_ahc
+            validate_ahc(contract)
+            if contract['program_cpus'] != self.families['ahc']['cpus']:
+                raise ValueError(f"AHC box of {contract['program_cpus']} CPUs differs from this farm's "
+                                 f"{self.families['ahc']['cpus']}-CPU AHC slots")
+            suite, replica = spec.get('suite', 'search'), spec.get('replica')
+            if suite not in SUITES:
+                raise ValueError(f'suite must be one of {SUITES}')
+            if suite not in SEARCH_SUITES and not spec.get('finalist'):
+                raise ValueError('holdout and private suites grade finalists only (finalist: true)')
+            if replica is not None and (not isinstance(replica, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', replica)):
+                raise ValueError('replica must be a short identifier or null')
+            return dict(source=source, resource_contract=contract, suite=suite, replica=replica,
+                        finalist=bool(spec.get('finalist')), admission_timeout_s=admission)
         if task == 'routing':
             suite = spec.get('routing_suite', 'full')
             if suite not in ('full', 'q20'):
@@ -260,6 +275,13 @@ class GradingService:
             return grade_math.options(num_cpus=family['cpus'], memory=family['memory_gib'] * 1024 ** 3,
                                      resources={'grading_math': 1}, scheduling_strategy='SPREAD'
                                      ).remote(spec, self.families, root)
+        if task == 'ahc':
+            from tpu.science.ahc_ray import grade_ahc
+            from tpu.science.ahc_resources import ray_options as ahc_options
+            return grade_ahc.options(**ahc_options(spec['resource_contract']), resources={'grading_ahc': 1},
+                                     scheduling_strategy='SPREAD').remote(
+                spec['source'], root, resource_contract=spec['resource_contract'], suite=spec['suite'],
+                replica=spec['replica'], admission_timeout_s=spec['admission_timeout_s'])
         if task == 'routing':
             from tpu.science.ray_cpu import grade
             family = self.families['routing']
@@ -594,6 +616,20 @@ class GradingService:
                         result = await self.awaitable(ref)
                         ok = isinstance(result, dict) and result.get('result') == [1.0] * 1000
                         self.readiness[f'{name}@{ip}'] = 'ok' if ok else f'reference mismatch: {str(result)[:200]}'
+                    elif name == 'ahc':
+                        # The deterministic seed on the search suite: compile, sandbox, timer, tester and
+                        # suite digest must all reproduce its pinned per-case scores on this host.
+                        from tpu.science.ahc_ray import grade_ahc
+                        from tpu.science.ahc_resources import contract as ahc_contract, ray_options as ahc_options
+                        from tpu.science.ahc_resources import reference_program, check_reference
+                        family = self.families['ahc']
+                        runtime = ahc_contract(slots=family['cpus'] - 1)
+                        result = await self.awaitable(grade_ahc.options(
+                            **ahc_options(runtime), resources={'grading_ahc': 1}, scheduling_strategy=strategy
+                        ).remote(reference_program(), self.worker_root, resource_contract=runtime,
+                                 replica='readiness-' + ip))
+                        check_reference(result)
+                        self.readiness[f'{name}@{ip}'] = 'ok'
                     elif name == 'placement':
                         from tpu.science.placement_runtime import validate_runtime, REFERENCE_SOURCE, check_reference
                         from tpu.science.placement_resources import contract, ray_options

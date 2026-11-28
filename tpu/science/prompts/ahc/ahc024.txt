@@ -1,0 +1,88 @@
+# Draw the smallest map that keeps every ward's neighbours (AtCoder AHC024)
+
+## The situation
+You are a world-class heuristic-contest programmer. This is AtCoder Heuristic Contest 024,
+"Topological Map", a 4-hour contest with 509 human contestants. The human winner averaged
+{REF_PER_CASE} points per case. Your program is run on 150 generated cases with a 2-second
+limit each, and it is scored by a trusted tester.
+
+## Problem (condensed from the official statement)
+A city map is an nxn grid, n = 50. Cell (i,j) is i rows down and j columns right of the top
+left. There are m = 100 wards: cell color c (1 <= c <= m) belongs to ward c. Everything outside
+the grid has color 0. Two cells are adjacent if they share an edge. In the input every color
+1..m is present and connected.
+
+Output an nxn map d (0 <= d[i][j] <= m) such that:
+1. For every color c with 0 <= c <= m, the cells of color c are connected. Color 0 may connect
+   through the outside of the grid.
+2. For every pair 0 <= c < d <= m, colors c and d are adjacent in your map if and only if they
+   are adjacent in the input. Cells on the grid border count as adjacent to color 0.
+
+Score of one case = E + 1, where E is the number of color-0 cells in your map. More empty
+cells is better. Copying the input is always valid and scores 1.
+
+Input generation: start all-zero; place each color 1..m on a random empty cell; then, while
+empty cells remain, pick a random empty cell and copy the color of a random neighbour. Ward
+shapes are therefore random blobs, and the ward adjacency graph is a random planar graph.
+
+Input (stdin): `n m`, then n lines of n integers c[i][j].
+Output (stdout): n lines of n integers d[i][j]. If you print several maps, only the last
+counts.
+
+## What you write
+One complete C++20 program that reads a case from stdin and writes a map to stdout.
+```cpp
+int main() {
+    // read n, m, c[50][50]; search for a valid map with many 0 cells; print it
+}
+```
+
+## Interface
+- Compiler: GCC 12.2 as on AtCoder, `g++-12 -std=gnu++20 -O2 -DONLINE_JUDGE -DATCODER -Wall
+  -Wextra -march=native`. AtCoder Library (`<atcoder/all>`), Boost (headers), Eigen and GMP
+  (`-lgmpxx -lgmp`) are available.
+- One case per process, alone on one CPU core. Use `std::chrono::steady_clock` for the budget.
+
+## Rules and limits
+- Time limit is 2.0 s of CPU time per case; a case still running after 3.5 s is killed. Stop
+  the search by about 1.8 s (steady_clock), because our grading CPUs may differ from AtCoder's.
+  Memory limit 1 GiB.
+- Single thread. No files other than stdin/stdout, no network, no `system`/`fork`/`exec`,
+  no inline assembly.
+- Seed any RNG with a constant. The time-bounded search may still vary slightly between runs.
+- Source at most 12,000 characters; your whole answer must fit in about 6,000 tokens. Do not
+  embed precomputed outputs, tables keyed on input content, or per-case branches. The search
+  cases are fresh generator seeds that you never see.
+
+## How you are scored
+For each valid case let K = 2500 - E be the number of non-empty cells. Let K_bar be the mean of K
+over all 150 cases. Then
+    reward = {K_REF} / ({K_REF} + K_bar)
+{K_REF} is the human winner's mean K. Matching the winner gives 0.5, copying the input gives
+about 0.096, and fewer kept cells is always better. If any case is WA, TLE or a runtime error,
+or the program fails to compile, the reward is 0, as on AtCoder.
+
+## The parent program
+You are iteratively optimizing the mean score per case (higher is better).
+Here is the last code we ran:
+```cpp
+{PARENT_CODE}
+```
+
+## Evaluator feedback on the parent
+Mean score per case before -> after (higher is better): {GRANDPARENT_SCORE} -> {PARENT_SCORE}.
+Seed program {BASELINE_SCORE}; target {TARGET_SCORE}.
+
+{PARENT_FEEDBACK}
+
+## Ideas worth trying (you are not limited to these)
+- Delete whole rows or columns whenever the map stays valid, then trim the border.
+- Make local moves (recolor one cell to 0 or to a neighbour's color) and accept those that
+  keep validity, checking connectivity and adjacency incrementally rather than recomputing.
+- Hill climbing or simulated annealing on cell recolorings, with restarts.
+- Pack the wards that do not touch the border tightly in the interior.
+
+## What to return
+Think the problem through first. Then output your single best COMPLETE program as ONE ```cpp
+code block. The last such block in your reply is the answer. It must stay valid on every case
+and finish within the time limit.
