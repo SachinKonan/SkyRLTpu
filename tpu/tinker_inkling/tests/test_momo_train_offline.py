@@ -125,18 +125,22 @@ async def main():
     # 5. skip: nothing streamed in v1 -> skipped, no new version
     r_skip = await t.train(['b:1:j3'], v1, 2)
     ok(r_skip['skipped'] and t.update == 1 and t.newest() == v1, 'no streamed group -> skipped, update unchanged')
-    # 6. late group: graded during the cut -> not streamed; /train counts only what was streamed before it
+    # 6. a group GRADED BEFORE the cut whose stream task still lags (slow prep) when /train arrives: /train awaits it
+    #    and it IS trained in this update (2026-11-28 fix: it used to be marked late although its /sample had returned)
     await stream(t, 'b:1:j4', v1, [G([0.1, 0.6])])                      # one fast group, streamed
     STATE['slow_prep'] = 1.0
     t._save_job('b:1:j5', v1, 1)
-    t._spawn_stream(G([0.3, 0.8]), 'b:1:j5', 0, v1)                     # prep in flight (1 s) when /train cuts
+    t._spawn_stream(G([0.3, 0.8]), 'b:1:j5', 0, v1)                     # graded; prep in flight (1 s) when /train cuts
     await asyncio.sleep(0.2)
-    r2 = await t.train(['b:1:j4'], v1, 2)
-    await asyncio.gather(*list(t.stream_tasks))
+    tc_v1 = t.tc
+    fb_before = len(tc_v1.fb)
+    r2 = await t.train(['b:1:j4', 'b:1:j5'], v1, 2)
     STATE['slow_prep'] = 0.0
-    ok(r2['update'] == 2 and r2['n_streamed_groups'] == 1, f'group graded after the cut is late (streamed 1 in v1)')
-    ok(not list(t._vdir().glob('*.pkl')) and t.counts['stale'] + t.counts['late'] >= 1,
-       'late group never persisted into any version')
+    ok(r2['update'] == 2 and r2['n_streamed_groups'] == 2 and r2['n_late_groups'] == 0 and r2['n_datums'] == 4
+       and tc_v1.fb[fb_before:] == [2] and tc_v1.optims == 2,
+       f'pre-cut group with a lagging stream task is awaited and trained (streamed {r2["n_streamed_groups"]}, '
+       f'late {r2["n_late_groups"]})')
+    ok(not t.stream_tasks and not list(t._vdir().glob('*.pkl')), 'nothing left over for v2')
     v2 = t.newest()
     # 7. restart mid-version: persisted groups of v2 are re-streamed on the new process's client before the step
     await stream(t, 'b:1:j6', v2, [G([0.1, 0.9]), G([0.0, 0.5, 0.2])])
@@ -290,6 +294,42 @@ async def main():
     t._append = real_append
     ok(r16['update'] == u_now + 1 and t.tc is not stepped and t.tc.optims == 1 and sorted(t.tc.fb) == [2, 2],
        'retry after a ledger failure: fresh client, both groups once, one step')
+    # 16c. a pre-cut stream task slower than the wait cap: /train fails loudly (503), no step, streaming reopens; the
+    #      retry after it finished trains that group exactly once
+    v_c, u_c = t.newest(), t.update
+    M.STREAM_WAIT_S = 0.3
+    STATE['slow_prep'] = 1.0
+    t._save_job('b:1:j22', v_c, 1)
+    t._spawn_stream(G([0.2, 0.9]), 'b:1:j22', 0, v_c)
+    await asyncio.sleep(0.05)
+    try:
+        await t.train(['b:1:j22'], v_c, u_c + 1); ok(False, 'wait cap raises')
+    except M.StreamWait as e:
+        ok(e.code == 503 and t.update == u_c and t.stream_open, '/train past the wait cap: 503, no step, streaming open')
+    await asyncio.gather(*list(t.stream_tasks))
+    STATE['slow_prep'] = 0.0
+    M.STREAM_WAIT_S = 900.0
+    optims_before = t.tc.optims if t.tc else 0
+    r_c = await t.train(['b:1:j22'], v_c, u_c + 1)
+    ok(r_c['update'] == u_c + 1 and r_c['n_streamed_groups'] == 1 and r_c['n_late_groups'] == 0,
+       'retry after the wait cap trains the group once')
+    # 16d. mixed: a pre-cut lagging group is trained, a group graded AFTER the cut is late (persisted, not trained)
+    v_d, u_d = t.newest(), t.update
+    STATE['slow_prep'] = 0.6
+    t._save_job('b:1:j23', v_d, 1)
+    t._spawn_stream(G([0.1, 0.7]), 'b:1:j23', 0, v_d)                   # graded before the cut, lagging
+    await asyncio.sleep(0.05)
+    tr = asyncio.create_task(t.train(['b:1:j23'], v_d, u_d + 1))
+    await asyncio.sleep(0.1)                                            # /train is now awaiting j23's task
+    t._save_job('b:1:j24', v_d, 1)
+    t._spawn_stream(G([0.2, 0.5, 0.9]), 'b:1:j24', 0, v_d)              # graded after the cut
+    r_d = await tr
+    await asyncio.gather(*list(t.stream_tasks))
+    STATE['slow_prep'] = 0.0
+    old_dir = t.store / 'stream' / f'v{u_d:04d}'
+    ok(r_d['n_streamed_groups'] == 1 and r_d['n_datums'] == 2 and r_d['n_late_groups'] == 1
+       and any('b_1_j24' in p.name for p in old_dir.glob('*.pkl')) and not list(t._vdir().glob('*.pkl')),
+       f'pre-cut lagging group trained, post-cut group late (streamed {r_d["n_streamed_groups"]}, late {r_d["n_late_groups"]})')
     # 17. file names never collide
     ok(M.Trainer._safe('a:1') != M.Trainer._safe('a_1'), "job ids 'a:1' and 'a_1' get different files")
     # 12. torn ledger line + restart

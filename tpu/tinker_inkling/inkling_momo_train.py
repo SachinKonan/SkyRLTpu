@@ -16,9 +16,11 @@ Version v = the newest sampler (base before update 1). One Tinker training clien
 POST /train {adapter, job_ids, base_sampler_path, expected_update, ...}
     1. Already-applied job set -> its recorded result.
     2. Guards: expected_update / base_sampler_path / job records (unknown -> 404, sampled by another version -> 409).
-    3. CUT (streaming closed), wait for every enqueued forward_backward. If anything failed (or the shim restarted
-       mid-version) the client is reloaded from v's state and EVERY persisted group of v is re-streamed, so the gradient
-       is always exactly the persisted set.
+    3. CUT (streaming closed for groups graded from now on: those are LATE), then AWAIT every stream task of a group
+       graded before the cut (its prep/persist/enqueue can lag under load; a returned /sample's groups always belong to
+       this update; at most INKLING_MOMO_STREAM_WAIT_S = 900 s, else 503 and no step), then wait for every enqueued
+       forward_backward. If anything failed (or the shim restarted mid-version) the client is reloaded from v's state
+       and EVERY persisted pre-cut group of v is re-streamed, so the gradient is always exactly that persisted set.
     4. No streamed group -> {skipped: true}, no new version.
     5. optim_step (constant LR from the recipe) -> save state + sampler (unique names) -> ledger row (fsync) ->
        publish (non-fatal) -> v+1 (empty accumulator on the stepped client). A failed step or save discards the client;
@@ -55,6 +57,14 @@ class NotFound(HTTPError):
 
 class BadRequest(HTTPError):
     code = 400
+
+
+class StreamWait(HTTPError):
+    """Groups graded before the cut did not finish streaming within STREAM_WAIT_S: fail loudly, never drop them."""
+    code = 503
+
+
+STREAM_WAIT_S = float(os.environ.get('INKLING_MOMO_STREAM_WAIT_S', 900))
 
 
 def _now():
@@ -293,11 +303,18 @@ class Trainer:
 
     def _spawn_stream(self, group, job_id, idx, sampler_path):
         # A separate task: cancelling /sample (caller gone) can never stop it between persist and enqueue.
-        t = asyncio.create_task(self._stream_group(group, job_id, idx, sampler_path))
+        # pre_cut = streaming was open when the group was GRADED (now). Such a group belongs to this version's update
+        # even if its prep/persist/enqueue is still running when /train cuts: /train awaits it (2026-11-28 fix; before,
+        # a lagging task saw the cut and marked a graded, already-returned group late).
+        pre_cut = self.stream_open
+        t = asyncio.create_task(self._stream_group(group, job_id, idx, sampler_path, pre_cut))
+        t.pre_cut = pre_cut
         self.stream_tasks.add(t)
         t.add_done_callback(self.stream_tasks.discard)
 
-    async def _stream_group(self, group, job_id, idx, sampler_path):
+    async def _stream_group(self, group, job_id, idx, sampler_path, pre_cut=True):
+        """Returns the persisted stream file of a streamed group (None otherwise). Late = graded after the cut
+        (pre_cut False); a group graded before the cut streams normally whenever its task gets to run."""
         from ttt_discover.rl.data_processing import all_same
         from ttt_discover.rl.train import enqueue_forward_backward
         persisted = False
@@ -306,7 +323,7 @@ class Trainer:
                 self.counts['stale'] += 1; return
             if all_same(group.get_total_rewards()):
                 self.counts['constant'] += 1; return
-            if not self.stream_open:
+            if not pre_cut:
                 await self._persist_late(group, job_id, idx, sampler_path); return
             try:
                 data_D, _ = await self._prep([group])
@@ -319,23 +336,23 @@ class Trainer:
             async with self.fb_lock:
                 if sampler_path != self.newest():
                     self.counts['stale'] += 1; return           # a new version came first
-                if not self.stream_open:                         # the cut came first: keep it for a skip / failure
-                    await self._persist_late(group, job_id, idx, sampler_path, locked=True); return
                 path = self._vdir() / f'{self._safe(job_id)}__p{idx}.pkl'
                 await asyncio.to_thread(self._pickle, path, group)
                 persisted = True
                 self.counts['streamed'] += 1
                 self.counts['datums'] += len(data_D)
                 if self.dirty:
-                    return                                       # the rebuild at /train re-streams every persisted group
+                    return path                                  # the rebuild at /train re-streams every persisted group
                 tc = await self._client()
                 fut = await enqueue_forward_backward(tc, data_D, self._loss_fn())
                 self.fb_tasks.append(asyncio.create_task(self._consume(fut, path.name)))
+                return path
         except Exception as e:  # noqa: BLE001
             if persisted:
                 self.dirty = True                                # persisted but not (surely) enqueued: rebuild at /train
             _log(f'stream {job_id} p{idx} failed ({"persisted -> rebuild" if persisted else "not persisted"}): '
                  f'{type(e).__name__}: {str(e)[:300]}')
+            return path if persisted else None
 
     async def _persist_late(self, group, job_id, idx, sampler_path, locked=False):
         """A group of the current version graded during a cut: persisted but NOT enqueued. If the /train succeeds it is
@@ -417,11 +434,21 @@ class Trainer:
                 raise Conflict(f'{len(stale)} job(s) were sampled from another version than the newest {newest}: '
                                f'{dict(list(stale.items())[:3])}')
             t0 = time.time()
-            # 3. cut: no more groups for v; drain what was enqueued; rebuild if anything is off
+            # 3. cut: groups graded from now on are late; groups graded BEFORE it are awaited (their prep / persist /
+            #    enqueue may lag under load) and belong to this update; drain what was enqueued; rebuild if anything is off
             async with self.fb_lock:
                 self.stream_open = False
-                cut_files = sorted(self._vdir().glob('*.pkl'))   # exactly what was streamed (or persisted) before the cut
+                cut_files = set(self._vdir().glob('*.pkl'))      # persisted before the cut (incl. earlier late groups)
             try:
+                pre = [t for t in self.stream_tasks if getattr(t, 'pre_cut', False)]
+                if pre:
+                    done, pending = await asyncio.wait(pre, timeout=STREAM_WAIT_S)
+                    if pending:
+                        raise StreamWait(f'{len(pending)} group(s) graded before the cut are still being streamed after '
+                                         f'{STREAM_WAIT_S:.0f}s; not stepping (retry /train)')
+                    cut_files |= {p for t in done if (p := t.result()) is not None}
+                    _log(f'/train: awaited {len(pre)} pre-cut stream task(s) in {time.time() - t0:.1f}s')
+                cut_files = sorted(cut_files)
                 if self.fb_tasks:
                     await asyncio.gather(*self.fb_tasks)          # _consume never raises; failures set dirty
                 self.fb_tasks = []
