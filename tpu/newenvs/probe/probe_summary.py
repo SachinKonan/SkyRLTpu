@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Summarize probe JSONL files and write a sidecar meta.json per problem (which farm served which group).
+"""Summarize probe JSONL files; write <problem>/<stem>_meta.json per file (which farm served which group).
 
-    python3 probe_summary.py ahc024 [--farm-names] [--note model=text]
+    python3 probe_summary.py ahc024 [qwen="note" qwen.cppcue="note" ...]
+
+Only the probe's own files (gemma|qwen|muse[.cppcue].jsonl) are read and only their *_meta.json written. Inkling's
+files belong to train-ink and are never touched; a meta file this script did not write is never overwritten.
 """
 import collections
 import json
+import os
 import statistics
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REGISTRY = Path('/scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/farms.json')
+WRITER = 'probe_summary.py (generation probe)'
+STEMS = ('gemma', 'qwen', 'muse', 'gemma.cppcue', 'qwen.cppcue', 'muse.cppcue')
 
 
 def farm_names():
@@ -33,6 +39,7 @@ def summarize(path, names):
                hit_context_ceiling=sum(r['hit_context_ceiling'] for r in rows),
                median_completion_tokens=statistics.median(toks) if toks else None,
                prompt_tokens=rows[0]['prompt_tokens'] if rows else None,
+               cue=rows[0].get('cue', 'python') if rows else None,
                sampling=rows[0]['sampling'] if rows else None, groups={})
     for g, rs in sorted(groups.items()):
         t = rs[0]['timings']
@@ -44,27 +51,39 @@ def summarize(path, names):
     return out
 
 
+def write_own(path, data):
+    """Write path only if it is absent or was written by this script."""
+    if path.exists():
+        try:
+            owner = json.loads(path.read_text()).get('writer')
+        except Exception:
+            owner = None
+        if owner != WRITER:
+            raise SystemExit(f'refusing to overwrite {path}: not written by {WRITER}')
+    tmp = path.with_name(path.name + '.probe-tmp')
+    tmp.write_text(json.dumps(data, indent=1) + '\n')
+    os.replace(tmp, path)
+
+
 def main():
     problem = sys.argv[1]
     notes = dict(a.split('=', 1) for a in sys.argv[2:] if '=' in a)
     names = farm_names()
-    meta = {}
-    for model in ('gemma', 'qwen', 'muse'):
-        path = HERE / problem / f'{model}.jsonl'
-        if path.exists():
-            meta[model] = summarize(path, names)
-            if model in notes:
-                meta[model]['note'] = notes[model]
-    meta_path = HERE / problem / 'meta.json'
-    old = json.loads(meta_path.read_text()) if meta_path.exists() else {}
-    for model, s in old.items():
-        if model in meta and 'note' in s and 'note' not in meta[model]:
-            meta[model]['note'] = s['note']
-    meta_path.write_text(json.dumps(meta, indent=1) + '\n')
-    for model, s in meta.items():
+    for stem in STEMS:
+        path = HERE / problem / f'{stem}.jsonl'
+        if not path.exists():
+            continue
+        s = summarize(path, names)
+        meta_path = HERE / problem / f'{stem}_meta.json'
+        old = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+        note = notes.get(stem) or old.get('note')
+        if note:
+            s['note'] = note
+        s.update(writer=WRITER, problem=problem, model=stem.split('.')[0], variant=stem)
+        write_own(meta_path, s)
         walls = ', '.join(f'g{g} {v["wall_seconds"] / 60:.1f} min on {v["farm_name"] or v["farm"]}'
                           for g, v in s['groups'].items())
-        print(f'{problem}/{model}: {s["rows"]} rows; finish {s["finish_reason"]}; forced </think> '
+        print(f'{problem}/{stem}: {s["rows"]} rows; finish {s["finish_reason"]}; forced </think> '
               f'{s["forced_think_end"]}; context ceiling {s["hit_context_ceiling"]}; median completion '
               f'{s["median_completion_tokens"]:.0f} tok (prompt {s["prompt_tokens"]}); {walls}'
               + (f' [{s["note"]}]' if s.get('note') else ''))

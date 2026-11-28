@@ -31,7 +31,7 @@ def test_kakeya_leaves_the_default_python_cue(model):
 
 def test_onprem_and_inkling_budgets_differ_as_specified():
     for problem in R.PROBLEMS:
-        for name in ("gemma", "qwen"):
+        for name in ("gemma", "qwen", "muse"):
             env, fields = R.client_env(problem, name), R.profile_fields(problem, name)
             assert env["TTD_FIXED_THINK_TOKENS"] == "0"            # native rl28k budget, no fixed budget
             assert fields["client_context_window"] == 28672 and fields["client_phase1_max_tokens"] == 22528
@@ -96,3 +96,31 @@ def test_json_export_is_current():
 def test_forced_transition_per_problem():
     assert R.forced_transition("ahc024", "<channel|>") == "<channel|>" + R.CPP_ANSWER_CUE
     assert R.forced_transition("kakeya", "\n</think>\n\n") == "\n</think>\n\n" + R.DEFAULT_ANSWER_CUE
+
+
+def test_muse_is_an_onprem_rl28k_model():
+    m = R.MODELS["muse"]
+    assert (m.kind, m.renderer, m.answer_family) == ("onprem", "muse_glimmer_high_reasoning", "muse")
+    assert m.model_id == "meta-models/Muse-Glimmer-30B" and m.generation == R.MODELS["gemma"].generation
+    assert m.recipe == R.MODELS["qwen"].recipe and m.recipe["lora_rank"] == 32
+    assert R.profile_fields("ahc024", "muse")["model_preset"] == "muse-glimmer-30b"
+    config = (ROOT / "tpu/swarm/ray_train/config.py").read_text()
+    assert '"muse-glimmer-30b": ModelPreset(' in config and 'hf_model="meta-models/Muse-Glimmer-30B"' in config
+    assert _decoded(R.client_env("ahc024", "muse")["TTD_ANSWER_CUE"]) == R.CPP_ANSWER_CUE
+
+
+@pytest.mark.parametrize("model", ["gemma", "qwen", "muse"])
+def test_onprem_leaves_reject_truncated_unset(model):
+    # Pending the user's decision (tvg circuit profiles use 1, Inkling uses 0).
+    for problem in R.PROBLEMS:
+        assert "TTD_REJECT_TRUNCATED" not in R.client_env(problem, model)
+
+
+def test_phase1_run_list():
+    runs = R.run_list("phase1")
+    assert len(runs) == 24 and len({r["run"] for r in runs}) == 24
+    assert {(r["problem"], r["model"], r["seed"]) for r in runs} == {
+        (p, m, s) for p in ("kakeya", "ahc024") for m in ("inkling", "gemma", "qwen", "muse") for s in (1, 2, 3)}
+    assert all(r["stop_step"] == 12 for r in runs)
+    assert sum(r["kind"] == "tinker" for r in runs) == 6
+    assert runs[0]["run"] == "phase1-kakeya-inkling-s1"

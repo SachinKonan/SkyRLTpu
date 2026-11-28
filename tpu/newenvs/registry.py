@@ -152,10 +152,31 @@ MODELS = {
                   answer_family="qwen", generation=_RL28K_GEN, recipe=_RL28K_RECIPE,
                   env={**_RL28K_ENV, "TTD_ANSWER_MODEL_FAMILY": "qwen"},
                   profile=dict(_RL28K_PROFILE, model_preset="qwen3.5-27b")),
+    "muse": Model(name="muse", kind="onprem", model_id="meta-models/Muse-Glimmer-30B",
+                  renderer="muse_glimmer_high_reasoning", answer_family="muse", generation=_RL28K_GEN,
+                  recipe=_RL28K_RECIPE, env={**_RL28K_ENV, "TTD_ANSWER_MODEL_FAMILY": "muse"},
+                  profile=dict(_RL28K_PROFILE, model_preset="muse-glimmer-30b")),
     "inkling": Model(name="inkling", kind="tinker", model_id=_INKLING_ID, renderer="tml_v0",
                      answer_family="inkling", generation=_INKLING_GEN, recipe=_INKLING_RECIPE,
                      env={**_INKLING_ENV, "TTD_ANSWER_MODEL_FAMILY": "inkling"}),
 }
+
+# Phases of the campaign (user, 2026-11-27). Phase 1: every model x 3 seeds x both problems to step 12; at step 12
+# the user picks Qwen or Muse per problem for what follows. stop_step is where the phase ends; the runs' own
+# NUM_EPOCHS stays the campaign's 25 so a chosen run can continue from its checkpoint.
+PHASES = {
+    "phase1": dict(models=("inkling", "gemma", "qwen", "muse"), seeds=(1, 2, 3), problems=("kakeya", "ahc024"),
+                   stop_step=12),
+}
+
+
+def run_list(phase: str = "phase1") -> list:
+    """Every run of a phase, in a stable order: problem, model, seed and its run name ('<phase>-<problem>-<model>-s<seed>').
+    Seed plumbing (LoRA / start-state seed env) is the launcher's job; this only enumerates the runs."""
+    spec = PHASES[phase]
+    return [dict(run=f"{phase}-{problem}-{model}-s{seed}", phase=phase, problem=problem, model=model, seed=seed,
+                 kind=MODELS[model].kind, stop_step=spec["stop_step"])
+            for problem in spec["problems"] for model in spec["models"] for seed in spec["seeds"]]
 
 
 def encode_cue(cue: str) -> str:
@@ -195,6 +216,7 @@ def export() -> dict:
         problems={k: dict(asdict(v), sets_cue=v.sets_cue) for k, v in PROBLEMS.items()},
         models={k: asdict(v) for k, v in MODELS.items()},
         client_env={f"{p}/{m}": client_env(p, m) for p in PROBLEMS for m in MODELS},
+        phases={k: dict(v, runs=run_list(k)) for k, v in PHASES.items()},
     )
 
 
