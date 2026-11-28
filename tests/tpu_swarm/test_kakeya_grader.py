@@ -677,3 +677,97 @@ def test_admission_compacts_long_prompts():
     assert 'Ideas worth trying' not in shorter and 'slope blocks' in shorter
     shortest = Env(state, lambda t: 7000).get_question()
     assert 'Ideas worth trying' not in shortest and 'slope blocks' not in shortest
+
+
+# ---- readiness fixes (2026-11-28, KAKEYA_READINESS_DIAG.md): symlinked interpreters, missing bwrap, runner crashes --
+
+def _uv_like_chain(tmp_path):
+    """venv/bin/python -> uv/cpython-3.12-plat/bin/python3.12, where uv/cpython-3.12-plat -> cpython-3.12.16-plat."""
+    real = tmp_path / 'uv' / 'cpython-3.12.16-plat'
+    (real / 'bin').mkdir(parents=True)
+    (real / 'bin' / 'python3.12').write_text('#!/bin/sh\n')
+    (tmp_path / 'uv' / 'cpython-3.12-plat').symlink_to('cpython-3.12.16-plat')
+    (tmp_path / 'venv' / 'bin').mkdir(parents=True)
+    (tmp_path / 'venv' / 'bin' / 'python').symlink_to(tmp_path / 'uv' / 'cpython-3.12-plat' / 'bin' / 'python3.12')
+    return tmp_path / 'venv' / 'bin' / 'python', real
+
+
+def test_python_mounts_follow_the_interpreter_symlink_chain(tmp_path, monkeypatch):
+    from tpu.science import isolation
+    python, real = _uv_like_chain(tmp_path)
+    monkeypatch.setattr(isolation.subprocess, 'check_output',
+                        lambda *a, **k: json.dumps([str(tmp_path / 'venv'), str(real)]))
+    mounts = isolation.python_mounts(python)
+    assert (str(tmp_path / 'venv'), str(tmp_path / 'venv')) in mounts and (str(real), str(real)) in mounts
+    # the minor-version link must exist inside the sandbox, bound to its real directory
+    assert (real.resolve(), tmp_path / 'uv' / 'cpython-3.12-plat') in mounts
+
+
+@needs_bwrap
+def test_sandbox_execs_an_interpreter_reached_through_a_symlinked_directory(tmp_path):
+    """The farm failure: bwrap execvp of envs/<x>/bin/python whose target sits behind a directory symlink."""
+    from tpu.science.isolation import command, python_mounts
+    base = Path(sys.base_prefix).resolve()
+    exe = Path(sys.executable).resolve()
+    (tmp_path / 'uv').mkdir()
+    (tmp_path / 'uv' / 'minor').symlink_to(base)
+    (tmp_path / 'venv' / 'bin').mkdir(parents=True)
+    linked = tmp_path / 'venv' / 'bin' / 'python'
+    linked.symlink_to(tmp_path / 'uv' / 'minor' / exe.relative_to(base))
+    # a venv as uv writes it: home names the minor-version link, so sys.prefix is the venv (mounted as such)
+    (tmp_path / 'venv' / 'pyvenv.cfg').write_text(f"home = {tmp_path / 'uv' / 'minor' / exe.parent.relative_to(base)}\n")
+    proc = subprocess.run(command([str(linked), '-I', '-c', 'print(6 * 7)'], readonly=python_mounts(linked)),
+                          capture_output=True, text=True, timeout=60, env={'PATH': '/usr/bin:/bin'})
+    assert proc.returncode == 0 and proc.stdout.strip() == '42', proc.stderr
+
+
+def _request(tmp_path, systemd=False):
+    request = tmp_path / 'request.json'
+    request.write_text(json.dumps(dict(program_code=kv.reference_program(), function_name='run', cpus=[0],
+                                       eval_timeout_seconds=30, verify_timeout_seconds=30, systemd=systemd)))
+    return request, tmp_path / 'job' / 'result.json'
+
+
+def test_runner_without_bwrap_exits_before_the_start_marker(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutil, 'which', lambda name, path=None: None)
+    request, result = _request(tmp_path)
+    assert kakeya_runner.main(['--request', str(request), '--result', str(result)]) != 0
+    assert not (result.parent / 'started.json').exists() and not result.exists()
+
+
+def test_runner_exception_is_an_infra_error_not_a_grade(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutil, 'which', lambda name, path=None: '/usr/bin/bwrap')
+
+    def broken(request, work):
+        raise FileNotFoundError(2, "No such file or directory: 'bwrap'")
+    monkeypatch.setattr(kakeya_runner, 'grade', broken)
+    request, result = _request(tmp_path)
+    assert kakeya_runner.main(['--request', str(request), '--result', str(result)]) == 0
+    payload = json.loads(result.read_text())
+    assert payload['status'] == 'infra_error' and payload['error_kind'] == 'Runner' and 'bwrap' in payload['error']
+
+
+@pytest.mark.parametrize('behaviour,match', [
+    # the runner writes the start marker, then crashes with a traceback and no result (the farm failure)
+    ('crash', 'runner crashed'),
+    # the runner writes the start marker and an infra_error result (a missing bwrap seen after the check)
+    ('infra', 'validator failure'),
+])
+def test_runner_failures_after_the_start_marker_are_infrastructure(tmp_path, monkeypatch, behaviour, match):
+    from tpu.science import core_pool, kakeya_grade
+    from tpu.science.math_grade import GradingInfrastructureFailure
+    fake = tmp_path / 'fake-python'
+    fake.write_text('#!/usr/bin/env python3\n'
+                    'import json, sys\nfrom pathlib import Path\n'
+                    'result = Path(sys.argv[sys.argv.index("--result") + 1])\n'
+                    '(result.parent / "started.json").write_text("{}")\n'
+                    + ('result.write_text(json.dumps(dict(status="infra_error", error="bwrap missing", metrics={})))\n'
+                       if behaviour == 'infra' else
+                       'print("Traceback (most recent call last):\\nFileNotFoundError: bwrap", file=sys.stderr)\n'
+                       'sys.exit(1)\n'))
+    fake.chmod(0o755)
+    monkeypatch.setattr(core_pool, 'acquire', lambda *a, **k: ([0], nullcontext()))
+    monkeypatch.setattr(kakeya_grade.sys, 'executable', str(fake))
+    spec = dict(program_code='x', function_name='run', eval_timeout_seconds=5, systemd=False)
+    with pytest.raises(GradingInfrastructureFailure, match=match):
+        kakeya_grade.grade_kakeya_admitted(spec, FAMILIES, root=tmp_path / 'root')

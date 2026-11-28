@@ -23,10 +23,16 @@ FARM_PLACEMENT_STARTS = 'abuplace-xplace-three-starts-v1'
 
 
 def science_tasks(config):
-    """Science grader environments this profile's hosts must prepare."""
+    """Science grader environments this profile's hosts must prepare. Kakeya (a construction env, not a
+    science_task) needs only its host preparation (bubblewrap): a Kakeya-only profile still ships the generic
+    grading package (build.py: grading_science_task has no 'kakeya'), so package() is never called for it."""
+    families = set(config.grading_families)
     if config.inference_only:
-        return sorted({'routing', 'placement', 'ahc'} & set(config.grading_families))
-    return [config.science_task] if config.science_task else []
+        return sorted({'routing', 'placement', 'ahc', 'kakeya'} & families)
+    tasks = [config.science_task] if config.science_task else []
+    if 'kakeya' in families and 'kakeya' not in tasks:
+        tasks.append('kakeya')
+    return tasks
 
 
 def placement_settings(config):
@@ -85,6 +91,15 @@ fi
   bash "$code/tpu/science/prepare_ahc_host.sh"
   touch "$code/.science/ahc-prepared"
 fi
+'''
+    if 'kakeya' in tasks:
+        # Kakeya candidates run under bubblewrap (kakeya_runner -> isolation.command): install it the way the
+        # placement and AHC preparations do, and fail the bootstrap loudly if it is still missing.
+        prep += '''if ! command -v bwrap >/dev/null; then
+  sudo -n apt-get -o DPkg::Lock::Timeout=600 update -qq
+  sudo -n apt-get -o DPkg::Lock::Timeout=600 install -y -qq bubblewrap
+fi
+command -v bwrap >/dev/null || { echo "Kakeya grading needs bubblewrap (bwrap) and it is not installed" >&2; exit 1; }
 '''
     if 'placement' in tasks:
         if 'routing' in tasks:

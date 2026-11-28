@@ -157,6 +157,31 @@ vLLM sampling backend, and the reviewed native-contract fingerprints (helpers no
   `*.json.changes.json` files with `source_profile`, from 2c84dd7c) and two test_kakeya_probe end-to-end tests that
   time out real sandboxed candidates on the loaded della-vis1 (one of them passed on the 41fa430c rerun: timing).
 
+- Kakeya readiness fixes (2026-11-28, `rq4-local/newproblems/launch/KAKEYA_READINESS_DIAG.md`; every Kakeya grade on
+  the first hardware launch crashed in 0.28 s and was scored as the candidate's `resource_exceeded`):
+  - `isolation.python_mounts` also binds every symlinked directory on the interpreter's link chain (uv venvs reach
+    `bin/python` through `~/.local/share/uv/python/cpython-3.12-<plat>` -> `cpython-3.12.16-<plat>`; inside bwrap the
+    minor-version link did not exist: `bwrap: execvp .../envs/controller/bin/python: No such file`). Placement uses
+    the same helper; its tests pass.
+  - `package_training.science_tasks` includes `kakeya` for farms (grading families) and for trainers whose grading
+    families hold it; `science_preparation` installs bubblewrap for it (same apt line as placement / AHC) and exits
+    the bootstrap if `bwrap` is still missing. Kakeya-only profiles still ship the generic grading package
+    (`grading_science_task` has no 'kakeya'), so `package()` is not called for them.
+  - `kakeya_runner.main` exits non-zero before `started.json` when `bwrap` is missing (-> "before the candidate
+    started" = `GradingInfrastructureFailure`) and turns any runner exception into `status infra_error`;
+    `kakeya_grade` maps a no-result runner exit with a Python traceback to `GradingInfrastructureFailure` instead of
+    `resource_exceeded` / `UnitLimit`.
+  - AHC checked: its sandbox runs compiled programs (no interpreter in bwrap), `prepare_ahc_host.sh` installs
+    bubblewrap and runs a real reference grade before the farm is ready, and bwrap / worker failures already raise
+    `AHCInfrastructureError` (`ahc.py`, `ahc_ray.py`). No change needed.
+  - Tests: symlinked-interpreter mounts (unit + a real bwrap exec through a directory symlink), missing bwrap ->
+    no start marker, runner exception -> infra_error, runner crash / infra_error after the start marker ->
+    `GradingInfrastructureFailure`, bubblewrap preparation for Kakeya trainers and grading-only farms. Suites
+    (registry, both graders, probe, farm grading, overlay imports, core pool, all of tpu/science/tests): 247 passed,
+    7 skipped, 6 failed, all environment-bound (5 x cvxpy not installed in the test env, 1 timing-flaky Kakeya probe
+    end-to-end test, as before).
+  - Grader hash changes (all four files are in tpu/science): new campaign bundle.
+
 ## Re-merge later commits
 
     cd /scratch/gpfs/ZHUANGL/sk7524/SkyRL-Main-infer-newenvs

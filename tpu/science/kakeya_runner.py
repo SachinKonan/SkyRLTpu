@@ -354,6 +354,12 @@ def main(argv=None):
     request = json.loads(Path(args.request).read_text())
     work = Path(args.result).parent
     work.mkdir(parents=True, exist_ok=True)
+    import shutil
+    if shutil.which('bwrap', path='/usr/bin:/bin') is None:
+        # A host without the sandbox cannot grade: exit before the start marker, so the grade is an
+        # infrastructure failure (retried elsewhere), never the candidate's.
+        print('kakeya_runner: bubblewrap (bwrap) is not installed on this host', file=sys.stderr)
+        return 3
     (work / 'started.json').write_text(json.dumps(dict(pid=os.getpid(), time=time.time())))
     memory_group = None
     extra = dict(cpu_affinity=sorted(os.sched_getaffinity(0)), cpus=list(request['cpus']))
@@ -362,7 +368,13 @@ def main(argv=None):
         memory_group, limit = envelope(int(request.get('memory_gib') or 4))
         extra['hard_memory_bytes'] = limit
     started = time.monotonic()
-    payload = grade(request, work / 'candidate')
+    try:
+        payload = grade(request, work / 'candidate')
+    except Exception as exc:  # the trusted runner failing (sandbox setup, I/O) is a grader fault, not a grade
+        import traceback
+        payload = dict(status='infra_error', phase='run', result=None, stdout='', verify=None, metrics={},
+                       error=f'kakeya runner failed: {type(exc).__name__}: {exc}'[:600], error_kind='Runner',
+                       traceback=traceback.format_exc()[-2000:])
     payload['metrics'].update(extra, worker_seconds=time.monotonic() - started)
     if memory_group is not None:
         payload['metrics']['allocation_memory'] = cgroup_metrics(memory_group)

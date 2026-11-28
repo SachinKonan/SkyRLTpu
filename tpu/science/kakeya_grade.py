@@ -134,6 +134,9 @@ def grade_kakeya_admitted(spec, families, root=None):
             raise GradingInfrastructureFailure(f'kakeya unit exited {code} before the candidate started: {log_tail[-800:]}')
         if result_path.is_file():
             result = json.loads(result_path.read_text())
+        elif code and 'Traceback (most recent call last)' in log_tail:
+            # The trusted runner crashed (its own exception, not a unit limit): infrastructure, retried elsewhere.
+            raise GradingInfrastructureFailure(f'kakeya runner crashed (exit {code}): {log_tail[-800:]}')
         elif code:
             # The unit died after the candidate started: its memory or lifetime limit (OOMPolicy=stop
             # takes the runner with it). The candidate caused it, so it is a grade, not a retry.

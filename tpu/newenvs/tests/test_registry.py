@@ -254,3 +254,35 @@ def test_kakeya_preamble_aliases_np_trapz(monkeypatch):
     namespace = {}
     exec(compile(source, "candidate", "exec"), namespace)
     assert namespace["run"]() == 4.0 and np.trapz is np.trapezoid
+
+
+# ------------------------------------------------------------------ Kakeya readiness (2026-11-28): bubblewrap prep
+@pytest.mark.parametrize("problem,model", [("kakeya", "gemma"), ("kakeya", "muse"), ("ahc024", "qwen")])
+def test_trainer_preparation_installs_bubblewrap_for_kakeya(problem, model):
+    from tpu.science.package_training import science_preparation, science_tasks
+    raw, config = _built(problem, model, 1)
+    tasks = science_tasks(config)
+    _, prep = science_preparation(config)
+    if problem == "kakeya":
+        assert tasks == ["kakeya"]
+        assert "install -y -qq bubblewrap" in prep and "command -v bwrap >/dev/null ||" in prep
+    else:
+        assert tasks == ["ahc"] and "prepare_ahc_host.sh" in prep   # AHC installs bubblewrap there
+
+
+def test_kakeya_grading_only_farm_installs_bubblewrap():
+    pytest.importorskip("jax")
+    from tpu.swarm.ray_train.config import Config
+    from tpu.science.package_training import science_preparation, science_tasks
+    g = R.kakeya_grading()
+    raw = dict(run_id="kgfarm-t", accelerator="tpu-v5p-16", hosts=1, grading_only=True, trainer={"hosts": 0},
+               inference_only=True, inference_only_ranks=[0], systemd_runtime=True, checkpoint_cleanup_timeout=0,
+               single_bucket=True, bucket=R.CAMPAIGN["bucket"], base_bundle=R.CAMPAIGN["bucket"] + "/code-bundles/x.tar.gz",
+               base_bundle_sha256="0" * 64, root="~/.cache/kgfarm-t", model_preset="qwen3.5-27b",
+               inference={"routing": "ingress", "require_lease": True, "restart_limit": 0},
+               grading=dict(families=g["families"], service_cpus=g["service_cpus"]),
+               cache={"reserve_gib": 304}, zone=R.CAMPAIGN["zone"], assigned_host_ips=["10.0.0.2"],
+               physical_node="node-x")
+    config = Config.from_dict(raw)
+    assert science_tasks(config) == ["kakeya"] and config.grading_science_task is None   # generic package, slim hash
+    assert "install -y -qq bubblewrap" in science_preparation(config)[1]
