@@ -894,3 +894,28 @@ def test_trainer_ingress_commit_cancels_borrowed_groups_and_stragglers(tmp_path,
             await gateway.borrower.close()
             await client.aclose()
     asyncio.run(run())
+
+
+def test_cancel_epoch_is_monotonic_across_an_ingress_restart(tmp_path, monkeypatch):
+    """An abandoned cancel_inflight(epoch) RPC from a previous ingress incarnation, run late by the still-alive engine,
+    must not cancel the new incarnation's requests: the epoch is seeded from the clock, not restarted at 0."""
+    import time as _time
+    from tpu.swarm.ray_train import serving
+
+    async def run():
+        before = _time.time_ns()
+        async with farm(tmp_path, monkeypatch) as (_, old, __, ___, ____, _____):
+            assert old.engine_epoch >= before
+            stale = old.engine_epoch            # the epoch an abandoned cancel of the old incarnation targets
+        async with farm(tmp_path, monkeypatch) as (_, new, __, ___, ____, _____):
+            assert new.engine_epoch > stale     # restart: every new admission epoch is later
+            engine = object.__new__(serving.Engine.func_or_class)
+            blocker = asyncio.Event()
+            request = asyncio.get_running_loop().create_task(blocker.wait())
+            engine.pending, engine.key = {request: new.engine_epoch}, 'engine-0'
+            # The engine fences by epoch: the stale cancel spares the new incarnation's request...
+            assert await engine.cancel_inflight(stale) == {'key': 'engine-0', 'cancelled': 0}
+            assert not request.done()
+            # ...and a current cancel still reaches it.
+            assert await engine.cancel_inflight(new.engine_epoch) == {'key': 'engine-0', 'cancelled': 1}
+    asyncio.run(run())

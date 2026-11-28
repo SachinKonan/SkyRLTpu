@@ -359,7 +359,9 @@ class Ingress:
         self.generation_tasks = set()
         # Each engine cancel we issue targets the current epoch and starts a new one; requests carry their
         # admission epoch to the engine (CANCEL_EPOCH_KEY), so only requests of a cancelled epoch are clean cancels.
-        self.engine_epoch = 0
+        # Seeded from the clock, +1 per cancel: monotonic across ingress restarts, so an abandoned cancel_inflight(epoch)
+        # RPC from a previous ingress incarnation that the (still alive) engines run late can't hit the new one's work.
+        self.engine_epoch = time.time_ns()
         self.commit_cancel_reason = None
         self.commit_cancel_retry = False  # a farm could not be told: ask again on the next straggler round
         # Bounds (instance attributes: Serve pickles this class with a copy of the module globals).
