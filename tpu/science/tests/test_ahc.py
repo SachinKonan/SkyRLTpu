@@ -3,6 +3,7 @@
     AHC_TOOLCHAIN=<stage>/ahc-toolchain AHC_TEST_CPUS=100-103 \
       uv run --isolated --no-project --with pytest --with numpy pytest tpu/science/tests/test_ahc.py
 """
+import functools
 import json
 import os
 from pathlib import Path
@@ -18,9 +19,15 @@ needs_toolchain = pytest.mark.skipif(not (TOOLCHAIN and Path(TOOLCHAIN, 'MANIFES
 PROMPTS = Path(ahc.__file__).parent / 'prompts' / 'ahc'
 
 
+@functools.lru_cache(maxsize=1)
 def cpus():
+    """One run CPU per whole physical core (graded with physical=True, as the farm's box admission does). Cached:
+    an in-process evaluate pins this process to its coordinator core, which shrinks the affinity for later tests."""
     text = os.environ.get('AHC_TEST_CPUS')
-    return ahc._cpulist(text) if text else sorted(os.sched_getaffinity(0))[:3]
+    if text:
+        return [run for run, _ in ahc.physical_cores(ahc._cpulist(text))]
+    from tpu.science.ahc_readiness import readiness_cpus
+    return readiness_cpus()
 
 
 # ------------------------------------------------------------------ contract, reward, keys
@@ -274,7 +281,7 @@ def prog(body):
 @needs_toolchain
 def test_full_grade_of_copy_program(tmp_path):
     result = ahc.evaluate(COPY, toolchain=TOOLCHAIN, work=tmp_path / 'w', value=res.contract(slots=len(cpus()) - 1),
-                          cpus=cpus())
+                          cpus=cpus(), physical=True)
     c = result['metrics']['contract']
     assert c['status'] == 'ok' and c['score'] == 1.0 and result['correctness'] == 1
     assert result['reward'] == result['raw_score'] == pytest.approx(res.reward('ahc024', 1.0))
@@ -334,7 +341,7 @@ def test_time_limits(built):
 def test_seed_reproduces_pinned_scores(tmp_path):
     seed = res.reference_program()
     result = ahc.evaluate(seed, toolchain=TOOLCHAIN, work=tmp_path / 'w', value=res.contract(slots=len(cpus()) - 1),
-                          cpus=cpus())
+                          cpus=cpus(), physical=True)
     assert res.check_reference(result)
 
 

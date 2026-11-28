@@ -182,6 +182,28 @@ vLLM sampling backend, and the reviewed native-contract fingerprints (helpers no
     end-to-end test, as before).
   - Grader hash changes (all four files are in tpu/science): new campaign bundle.
 
+- AHC readiness on SMT hosts (2026-11-28, from the 6iuv h00 AHC farm canary: `prepare_ahc_host.sh` readiness died
+  with `ahc.py` "an AHC grade needs a coordinator core and at least one case core"). The readiness took
+  `sorted(os.sched_getaffinity(0))[:3]` = CPUs 0, 1, 2 and graded with `physical=False`, which keeps only cores whose
+  SMT siblings are inside the list; their siblings (v6e n + 90, v5p n + 104) were not, so no core was left.
+  - new `tpu/science/ahc_readiness.py`: `readiness_cpus()` picks 3 whole physical cores (every hyperthread inside the
+    affinity, via `core_pool.physical_cores` / `numa_nodes`) of one NUMA node (the fullest, its highest cores) and
+    returns one run CPU per core; `box_cpus()` gives whole-core CPU lists (siblings included) for calibration boxes.
+  - `prepare_ahc_host.sh` grades the reference with those CPUs and `physical=True`, as `ahc_ray.grade_ahc`'s box
+    admission does (`core_pool.acquire(physical=True, single_node=True)` + `evaluate(physical=True)`); it records the
+    CPUs in `.science/ahc-ready.json`.
+  - `ops/ahc_calibrate.sh` built boxes from CPU-number ranges (48-112 holds no whole core on v6e): it now asks
+    `ahc_readiness box` for whole cores (`FIRST_CORE` = whole-core index). `ahc.py`, `ahc_ray.py`, `worker.py` and the
+    grading service readiness (Ray `grade_ahc`, pool admission) were already correct; `ops/probe_grade_ahc.py` groups
+    the given CPUs into whole cores and exits loudly when too few. `test_ahc.py`'s CPU helper had the same slice: it
+    now uses `readiness_cpus()` (cached) and `physical=True`.
+  - `overlay.AHC_FILES` ships `ahc_readiness.py`. It is NOT in `build.GRADING_BUNDLE_FILES`, and no slim-package file
+    changed, so the slim Kakeya hash is unchanged; the full tpu/science hash changes (new module).
+  - Tests: `tpu/science/tests/test_ahc_readiness.py` (v6e 90 cores / sibling n + 90 / 1 node, v5p 104 / n + 104 /
+    2 nodes, no SMT, no sysfs, a node without enough whole cores, evaluate's core split old vs new, calibration
+    boxes) + test_ahc + test_core_pool_physical: 41 passed, 6 skipped (toolchain). Not run on hardware (user: the
+    h00 canary relaunch is the real check).
+
 ## Re-merge later commits
 
     cd /scratch/gpfs/ZHUANGL/sk7524/SkyRL-Main-infer-newenvs

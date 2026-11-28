@@ -19,19 +19,22 @@ fi  # no-sudo hosts must already have them
 }
 (cd .science/ahc-toolchain && sha256sum --quiet -c MANIFEST.sha256)
 .science/venv/bin/python - <<'PY'
-import json, os, tempfile, time
+import json, tempfile, time
 from pathlib import Path
-from tpu.science import ahc, ahc_resources as res
+from tpu.science import ahc, ahc_readiness, ahc_resources as res
 toolchain = Path('.science/ahc-toolchain').resolve()
 for problem in ('ahc024',):
     for suite in res.SUITES:
         ahc.suite(problem, suite, toolchain)  # raises on any digest mismatch
-cpus = sorted(os.sched_getaffinity(0))[:3]
+# 3 whole physical cores of one NUMA node (coordinator + 2 case slots), one run CPU each, graded as the farm's box
+# admission grades (physical=True). Never slice the affinity: on SMT hosts CPUs 0-2 have no sibling in the slice.
+cpus = ahc_readiness.readiness_cpus()
 with tempfile.TemporaryDirectory(dir='.science') as work:
     result = ahc.evaluate(res.reference_program(), toolchain=toolchain, work=Path(work) / 'w',
-                          value=res.contract(slots=2), cpus=cpus, cache=Path(work) / 'cache')
+                          value=res.contract(slots=len(cpus) - 1), cpus=cpus, cache=Path(work) / 'cache',
+                          physical=True)
 res.check_reference(result)
 Path('.science/ahc-ready.json').write_text(json.dumps(dict(time=time.time(), toolchain=res.toolchain_sha256(toolchain),
-    seed_mean=result['metrics']['contract']['score'])))
+    seed_mean=result['metrics']['contract']['score'], cpus=cpus)))
 print('AHC grader ready:', result['metrics']['contract']['msg'])
 PY
