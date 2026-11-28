@@ -7,6 +7,7 @@ code, about 211 commits ahead of `agent/rq4-release`). Only committed work is me
 |---|---|---|---|
 | `worktree-train-faster` (base) | `da34d826` | everything up to "inference.cancel_inflight_on_commit" | |
 | `worktree-train-faster` (update) | `bda7941d` | the reviewed cancel_inflight_on_commit fixes `5881c7ed`, `619132da`, `45692fc4`, `bda7941d`, the only commits after `da34d826` (merge `3776d78e`, no conflicts) | |
+| `worktree-train-faster` (update) | `d131f55e` | grading_only (engine-less assigned-host grading farm) + math slot cap 80 (160 grading_only) (merge `9f39d71e`; one conflict in config.py `_validate_grading`: the new math cap replaces the 64 check between the AHC box check and the Kakeya cap, both kept) | |
 | `agent/ahc024-grader` | `91576928` | `6defc114` WIP checkpoint, `3a9aa2fe` probe grader + `feedback.ahc_extract_code`, `7aae2131` overlay ships the AHC grader files, `91576928` SMT-sibling refusal for 1-vCPU-per-case boxes | none (worktree clean) |
 | `agent/kakeya-grader` | `a786f6e6` | `306bf6aa` Kakeya-128 family (sandboxed runner, bounded JSON results, exact recheck, client env), `16e75070` 300 s budget, exit-class/wall-time metrics, offline probe grader (merge `2b506556`); `e80073d3` probe grader refuses duplicate input file names, `a786f6e6` probe summary counts valid programs below AlphaEvolve / the HorizonMath record (merge `22cfcac9`, no conflicts) | none (worktree clean at `a786f6e6`) |
 | discover `agent/newenvs` | `bc05f96` | see the submodule section | |
@@ -82,6 +83,11 @@ vLLM sampling backend, and the reviewed native-contract fingerprints (helpers no
   order-dependent: the test monkeypatches `httpx.AsyncClient` before `borrowing_phase` lazily imports tinker, which
   subclasses it. It passes when tinker is already imported (as in the full-suite run). Neither the test nor
   borrowing_phase.py changed.
+
+- after the grading_only merge (`9f39d71e`) + `tests/tpu_swarm/test_newenvs_farm_grading.py`: a grading_only farm
+  hosts Kakeya at one core per grade (156 = 180 - 24 service CPUs; slots_per_host 0 sizes it from the host pool,
+  memory-bound when GiB is short), the Kakeya cap 256 holds with grading_only, and AHC's 65-CPU box sits next to it.
+  Suites: farm-grading config + service, registry, graders, overlay imports, cue end to end: 203 passed, 7 skipped.
 
 ## Re-merge later commits
 
