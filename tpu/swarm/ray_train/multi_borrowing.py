@@ -502,6 +502,13 @@ class MultiRunBorrower:
             self.wake.set()
             return self.snapshot()
 
+    async def cancel_remote_work(self, reason):
+        """cancel_inflight_on_commit: every held farm cancels the work admitted under our lease. Returns
+        {farm url: cancelled count, or None when that farm could not be told}."""
+        members = self.held()
+        counts = await asyncio.gather(*(m.cancel_remote_work(reason) for m in members), return_exceptions=True)
+        return {m.url: (None if isinstance(c, BaseException) else c) for m, c in zip(members, counts)}
+
     async def end(self, phase=None):
         if phase is not None and phase != self.phase:
             return False

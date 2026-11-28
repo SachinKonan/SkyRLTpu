@@ -151,6 +151,16 @@ class GenerationJobs:
             entry['task'].cancel()
         return dict(request_id=request_id, state='cancelling' if entry['state'] not in FINAL else entry['state'])
 
+    def cancel_all(self, reason):
+        """Cancel every unfinished group, whoever submitted it (an adapter commit with cancel_inflight_on_commit)."""
+        count = 0
+        for entry in list(self.entries.values()):
+            if entry['state'] not in FINAL and entry['task'] is not None and not entry.get('cancel_reason'):
+                entry['cancel_reason'] = reason
+                entry['task'].cancel()
+                count += 1
+        return count
+
     def cancel_lease(self, lease_id, reason):
         """Cancel every unfinished group admitted under ``lease_id`` (lease released or lost)."""
         count = 0

@@ -686,6 +686,23 @@ class Borrower:
                     time.monotonic() + self.settings.external_pool_lease_seconds + self.settings.external_pool_rpc_timeout)
             self._event('released', service=lease.url, acknowledged=acknowledged)
 
+    async def cancel_remote_work(self, reason):
+        """Ask the leased farm to cancel every generation admitted under this lease (cancel_inflight_on_commit,
+        before a commit drains). Best effort: returns the farm's count, or None when it could not be told (the
+        drain then waits as before)."""
+        lease = self.lease
+        if lease is None or lease.lost.is_set():
+            return 0
+        try:
+            response = await self.http.post(lease.url + '/skyrl/v1/lease/cancel_work', headers=lease.headers,
+                                            json={'reason': reason}, timeout=self.settings.external_pool_rpc_timeout)
+            if response.status_code == 200:
+                return response.json().get('cancelled', 0)
+            self._event('remote_cancel_refused', service=lease.url, status=response.status_code)
+        except Exception as exc:
+            self._event('remote_cancel_failed', service=lease.url, reason=type(exc).__name__)
+        return None
+
     async def end(self, phase=None):
         async with self.lock:
             if phase is not None and self.phase != phase:

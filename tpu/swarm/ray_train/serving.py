@@ -338,6 +338,10 @@ class Ingress:
         self.acquire_requests = {}
         self.inflight = set()
         self.inflight_leases = {}
+        # Tracked generation tasks (a subset of inflight) and why a tracked task was cancelled, for the error the
+        # caller sees (cancel_inflight_on_commit / lease cancel_work).
+        self.generation_tasks = set()
+        self.cancel_reasons = {}
         from .generation_jobs import GenerationJobs
         # Acknowledged, polled generation (/skyrl/v1/generation/*); same admission as /v1/completions.
         self.generation_jobs = GenerationJobs()
@@ -408,19 +412,21 @@ class Ingress:
         if not allow_expired and (lease["releasing"] or time.monotonic() >= lease["deadline"]):
             raise HTTPException(409, "lease is expired or draining")
 
-    async def cancel_lease_work(self, lease, reason):
+    async def cancel_lease_work(self, lease, reason, *, grading=True):
         """Cancel in-flight generation admitted under ``lease`` (uploads finish).
 
         A lost trainer must not quarantine the farm: cancelling the tracked
         tasks disconnects the engines' HTTP requests so vLLM aborts the work,
         and the admission counters drain through the request's own ``finally``.
+        ``grading=False`` (the owner's lease/cancel_work before an adapter commit) leaves grading running.
         """
         self.generation_jobs.cancel_lease(lease['lease_id'], reason)
         tasks = [task for task, lease_id in list(self.inflight_leases.items())
                  if lease_id == lease['lease_id'] and not task.done()]
         for task in tasks:
+            self.cancel_reasons[task] = reason
             task.cancel()
-        if self.grading:
+        if grading and self.grading:
             await self.grading.cancel_all(reason)
         engines = 0
         for engine in self.engines:
@@ -435,6 +441,37 @@ class Ingress:
         emit(self.run / 'inference-events.jsonl', 'lease_inflight_cancelled', lease_id=lease['lease_id'],
              owner_run=lease['owner_run'], requests=len(tasks), engines=engines, reason=reason)
         return len(tasks)
+
+    async def cancel_generation_for_commit(self, reason):
+        """cancel_inflight_on_commit: before an adapter commit drains, cancel every in-flight generation on this
+        ingress (acknowledged groups and the shielded tasks behind them, which an HTTP disconnect deliberately does
+        not stop) and ask every held farm lease to cancel its work, so the drains below return in seconds. The
+        cancelled groups end as 'cancelled' (polled) or a 409 naming the reason (direct); their clients have
+        already abandoned them. Grading is not touched. Idempotent: a second call cancels only stragglers."""
+        groups = self.generation_jobs.cancel_all(reason)
+        tasks = [task for task in list(self.generation_tasks) if not task.done()]
+        for task in tasks:
+            self.cancel_reasons[task] = reason
+            task.cancel()
+        remote = None
+        cancel_remote = getattr(self.borrower, 'cancel_remote_work', None)
+        if cancel_remote is not None:
+            remote = await cancel_remote(reason)
+        engines = 0
+        if not self.borrower:
+            # A farm (local engines): disconnect the engines' requests so vLLM aborts them.
+            for engine in self.engines:
+                cancel = getattr(engine, 'cancel_inflight', None)
+                if cancel is None:
+                    continue
+                try:
+                    await cancel.remote()
+                    engines += 1
+                except Exception as exc:
+                    emit(self.run / 'inference-events.jsonl', 'engine_cancel_failed', reason=type(exc).__name__)
+        emit(self.run / 'inference-events.jsonl', 'commit_cancelled_generation', reason=reason, groups=groups,
+             requests=len(tasks), farms=remote, engines=engines)
+        return dict(groups=groups, requests=len(tasks), farms=remote, engines=engines)
 
     async def watch_orphaned_lease(self):
         orphan, started, cancelled = None, None, False
@@ -765,6 +802,22 @@ class Ingress:
             raise HTTPException(404, 'unknown or expired generation request')
         return view
 
+    @app.post('/skyrl/v1/lease/cancel_work')
+    async def lease_cancel_work(self, request: Request):
+        """The lease owner cancels all generation admitted under its lease (before it commits a new adapter, with
+        cancel_inflight_on_commit). Same path as a lost lease's cancel, without touching grading."""
+        lease_id = request.headers.get('x-lease-id')
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        reason = str((body or {}).get('reason') or 'cancelled by lease owner')[:200]
+        async with self.condition:
+            self.require_lease(lease_id, allow_expired=True)
+            lease = self.lease
+        cancelled = await self.cancel_lease_work(lease, reason, grading=False)
+        return dict(cancelled=cancelled, lease_id=lease_id, active=self.active)
+
     @app.post('/skyrl/v1/generation/cancel/{request_id}')
     async def generation_cancel(self, request: Request, request_id: str):
         identity = self.generation_identity(request)
@@ -1044,8 +1097,20 @@ class Ingress:
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         async with self.upload_lock:
+            commit_cancel = self.config.inference.cancel_inflight_on_commit
+            reason = f'adapter commit {version}'
+            if commit_cancel:
+                await self.cancel_generation_for_commit(reason)
             if self.borrower:
-                await self.borrower.end()
+                if commit_cancel:
+                    # end() closes remote admission and waits for the borrowed requests; a group admitted between
+                    # the cancel above and that close would hold it for a whole generation, so keep cancelling.
+                    ending = asyncio.ensure_future(self.borrower.end())
+                    while not (await asyncio.wait({ending}, timeout=2))[0]:
+                        await self.cancel_generation_for_commit(reason + ' (straggler)')
+                    await ending
+                else:
+                    await self.borrower.end()
             self.require_lease(request.headers.get("x-lease-id"))
             # Single-adapter clients historically omit the previous name.
             previous = previous_lora_name
@@ -1086,7 +1151,13 @@ class Ingress:
             async with self.condition:
                 self.require_lease(request.headers.get("x-lease-id"))
                 self.updating = True
-                await self.condition.wait_for(lambda: self.active == 0)
+                if not commit_cancel:
+                    await self.condition.wait_for(lambda: self.active == 0)
+            if commit_cancel:
+                # Admission is closed now (updating): cancel whatever was admitted since, then drain.
+                await self.cancel_generation_for_commit(reason + ' (drain)')
+                async with self.condition:
+                    await self.condition.wait_for(lambda: self.active == 0)
             started = time.monotonic()
 
             async def load(url):
@@ -1302,17 +1373,23 @@ class Ingress:
 
         # An HTTP disconnect must not make a still-running engine request
         # disappear from the drain count and allow a lease handoff underneath it.
-        return await self.track_operation(run(), lease_id=lease_id)
+        return await self.track_operation(run(), lease_id=lease_id, generation=method == 'generate')
 
-    async def track_operation(self, operation, lease_id=None):
+    async def track_operation(self, operation, lease_id=None, *, generation=False):
         task = asyncio.create_task(operation)
         self.inflight.add(task)
+        if generation:
+            self.generation_tasks.add(task)
         if lease_id is not None:
             self.inflight_leases[task] = lease_id
 
         def done(completed):
             self.inflight.discard(completed)
+            self.generation_tasks.discard(completed)
             self.inflight_leases.pop(completed, None)
+            if completed in self.cancel_reasons:
+                # The awaiting caller reads the reason first; drop it afterwards even if no caller is left.
+                asyncio.get_running_loop().call_later(5, self.cancel_reasons.pop, completed, None)
             if not completed.cancelled():
                 completed.exception()  # Retrieve errors even if the caller disconnected.
 
@@ -1320,9 +1397,10 @@ class Ingress:
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
+            reason = self.cancel_reasons.pop(task, None)
             if task.cancelled() and not asyncio.current_task().cancelling():
-                # The lease watchdog cancelled the work, not the caller.
-                raise HTTPException(409, 'lease expired; request cancelled') from None
+                # The lease watchdog (or an adapter commit / the lease owner) cancelled the work, not the caller.
+                raise HTTPException(409, f'{reason or "lease expired"}; request cancelled') from None
             raise
 
     @app.post("/v1/completions")

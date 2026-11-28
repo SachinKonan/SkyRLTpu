@@ -324,6 +324,11 @@ class Inference:
     # Farm side: cancel in-flight work this long after a lease expires so an
     # abruptly lost trainer does not quarantine the farm.
     farm_cancel_grace_seconds: int = 5
+    # Opt-in (MOMO-train): an adapter commit first cancels this ingress's in-flight generation and asks every held
+    # farm lease to cancel its work (POST /skyrl/v1/lease/cancel_work), so the commit's drain returns in seconds
+    # instead of after the slowest group. The client has already abandoned those groups. Farm side: an upload also
+    # cancels the farm's own in-flight generation before its drain. Absent from serialized profiles unless set.
+    cancel_inflight_on_commit: bool = False
 
 
 @dataclass(frozen=True)
@@ -903,6 +908,9 @@ class Config:
         # (seed_bootstrap.py) and engine_version (serving.py) do not change.
         if not raw.get("serve_trainer_only"):
             raw.pop("serve_trainer_only", None)
+        # Same rule for inference.cancel_inflight_on_commit (engine_version / contract hashes of existing runs).
+        if not raw["inference"].get("cancel_inflight_on_commit"):
+            raw["inference"].pop("cancel_inflight_on_commit", None)
         return raw
 
     def _validate_single_bucket(self):
@@ -1003,6 +1011,14 @@ class Config:
             raise ValueError('ray_cpu_capacity must be a nonnegative integer')
         if type(self.inference.external_pool_updates) is not bool:
             raise ValueError('external_pool_updates must be boolean')
+        if type(self.inference.cancel_inflight_on_commit) is not bool:
+            raise ValueError('cancel_inflight_on_commit must be boolean')
+        if (self.inference.cancel_inflight_on_commit and self.borrows_inference and not self.inference.remote_only
+                and self.inference.external_pool_target_leases <= 1):
+            # The single-lease Borrower fences (loses) its lease on a cancelled request; only the multi-farm
+            # borrower ('probe' policy) keeps its leases across a commit cancel.
+            raise ValueError('cancel_inflight_on_commit with borrowed inference needs the multi-farm borrower '
+                             '(remote_only or external_pool_target_leases > 1)')
         pool = self.inference.external_pool_urls
         if not isinstance(pool, dict):
             raise ValueError('external_pool_urls must map exact model IDs to URL lists')
