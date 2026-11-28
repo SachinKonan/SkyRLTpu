@@ -253,6 +253,9 @@ def load_records(paths):
     """[(key, record)] of every completion row; key = '<file name>:<line>'. Header lines are skipped
     (returned separately as {file name: settings})."""
     records, headers = [], {}
+    names = [Path(path).name for path in paths]
+    if len(set(names)) != len(names):
+        raise SystemExit(f'input file names must be distinct (rows are keyed by file name and line): {names}')
     for path in paths:
         path = Path(path)
         with path.open() as handle:

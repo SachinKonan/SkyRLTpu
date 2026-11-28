@@ -147,6 +147,14 @@ def test_load_records_skips_inkling_header(tmp_path):
     assert headers == {'inkling.jsonl': dict(renderer='tml_v0')}
 
 
+def test_load_records_refuses_duplicate_file_names(tmp_path):
+    for folder in ('a', 'b'):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / 'qwen.jsonl').write_text('{}\n')
+    with pytest.raises(SystemExit):
+        probe.load_records([tmp_path / 'a' / 'qwen.jsonl', tmp_path / 'b' / 'qwen.jsonl'])
+
+
 INK = 'thinkingmachines/Inkling-2-Mini:peft:65536:free'
 
 
