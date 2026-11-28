@@ -411,3 +411,30 @@ def test_commit_counts_one_visit_per_rollout(pool_sources):
     pool.commit([ParentResult(p['id'], kids)], writer_model='gemma', job_id='j1')
     assert pool.n[p['id']] == n0 + 32 and pool.T == T0 + 32
     assert [pool.n.get(a, 0) for a in anc] == [x + 32 for x in a0]
+
+
+def test_a_full_model_does_not_stall_the_others(pool_sources):
+    """qwen (1 slot, slow) is always preferred; once its slot and waiting spot are full the selector takes gemma
+    instead of pausing every model until a qwen job ends."""
+    events = []
+
+    class Timed(FakeExpander):
+        def __init__(self, model, delay, *a, **k):
+            super().__init__(*a, **k)
+            self.model, self.delay = model, delay
+
+        async def expand(self, adapter, parents, children):
+            events.append(('start', self.model))
+            await asyncio.sleep(self.delay)
+            return await super().expand(adapter, parents, children)
+
+    runner, checks, ref = build(pool_sources, 12 * 256, max_out=8)
+    runner.exp = {'gemma': Timed('gemma', 0.005, ref, {'gemma': 0.5, 'qwen': 0.5}, checks, seed=0),
+                  'qwen': Timed('qwen', 0.3, ref, {'gemma': 0.5, 'qwen': 0.5}, checks, seed=1)}
+    runner.slots = {'gemma': 1, 'qwen': 1}
+    runner.sel.choose_model = lambda writers, allowed_models=None: 'qwen' if 'qwen' in allowed_models else 'gemma'
+    asyncio.run(runner.run())
+    gem = [e for e in events if e[1] == 'gemma']
+    assert runner.completed_programs == 12 * 256
+    assert len(gem) >= 8, 'gemma must keep working while qwen is full'
+    assert all(q.qsize() == 0 for q in runner.queues.values())

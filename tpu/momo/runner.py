@@ -4,8 +4,9 @@ dispatch (whenever outstanding work < max_outstanding and budget is left):
     parents = pool.select(k)            # PUCT (sampler score) + per-state job cap + lineage blocking, at dispatch
     adapter = selector(parent writers)  # Thompson over the model x writer table, then the model's next adapter
     reserve parents; charge budget (len(parents) x children programs); put the job on adapter.model's queue
-    dispatch pauses while any model has max_waiting_per_model jobs waiting (default 1): parents and model are
-    chosen when work can start, so reserved parents and the table's counts stay fresh
+    a model with max_waiting_per_model jobs already waiting (default 1) is skipped by the selector until one of
+    its slots frees (the others keep dispatching; dispatch pauses only when no model can take a job): parents and
+    model are chosen when work can start, so reserved parents and the table's counts stay fresh
 worker (one per slot of each model):
     wait out the model's failure backoff, then
     job -> expander[model].expand(adapter, parents, children) within job_timeout -> graded children
@@ -124,7 +125,7 @@ class RunConfig:
     eps: float = 0.0                     # win margin on the VALUE scale: the re-grade noise floor (Erdos 1e-9;
                                          # circuit 4e-3 cost ~ 1e-3 in value = 1/(1+cost) at cost ~1)
     max_outstanding: int = 16            # queued + running jobs; keep ~ total slots so parents stay fresh
-    max_waiting_per_model: int = 1       # dispatch pauses while a model has this many jobs waiting (0 = no limit)
+    max_waiting_per_model: int = 1       # a model with this many jobs waiting is skipped by the selector (0 = no limit)
     max_failures: int = 50               # failed jobs (refunded) before the run aborts
     checkpoint_every: int = 4
     checkpoint_path: str | None = None
@@ -216,10 +217,7 @@ class MomoRunner:
         k = min(self.cfg.parents_per_job, rem // self.cfg.children)
         if k <= 0:
             return False
-        healthy = self._healthy()
-        # An updating model holds its queued jobs; it keeps being selectable until it has a full slate of them
-        # (its slots, started right after the publish), then the other models take the picks until it publishes.
-        healthy -= {m for m in self.updating if self.queues[m].qsize() >= self.slots.get(m, 1)}
+        healthy = self._open_models()
         if not healthy:
             return False
         parents = self.pool.select(k)
@@ -239,11 +237,20 @@ class MomoRunner:
         self.queues[adapter.model].put_nowait(job)
         return True
 
+    def _queue_cap(self, model: str) -> int:
+        """Jobs a model may hold waiting: max_waiting_per_model (0 = no limit); while it updates, its slots (the
+        held jobs that start right after the publish)."""
+        if model in self.updating:
+            return self.slots.get(model, 1)
+        return self.cfg.max_waiting_per_model or 1 << 30
+
+    def _open_models(self) -> set[str]:
+        """Models a new job may go to: healthy and below their waiting cap. A model whose slots and waiting cap are
+        full only stops ITS OWN dispatch: the selector chooses among the others (it used to pause every model)."""
+        return {m for m in self._healthy() if self.queues[m].qsize() < self._queue_cap(m)}
+
     def _room(self) -> bool:
-        lim = self.cfg.max_waiting_per_model
-        healthy = self._healthy()
-        return not lim or all(q.qsize() < lim for m, q in self.queues.items()
-                              if m in healthy and m not in self.updating)
+        return bool(self._open_models())
 
     async def _dispatcher(self):
         while True:
