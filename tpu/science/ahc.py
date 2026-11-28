@@ -612,6 +612,11 @@ def evaluate(source, *, toolchain, work, value=None, suite_name='search', cpus=N
     coordinator, slot_cores = cores[0], cores[1:value['slots'] + 1]
     smt_shared = any(len(siblings) > 1 for _, siblings in cores) or any(
         _siblings(c) - set(cpus) for c, _ in slot_cores)
+    if smt_shared and value['threads_per_core'] == 1:
+        # One vCPU per case on an SMT host shares each case's core with whatever its sibling runs, which
+        # changes how much search fits in 2 s. The contract is for SMT-free hosts (v6e EPYC 9B14).
+        raise AHCInfrastructureError('AHC grading with threads_per_core=1 needs SMT-free cores; this box shares '
+                                     'hyperthread siblings (grade on v6e, not v5p)')
     os.sched_setaffinity(0, coordinator[1])
     tool = toolchain / 'problems' / problem
     info = manifest()['problems'][problem]

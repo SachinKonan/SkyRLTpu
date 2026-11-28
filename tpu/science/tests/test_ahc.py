@@ -207,6 +207,17 @@ def test_probe_grader_reads_every_row_schema():
     assert probe.judge_class(dict(status='verify_failed')) == 'WA'
 
 
+def test_one_vcpu_slots_refuse_smt_hosts(monkeypatch, tmp_path):
+    """threads_per_core=1 boxes on a host with hyperthread siblings are an infra error, never a grade."""
+    monkeypatch.setattr(ahc, 'physical_cores', lambda cpus: [(c, {c, c + 100}) for c in cpus])
+    monkeypatch.setattr(ahc, '_siblings', lambda c: {c, c + 100})
+    with pytest.raises(res.AHCInfrastructureError, match='SMT-free'):
+        ahc.evaluate(COPY_SOURCE, toolchain=tmp_path, work=tmp_path / 'w', value=res.contract(slots=2), cpus=[0, 1, 2])
+
+
+COPY_SOURCE = (PROMPTS / 'ahc024_seed_copy.cpp').read_text()
+
+
 # ------------------------------------------------------------------ sandbox (pinned toolchain)
 @pytest.fixture(scope='module')
 def built(tmp_path_factory):
