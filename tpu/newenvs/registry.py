@@ -1,4 +1,4 @@
-"""One place for every per-problem and per-model setting of MOMO's new environments (Kakeya-128, AHC024).
+"""One place for every per-problem and per-model setting of MOMO's new environments (Kakeya-128, AHC024, Jane Street).
 
 Every consumer (probe sampler, on-prem RL clients/trainer profiles, the Inkling client, graders, reports) reads its
 settings from here instead of copying constants, so a setting such as the forced-close answer cue cannot drift
@@ -28,6 +28,12 @@ DEFAULT_ANSWER_CUE = "Here is the final complete program:\n\n```python\n"
 CPP_ANSWER_CUE = "Here is the final complete program:\n\n```cpp\n"
 
 ROOT = Path(__file__).resolve().parents[2]
+# The .py modules of build.GRADING_BUNDLE_FILES: the slim farm grading package (grader_sha256 9bcc360b... at 4700267c).
+SLIM_GRADER_FILES = ("__init__.py", "ahc.py", "ahc_ray.py", "ahc_resources.py", "cgroup_limits.py", "core_pool.py",
+                     "cpu_class.py", "cpu_slots.py", "farm_resources.py", "grading_dedup.py", "grading_transport.py",
+                     "isolation.py", "kakeya_grade.py", "kakeya_runner.py", "kakeya_verify.py", "math_grade.py",
+                     "math_runner.py", "placement_resources.py", "placement_runtime.py", "rewards.py",
+                     "routing_resources.py", "unit.py", "worker.py")
 EXPORT = Path(__file__).with_name("registry.json")
 
 
@@ -89,6 +95,26 @@ PROBLEMS = {
             "5,500 tokens); a longer program is rejected and scores nothing, so keep it compact and do not let it "
             "grow from one version to the next."),
         prompt_sha256="464feaf6bca33804aeab803aca59104477229697fa77552b3bdf6a0670fb7d2e",   # = the probe's
+    ),
+    # Jane Street online-update rule: graded on TPU grading-only farms (one persistent worker per chip; every window,
+    # checkpoint, cap and chip layout in tpu/science/janestreet/settings.py). 8 groups x 32 per step (user).
+    "janestreet": Problem(
+        name="janestreet", title="Jane Street daily online-update rule for a frozen GRU ensemble",
+        ttd_env="janestreet_online_update", ttd_problem_type="", grader_family="janestreet", language="python",
+        prompt_source="tpu/science/janestreet/env.py (TEMPLATE / render_prompt; parent = farm-graded Evgenia rule)",
+        extraction="ttt_discover answer_only_code (last ```python block after the family's answer boundary)",
+        answer_cue=DEFAULT_ANSWER_CUE, code_char_cap=8000, budget_s=1200, grade_time_cap_s=1800,
+        num_cpus_per_task=1,
+        env={"GROUPS_PER_BATCH": "8", "TTD_EVAL_BACKEND": "farm", "JANESTREET_WINDOW": "search",
+             # The JS farms ship the slim grading package (build.GRADING_BUNDLE_FILES): every JS client, on-prem
+             # or Inkling, hashes the same modules so its grader_sha256 matches theirs (= the slim Kakeya hash).
+             "SKYRL_GRADER_HASH_FILES": ",".join(SLIM_GRADER_FILES)},
+        inkling_extra_rule=(
+            "Answer length: your final program must be at most 8,000 characters (about 200 lines, roughly 3,200 "
+            "tokens); a longer program is rejected and scores nothing, so keep it compact and do not let it grow "
+            "from one version to the next."),
+        # The step-0 prompt embeds the farm-graded seed feedback (the calibration is pending): no offline sha yet.
+        prompt_sha256="",
     ),
 }
 
@@ -190,6 +216,9 @@ MODELS = {
 PHASES = {
     "phase1": dict(models=("inkling", "gemma", "qwen", "muse"), seeds=(1, 2, 3), problems=("kakeya", "ahc024"),
                    stop_step=12),
+    # Jane Street joins MOMO phase 1 on its own TPU grading farms (same models, seeds and step-12 stop).
+    "phase1js": dict(models=("inkling", "gemma", "qwen", "muse"), seeds=(1, 2, 3), problems=("janestreet",),
+                     stop_step=12),
 }
 
 
@@ -237,6 +266,11 @@ def kakeya_grading() -> dict:
     return dict(families={"kakeya": {"slots_per_host": KAKEYA_SLOTS}}, service_cpus=KAKEYA_SERVICE_CPUS)
 
 
+def janestreet_farm_family() -> dict:
+    """The Jane Street family every JS grading-only farm declares: one slot per TPU chip (4 per host)."""
+    return {"janestreet": {"slots_per_host": 4}}
+
+
 def ahc_farm_family() -> dict:
     """The AHC family every AHC farm declares (one 32-wide box per host)."""
     return {"ahc": {"slots_per_host": 1, "cpus": AHC_BOX["cpus"], "memory_gib": AHC_BOX["memory_gib"]}}
@@ -253,6 +287,9 @@ def profile_fields(problem: str, model: str) -> dict:
         return {}
     if p.grader_family == "kakeya":
         grading = dict(kakeya_grading(), farm_transport=False, farm_only=False)
+    elif p.grader_family == "janestreet":
+        # TPU grading only on the JS farms; the trainer host holds no worker.
+        grading = dict(families=janestreet_farm_family(), farm_transport=True, farm_only=True)
     else:
         # The family only routes grades (farm_only: no local slots, no box on the trainer host).
         grading = dict(families=ahc_farm_family(), farm_transport=True, farm_only=True)
@@ -311,7 +348,8 @@ def export() -> dict:
         problems={k: dict(asdict(v), sets_cue=v.sets_cue) for k, v in PROBLEMS.items()},
         models={k: asdict(v) for k, v in MODELS.items()},
         client_env={f"{p}/{m}": client_env(p, m) for p in PROBLEMS for m in MODELS},
-        grading=dict(kakeya=kakeya_grading(), ahc_farm_family=ahc_farm_family()),
+        grading=dict(kakeya=kakeya_grading(), ahc_farm_family=ahc_farm_family(),
+                     janestreet_farm_family=janestreet_farm_family()),
         phases={k: dict(v, runs=run_list(k)) for k, v in PHASES.items()},
     )
 

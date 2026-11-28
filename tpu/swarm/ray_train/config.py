@@ -74,7 +74,7 @@ class Cache:
     sync_seconds: int = 60
 
 
-GRADING_FAMILIES = ('math', 'routing', 'placement', 'ahc', 'kakeya')
+GRADING_FAMILIES = ('math', 'routing', 'placement', 'ahc', 'kakeya', 'janestreet')
 # Older profiles and bundles call the math sandbox family 'ac2'.
 FAMILY_ALIASES = {'ac2': 'math'}
 # Default AHC box (tpu/science/ahc_resources.py): 64 one-core case slots plus a coordinator core.
@@ -86,7 +86,7 @@ AHC_BOX = dict(program_cpus=AHC_SLOTS + 1, program_memory_gib=AHC_SLOTS + 4)
 SANDBOX_ENVS = ('ac_inequalities', 'erdos_min_overlap')
 # Construction tasks with their own grading family (sandboxed runner, bounded JSON results): TTD_ENV -> family.
 # Kept apart from SANDBOX_ENVS so the math family and its grader stay exactly as live Erdős runs use them.
-CONSTRUCTION_ENVS = {'kakeya_thin_triangles': 'kakeya'}
+CONSTRUCTION_ENVS = {'kakeya_thin_triangles': 'kakeya', 'janestreet_online_update': 'janestreet'}
 # Math programs reserve 4 GiB in the core pool but are killed only above 8 GiB.
 # The legacy grader enforced no memory limit at all (its Ray 1 GiB was only
 # bookkeeping), so the headroom preserves that unbounded behaviour for the rare
@@ -99,6 +99,9 @@ KAKEYA_CPUS, KAKEYA_RESERVED_GIB, KAKEYA_KILL_GIB = 1, 2, 4
 # Families whose grade takes whole physical cores with the hyperthread siblings idle (tpu.science.core_pool physical
 # admission): host-sized slots count physical cores, not hyperthreads.
 PHYSICAL_CORE_FAMILIES = ('kakeya', 'ahc')
+# Jane Street grades on TPU chips, not host cores: one slot per chip (tpu.science.janestreet: a persistent worker per
+# chip, supervised by the farm bootstrap). The Ray task only relays the source to the chip's worker socket.
+JANESTREET_SLOTS, JANESTREET_CPUS, JANESTREET_GIB = 4, 1, 1
 
 
 @dataclass(frozen=True)
@@ -615,6 +618,7 @@ class Config:
             'ahc': dict(slots_per_host=1, cpus=AHC_BOX['program_cpus'], memory_gib=AHC_BOX['program_memory_gib']),
             'kakeya': dict(slots_per_host=16, cpus=KAKEYA_CPUS, memory_gib=KAKEYA_RESERVED_GIB,
                            memory_max_gib=KAKEYA_KILL_GIB),
+            'janestreet': dict(slots_per_host=JANESTREET_SLOTS, cpus=JANESTREET_CPUS, memory_gib=JANESTREET_GIB),
         }
         declared = self.grading.families or {}
         if not declared and self.default_sandbox_grading:
@@ -686,6 +690,11 @@ class Config:
         if 'math' in families and not (families['math']['slots_per_host'] <= (160 if self.grading_only else 80)
                                        and families['math']['cpus'] <= 8 and families['math']['memory_max_gib'] <= 64):
             raise ValueError('math grading: at most 80 slots (160 grading_only), 8 CPUs and 64 GiB per host')
+        if 'janestreet' in families:
+            spec = families['janestreet']
+            if self.inference_only and not (self.grading_only and spec['slots_per_host'] == JANESTREET_SLOTS):
+                # Every chip runs a grading worker (tpu.science.janestreet.settings.CHIP_WINDOWS): no engines.
+                raise ValueError(f'janestreet grading: a grading_only farm with one slot per chip ({JANESTREET_SLOTS})')
         if 'kakeya' in families and not (families['kakeya']['slots_per_host'] <= 256 and families['kakeya']['cpus'] <= 4
                                          and families['kakeya']['memory_max_gib'] <= 16):
             raise ValueError('kakeya grading: at most 256 slots, 4 CPUs and 16 GiB per host')

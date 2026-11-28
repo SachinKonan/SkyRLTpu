@@ -186,9 +186,10 @@ class GradingService:
             families[name] = dict(spec, total=self.slots_total(name), running=self.running(name),
                                   queued=sum(1 for e in self.entries.values() if e.state == 'queued' and e.task == name),
                                   open_limit=int(self.slots_total(name) * OPEN_QUEUE_FACTOR))
+        extra = dict(janestreet_sha256=self.janestreet_sha256()) if 'janestreet' in self.families else {}
         return dict(ready=self.ready and not self.draining, draining=self.draining, hosts=len(self.ips), families=families,
                     lease_id=lease['lease_id'] if lease else None, readiness=self.readiness,
-                    open=True, grader_sha256=self.grader_sha256, **self.metadata)
+                    open=True, grader_sha256=self.grader_sha256, **extra, **self.metadata)
 
     def snapshot(self):
         return dict(ready=self.ready, draining=self.draining, families=sorted(self.families), queue_depth=self.running(),
@@ -228,6 +229,8 @@ class GradingService:
                         systemd=bool(self.settings.local_systemd))
         if task == 'kakeya':
             return self.validate_kakeya(spec, limit)
+        if task == 'janestreet':
+            return self.validate_janestreet(spec)
         source = spec.get('source')
         if not isinstance(source, str) or not source or len(source.encode()) > MAX_PROGRAM_BYTES:
             raise ValueError('source must be a nonempty string of at most 1 MiB')
@@ -297,6 +300,23 @@ class GradingService:
                     stdout_limit_bytes=min(limit, int(spec.get('stdout_limit_bytes') or limit)),
                     systemd=bool(self.settings.local_systemd))
 
+    def validate_janestreet(self, spec):
+        from tpu.science.janestreet import settings as js
+        source = spec.get('source')
+        if not isinstance(source, str) or not source or len(source.encode()) > MAX_PROGRAM_BYTES:
+            raise ValueError('source must be a nonempty string of at most 1 MiB')
+        window = spec.get('window', 'search')
+        if window not in set(js.CHIP_WINDOWS):
+            raise ValueError(f'window must be one this farm serves: {sorted(set(js.CHIP_WINDOWS))}')
+        admission = spec.get('admission_timeout_s', 1800)
+        if type(admission) is not int or admission < 1:
+            raise ValueError('admission_timeout_s must be a positive integer')
+        label = spec.get('label', '')
+        if not isinstance(label, str) or len(label) > 200:
+            raise ValueError('label must be a short string')
+        return dict(source=source, window=window, admission_timeout_s=admission, label=label,
+                    family_sha256=spec.get('family_sha256'))
+
     # -- dispatch (monkeypatchable seam) ---------------------------------
     def dispatch(self, task, spec):
         """Return a Ray ObjectRef (or any awaitable) for one candidate."""
@@ -320,6 +340,11 @@ class GradingService:
             return grade_kakeya.options(num_cpus=family['cpus'] * RAY_CPUS_PER_CORE, memory=family['memory_gib'] * 1024 ** 3,
                                         resources={'grading_kakeya': 1}, scheduling_strategy='SPREAD'
                                         ).remote(spec, self.families, root)
+        if task == 'janestreet':
+            # One token per TPU chip; the task itself only talks to the chip's persistent worker socket.
+            from tpu.science.janestreet.grade import grade_janestreet
+            return grade_janestreet.options(resources={'grading_janestreet': 1}, scheduling_strategy='SPREAD'
+                                            ).remote(spec, self.families, root)
         if task == 'routing':
             from tpu.science.ray_cpu import grade
             family = self.families['routing']
@@ -369,6 +394,14 @@ class GradingService:
         if wanted is not None and wanted != self.grader_sha256:
             return 409, dict(detail=f'grader version mismatch: request {str(wanted)[:16]}, farm {self.grader_sha256[:16]}',
                              grader_sha256=self.grader_sha256)
+        if task == 'janestreet':
+            # The family's own code hash (vendored evaluator, windows, chip layout): tpu/science/janestreet is outside
+            # grader_sha256's top-level glob, so the Kakeya/AHC hashes do not move with it.
+            own = self.janestreet_sha256()
+            if spec.get('family_sha256') != own:
+                return 409, dict(detail=f"grader version mismatch (janestreet family): request "
+                                        f"{str(spec.get('family_sha256'))[:16]}, farm {own[:16]}",
+                                 grader_sha256=self.grader_sha256, family_sha256=own)
         existing = self.entries.get(request_id)
         if existing is not None:
             if not self.owns(existing, lease):
@@ -397,6 +430,12 @@ class GradingService:
                     open=entry.lease_id is None)
         self._pump(task)
         return 202, entry.view()
+
+    def janestreet_sha256(self):
+        if getattr(self, '_janestreet_sha256', None) is None:
+            from tpu.science.janestreet.settings import family_sha256
+            self._janestreet_sha256 = family_sha256()
+        return self._janestreet_sha256
 
     def cpu_budget(self, task):
         """CPUs ``task`` may hold dispatched: an equal share of the grading CPUs among families with work,
@@ -682,6 +721,26 @@ class GradingService:
                         result = await self.awaitable(ref)
                         problem = check_reference(result)
                         self.readiness[f'{name}@{ip}'] = 'ok' if problem is None else f'reference mismatch: {problem}'
+                    elif name == 'janestreet':
+                        # Evgenia's rule on EVERY chip (one grade per token, so each takes a different chip): the
+                        # worker, its window's resident days, models and calibration must reproduce r2_base there.
+                        from tpu.science.janestreet import settings as js
+                        from tpu.science.janestreet.grade import grade_janestreet, reference_program, check_reference
+                        refs = [grade_janestreet.options(resources={'grading_janestreet': 1}, scheduling_strategy=strategy)
+                                .remote(dict(source=reference_program(), window=window, admission_timeout_s=5400,
+                                             label='readiness', request_id=f'readiness-{ip}-{i}',
+                                             family_sha256=self.janestreet_sha256()), self.families, self.worker_root)
+                                for i, window in enumerate(js.CHIP_WINDOWS)]
+                        problems = []
+                        for i, ref in enumerate(refs):
+                            try:
+                                result = await self.awaitable(ref)
+                                problem = check_reference(result)
+                            except Exception as exc:
+                                problem = f'{type(exc).__name__}: {str(exc)[:200]}'
+                            if problem:
+                                problems.append(f'grade {i}: {problem}')
+                        self.readiness[f'{name}@{ip}'] = 'ok' if not problems else '; '.join(problems)[:600]
                     elif name == 'placement':
                         from tpu.science.placement_runtime import validate_runtime, REFERENCE_SOURCE, check_reference
                         from tpu.science.placement_resources import contract, ray_options

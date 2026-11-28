@@ -25,6 +25,12 @@ GRADING_BUNDLE_FILES = ("__init__.py", "math_grade.py", "math_runner.py", "farm_
                         "cpu_class.py")
 
 
+def janestreet_files(repo):
+    folder = Path(repo) / "tpu/science/janestreet"
+    return sorted(p for p in folder.rglob("*") if p.is_file() and "__pycache__" not in p.parts
+                  and p.suffix in (".py", ".sh"))
+
+
 def runtime_start(config, source):
     """Pinned extraction and bootstrap shared by managed and direct hosts."""
     worker_root = 'export SCIENCE_WORKER_ROOT="$code"\n' if config.grading_families else ''
@@ -91,6 +97,11 @@ def build(profile, output, *, _executor_only=False, direct=False):
             for name in GRADING_BUNDLE_FILES:
                 path = repo / "tpu/science" / name
                 if path.is_file():
+                    bundle.add(path, arcname=str(path.relative_to(repo)), recursive=False)
+            if "janestreet" in config.grading_families:
+                # The TPU family's Ray task, per-chip supervisor, settings and vendored evaluator. A subpackage, so
+                # grader_sha256 (top-level tpu/science/*.py) and every other family's hash stay as they were.
+                for path in janestreet_files(repo):
                     bundle.add(path, arcname=str(path.relative_to(repo)), recursive=False)
         if config.placement_ranks:
             # Bootstrap/configuration must know chip resources before the

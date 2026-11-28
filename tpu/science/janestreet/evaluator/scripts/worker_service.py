@@ -1,0 +1,154 @@
+"""A persistent per-chip grading worker.
+
+One of these owns one TPU chip for the life of a search. It pays the day load
+(~5 s) and the tool precompile (~58 s) once, then grades candidates back to back,
+which is the difference between ~2 chip-min per candidate and ~3 chip-min.
+
+Protocol: newline-delimited JSON over a Unix socket, one request per connection or
+many on the same connection, served strictly one at a time because the chip is one.
+
+  request   {"request_id": "...", "source": "<candidate python>", "label": "..."}
+  response  {"request_id": ..., "status": "ok"|..., "reward": 0.63, "weighted_r2": ...,
+             "feedback": "=== Evaluator feedback ===...", "record": {...}}
+
+A `{"op": "ping"}` request answers {"status": "ready", ...} without touching the
+chip, and `{"op": "shutdown"}` stops the service.
+"""
+from __future__ import annotations
+import argparse, json, os, socket, sys, time, traceback
+from pathlib import Path
+
+import numpy as np
+import jax
+
+jax.config.update("jax_default_matmul_precision", "highest")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from jsonline import feedback as fb
+from jsonline.evaluator import DayStore
+from jsonline.run import run_window, reward_from
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from grade import build_workers
+
+SOURCE_CHARACTER_CAP = 8000
+
+
+def serve_one(request, state):
+    source = request.get('source') or ''
+    if len(source) > state['source_cap']:
+        record = {'status': 'invalid_output', 'days': 0,
+                  'failure': {'status': 'invalid_output',
+                              'message': f'source is {len(source)} characters; '
+                                         f'cap is {state["source_cap"]:,}',
+                              'where': 'answer', 'hint': 'shorten the rule'}}
+        return {'status': 'invalid_output', 'reward': 0.,
+                'feedback': fb.render(record, state['calibration']), 'record': record}
+    t0 = time.time()
+    record = run_window(state['store'], state['workers'], source=source,
+                        secret=state['secret'], pass_cap=state['pass_cap'],
+                        wall_limit_s=state['wall_limit_s'])
+    record['grade_wall_s'] = time.time() - t0
+    record['label'] = request.get('label', '')
+    reward = 0.
+    if record['status'] == 'ok' and state['calibration']:
+        reward, u = reward_from(record['weighted_r2'],
+                                state['calibration']['r2_noadapt'],
+                                state['calibration']['r2_base'])
+        record['reward'] = reward; record['u'] = u
+    return {'status': record['status'], 'reward': reward,
+            'weighted_r2': record.get('weighted_r2'),
+            'feedback': fb.render(record, state['calibration'],
+                                  pass_cap=state['pass_cap']),
+            'record': record}
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--data', type=Path, required=True)
+    p.add_argument('--normalization', type=Path, required=True)
+    p.add_argument('--ckpt', type=Path, required=True)
+    p.add_argument('--pattern', default='{arch}-seed{seed}-fold1')
+    p.add_argument('--checkpoint', default='fitted.npz')
+    p.add_argument('--first', type=int, default=1499)
+    p.add_argument('--last', type=int, default=1598)
+    p.add_argument('--capacity', type=int, default=64)
+    p.add_argument('--stream-days', action='store_true',
+                   help='keep days in host RAM and stage one at a time, so the '
+                        'window length does not compete with the backward pass for HBM')
+    p.add_argument('--secret', type=int, default=0)
+    p.add_argument('--pass-cap', type=float, default=4.0)
+    p.add_argument('--wall-limit-s', type=float, default=None)
+    p.add_argument('--source-cap', type=int, default=SOURCE_CHARACTER_CAP)
+    p.add_argument('--calibration', type=Path)
+    p.add_argument('--socket', required=True)
+    p.add_argument('--record-dir', type=Path)
+    args = p.parse_args()
+
+    started = time.time()
+    stats = np.load(args.normalization)
+    store = DayStore(args.data, stats, args.first, args.last, args.capacity,
+                     resident=not args.stream_days)
+    workers, loaded = build_workers(args.ckpt, args.pattern, args.capacity,
+                                    args.secret, args.pass_cap, args.checkpoint)
+    compile_s = sum(w.precompile(store.arrays(args.first)) for w in workers.values())
+    state = {'store': store, 'workers': workers, 'secret': args.secret,
+             'pass_cap': args.pass_cap, 'wall_limit_s': args.wall_limit_s,
+             'source_cap': args.source_cap,
+             'calibration': json.loads(args.calibration.read_text())
+             if args.calibration else None}
+
+    path = args.socket
+    if os.path.exists(path):
+        os.unlink(path)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(path)
+    os.chmod(path, 0o660)
+    listener.listen(16)
+    ready = {'event': 'ready', 'socket': path, 'startup_s': time.time() - started,
+             'precompile_s': compile_s, 'resident_day_bytes': store.nbytes(), 'days_resident': store.resident,
+             'first': args.first, 'last': args.last,
+             'checkpoint': args.checkpoint, 'checkpoints': loaded,
+             'device_kind': jax.devices()[0].device_kind,
+             'jax_version': jax.__version__,
+             'calibrated': state['calibration'] is not None}
+    print('READY ' + json.dumps(ready), flush=True)
+
+    graded = 0
+    while True:
+        connection, _ = listener.accept()
+        with connection, connection.makefile('rwb', buffering=0) as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                try:
+                    request = json.loads(line)
+                except Exception as exc:
+                    stream.write((json.dumps({'status': 'bad_request',
+                                              'message': str(exc)}) + '\n').encode())
+                    continue
+                op = request.get('op')
+                if op == 'shutdown':
+                    stream.write((json.dumps({'status': 'stopping',
+                                              'graded': graded}) + '\n').encode())
+                    listener.close(); os.unlink(path); return
+                if op == 'ping':
+                    stream.write((json.dumps({'status': 'ready', 'graded': graded,
+                                              **ready}) + '\n').encode())
+                    continue
+                try:
+                    response = serve_one(request, state)
+                except Exception:
+                    response = {'status': 'evaluator_error', 'reward': 0.,
+                                'traceback': traceback.format_exc()[-3000:]}
+                graded += 1
+                response['request_id'] = request.get('request_id')
+                response['graded'] = graded
+                if args.record_dir:
+                    args.record_dir.mkdir(parents=True, exist_ok=True)
+                    name = str(request.get('request_id') or graded).replace('/', '_')
+                    (args.record_dir / f'{name}.json').write_text(
+                        json.dumps(response.get('record', {}), indent=2) + '\n')
+                stream.write((json.dumps(response) + '\n').encode())
+
+
+if __name__ == '__main__':
+    main()

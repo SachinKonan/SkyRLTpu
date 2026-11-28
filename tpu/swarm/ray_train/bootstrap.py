@@ -50,6 +50,12 @@ def workload_resources(config, rank):
     return {"TPU": config.chips_per_host}
 
 
+def janestreet_host(config, rank):
+    """Whether this host runs the Jane Street per-chip grading workers: a grading-only farm declaring the family."""
+    return bool(config.inference_only and config.grading_only and "janestreet" in config.grading_families
+                and rank not in config.idle_ranks)
+
+
 def check_worker_ids(config, environ=os.environ):
     """The fixed train/idle ranks are TPU worker IDs: refuse a job whose ranks are anything else."""
     if config.idle_ranks and environ.get("SKYPILOT_TPU_WORKER_IDS") != ",".join(map(str, range(config.hosts))):
@@ -337,6 +343,7 @@ def main():
     signal.signal(signal.SIGTERM, signal_stop)
     signal.signal(signal.SIGINT, signal_stop)
     driver = None
+    janestreet = None
     code = 1
     from .checkpoint_retention import acquire_run_lease
     run_lease = acquire_run_lease(config, root)
@@ -412,6 +419,11 @@ def main():
         signal.signal(signal.SIGTERM, signal_stop)
         signal.signal(signal.SIGINT, signal_stop)
         emit(log, "ray_node_ready", rank=rank, address=f"{ips[0]}:{p.ray}")
+        if janestreet_host(config, rank):
+            # One persistent grading worker per TPU chip (tpu.science.janestreet.supervise), owned by this unit.
+            janestreet = Process([sys.executable, "-m", "tpu.science.janestreet.supervise"],
+                                 run / f"janestreet-supervisor-{rank}.log", term_grace=30)
+            emit(log, "janestreet_supervisor_started", rank=rank)
         if rank == 0:
             profile = args.config
             if host_sized or moved != (None, None):
@@ -451,6 +463,8 @@ def main():
             code = 143
     finally:
         try:
+            if janestreet:
+                janestreet.stop()
             if driver:
                 driver.stop()
         finally:

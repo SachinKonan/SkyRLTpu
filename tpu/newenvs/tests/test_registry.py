@@ -47,7 +47,7 @@ def test_onprem_and_inkling_budgets_differ_as_specified():
         assert ink["LEARNING_RATE"] == "5.4e-5" and ink["LORA_RANK"] == "32"
         assert ink["TTD_REJECT_TRUNCATED"] == "0"
         assert ink["TTD_ADV_ESTIMATOR"] == "piecewise_valid_entropic_centered"
-        assert "12,000 characters" in ink["TTD_PROMPT_EXTRA_RULE"]
+        assert f"{R.PROBLEMS[problem].code_char_cap:,} characters" in ink["TTD_PROMPT_EXTRA_RULE"]
         assert R.profile_fields(problem, "inkling") == {}
     assert "C++" in R.client_env("ahc024", "inkling")["TTD_PROMPT_EXTRA_RULE"]
     assert "C++" not in R.client_env("kakeya", "inkling")["TTD_PROMPT_EXTRA_RULE"]
@@ -57,7 +57,8 @@ def test_onprem_and_inkling_budgets_differ_as_specified():
 def test_campaign_shape(problem):
     for model in ALL_MODELS:
         env = R.client_env(problem, model)
-        assert (env["GROUPS_PER_BATCH"], env["GROUP_SIZE"], env["NUM_EPOCHS"]) == ("16", "32", "25")
+        groups = "8" if problem == "janestreet" else "16"     # Jane Street: 8 x 32 per step (user)
+        assert (env["GROUPS_PER_BATCH"], env["GROUP_SIZE"], env["NUM_EPOCHS"]) == (groups, "32", "25")
         assert env["TTD_LOSS_FN"] == "importance_sampling" and env["TTD_ANSWER_ONLY_CODE"] == "1"
         assert env["TTD_ANSWER_MODEL_FAMILY"] == R.MODELS[model].answer_family
 
@@ -81,8 +82,15 @@ def test_registry_matches_the_grader_code():
     boot = (ROOT / "tpu/swarm/ray_train/seed_bootstrap.py").read_text()
     for p in R.PROBLEMS.values():
         assert p.grader_family in families
-        assert caps[p.grader_family] == p.grade_time_cap_s
         assert f"'{p.ttd_env}'" in boot
+        if p.grader_family == "janestreet":
+            # Its cap travels in each request (env.grade_farm time_cap_s), so grading_transport stays unchanged.
+            from tpu.science.janestreet import settings as js
+            w = js.WINDOWS["search"]
+            assert w["wall_limit_s"] == p.budget_s and w["wall_limit_s"] + js.GRADE_MARGIN_S == p.grade_time_cap_s
+            assert js.SOURCE_CAP == p.code_char_cap
+            continue
+        assert caps[p.grader_family] == p.grade_time_cap_s
     kakeya = (ROOT / "tpu/science/kakeya_env.py").read_text()
     assert f"CODE_CHAR_CAP = {R.PROBLEMS['kakeya'].code_char_cap}" in kakeya
     assert re.search(r"DEFAULT_BUDGET_S = 300\b", kakeya)

@@ -91,6 +91,8 @@ def main() -> None:
         "science_ahc": ("tpu.science.training_env", "AHCTrainingEnv"),
         # HorizonMath thin-triangle Kakeya-128 on the kakeya grading family.
         "kakeya_thin_triangles": ("tpu.science.kakeya_env", "KakeyaEnv"),
+        # Jane Street online-update rule on the janestreet (TPU) grading family.
+        "janestreet_online_update": ("tpu.science.janestreet.env", "JaneStreetEnv"),
     }
     _ENVS.update({name: ("pallas_arena.rl.env", "RecurrentGemmaEnv")
                   for name in ("recurrent_gemma", "recurrentgemma", "pallas_rglru", "rg_lru")})
