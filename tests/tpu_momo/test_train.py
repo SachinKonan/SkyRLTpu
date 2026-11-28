@@ -352,3 +352,24 @@ def test_resume_drops_jobs_sampled_by_the_interrupted_updates_version(sources, t
     r2, _ = make(sources, tmp_path, script=['gemma'] * 2, jobs=2, every=2, slots=1)
     r2 = MomoRunner.resume(str(tmp_path / 'ck.json'), r2.sel, r2.exp, r2.slots, r2.cfg)
     assert r2.train['gemma']['pending'] == intent and r2.train['gemma']['stale'] == 1
+
+
+def test_stopping_during_an_update_does_not_spawn_another(sources, tmp_path):
+    """SIGTERM while an update hangs: the cancelled update must not start a new one on its way out."""
+    r, events = make(sources, tmp_path, script=['gemma'] * 12, jobs=12, every=2, slots=1)
+
+    async def hang(exp):
+        await asyncio.Event().wait()
+    r.exp['gemma'].on_train = hang
+
+    async def main():
+        task = asyncio.create_task(r.run())
+        while not r.updating:
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not r.updating and r.stopping
+    asyncio.run(main())
+    assert json.load(open(tmp_path / 'ck.json'))['train']['gemma']['intent']['jobs']

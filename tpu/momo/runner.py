@@ -189,6 +189,7 @@ class MomoRunner:
         for e in self.open.values():
             e.set()
         self.superseded = 0                      # jobs cancelled + refunded at a publish of their model
+        self.stopping = False
         self.inflight: dict[str, Job] = {}
         self.incarnation = 1                     # +1 per resume (MOMO-train checkpoints persist it)
 
@@ -274,7 +275,7 @@ class MomoRunner:
     def _maybe_update(self, model: str):
         """Start the model's update when it has K pending jobs, none runs, and budget is left to sample the result."""
         st = self.train[model]
-        if (model in self.updating or len(st['pending']) < self.cfg.train_every_jobs or self.fatal
+        if (self.stopping or model in self.updating or len(st['pending']) < self.cfg.train_every_jobs or self.fatal
                 or self._remaining() < self.cfg.children):
             return
         if not self.cfg.train_frozen:
@@ -585,6 +586,7 @@ class MomoRunner:
                         self.queues[m].put_nowait(None)
             await asyncio.gather(*workers)
         finally:
+            self.stopping = True               # no new update while shutting down (a cancelled one must not respawn)
             for t in list(self.updating.values()):
                 t.cancel()
             await asyncio.gather(*self.updating.values(), return_exceptions=True)
