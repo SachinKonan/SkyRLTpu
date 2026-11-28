@@ -112,6 +112,13 @@ SCIENCE_FILES = {'tpu/run_ttd_ensemble.py', 'third_party/discover/ttt_discover/r
         'placement_suite_guard.py', 'placement_warm_start.py',
         'prompts/placement-fast-proxy-cpu-ibm17-v2.txt')}
 
+# AHC (ALE-Bench) client env + grader: shipped when a profile runs or grades AHC, so an AHC run can sit on an
+# older base bundle. The toolchain itself comes from the science-ahc tarball (package_training.AHC_BUNDLE_SHA256).
+AHC_FILES = {'tpu/science/' + name for name in (
+    'ahc.py', 'ahc_ray.py', 'ahc_resources.py', 'ahc_run.c', 'prepare_ahc_host.sh', 'manifests/ahc-v1.json',
+    'prompts/ahc/ahc024.txt', 'prompts/ahc/ahc024_seed_copy.cpp', 'prompts/ahc/ahc024_seed_rowcol.cpp',
+    'prompts/ahc/ahc024_seed_rowcol.grade.json')}
+
 
 def manifest(repo, config=None):
     names = set(FILES) if config is None or config.adapter_count > 1 else set()
@@ -137,6 +144,8 @@ def manifest(repo, config=None):
         names.update(SCIENCE_FILES | set(SMOKE_FILES))
     if config is not None and (config.grading_families or config.grading_farm_transport):
         names.update(name for name in GRADING_FILES if (Path(repo) / name).is_file())
+    if config is not None and (config.science_task == 'ahc' or 'ahc' in config.grading_families):
+        names.update(AHC_FILES)
     native_kv_heads = {'qwen3.5-27b': 4, 'qwen3.8-27b': 4, 'muse-glimmer-30b': 2}
     if (config is not None and not config.inference_only
             and (config.attention_replay

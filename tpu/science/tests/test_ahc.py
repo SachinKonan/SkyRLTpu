@@ -334,3 +334,14 @@ def test_config_ahc_family_defaults():
     assert config.grading_families['ahc'] == dict(slots_per_host=2, cpus=65, memory_gib=68, memory_max_gib=68)
     assert config.science_task == 'ahc' and config.grading_science_task == 'ahc'
     assert res.contract()['program_cpus'] == 65 and res.contract()['program_memory_gib'] == 68
+
+
+def test_overlay_ships_the_ahc_files_only_to_ahc_profiles():
+    from tpu.swarm.ray_train.config import Config, Grading
+    from tpu.swarm.ray_train.overlay import AHC_FILES, manifest
+    root = Path(__file__).resolve().parents[3]
+    common = dict(run_id='t', accelerator='tpu-v6e-8', hosts=1, bucket='gs://b', base_bundle='x', base_bundle_sha256='0' * 64)
+    ahc_run = Config(**common, grading=Grading(families={'ahc': {}}), client_env={'TTD_ENV': 'science_ahc'})
+    assert AHC_FILES <= set(manifest(root, ahc_run))
+    routing = Config(**common, client_env={'TTD_ENV': 'science_routing'})
+    assert not AHC_FILES & set(manifest(root, routing))
