@@ -4,6 +4,8 @@ import re
 
 
 def feedback_limit(task):
+    if task == 'ahc':
+        return AHC_FEEDBACK_CHARS + 400
     if task == 'routing':
         return 12000
     return 10000 if task == 'placement' else 3000
@@ -77,6 +79,11 @@ def case_error(row):
 
 def observation(task, result):
     metrics = result['metrics']
+    if task == 'ahc':
+        contract = metrics.get('contract')
+        if contract is None:  # worker/infrastructure failure before the grader ran
+            return '=== Evaluator feedback ===\nstatus: error | reward 0\nerror: ' + result['msg'][:360] + '\n=== end feedback ==='
+        return render_ahc(contract)
     feedback = {k: v for k, v in metrics.items() if k in (
         'mean_proxy_cost', 'weighted_candidate_cnots', 'weighted_baseline_cnots',
         'swaps', 'added_cnots', 'improvement', 'case_count', 'total_seconds', 'routing_suite',
@@ -163,3 +170,200 @@ def diagnostic_message(task, result):
         return '; '.join(f"{row['metrics'].get('case')}: {case_error(row)}"
                          for row in result['metrics']['cases'] if row['correctness'] != 1)
     return result['msg']
+
+
+# ---------------------------------------------------------------- AHC (ALE-Bench) feedback
+# The rendered block of new_problems_v4 Section 3.5. Budget: 0.9k tokens by default (hard 1.2k);
+# feedback text measures 1.6-2.5 chars/token, so the character cap assumes the dense end.
+AHC_FEEDBACK_CHARS = 1700
+
+
+def _ahc_valid_lines(c):
+    f = c['feedback']
+    lines = []
+    k = f.get('mean_k')
+    lines.append(f"status: ok | reward {c['reward']:.4f} | mean score/case {f['mean_score']:.1f}"
+                 + (f" = mean kept cells K {k:.1f}" if k is not None else '')
+                 + f" (seed {f['baseline_score']:.1f}, human rank-1 {f['reference_score']:.1f})"
+                 if f.get('baseline_score') is not None else
+                 f"status: ok | reward {c['reward']:.4f} | mean score/case {f['mean_score']:.1f} "
+                 f"(human rank-1 {f['reference_score']:.1f})")
+    verdict = f"verdict: valid on {f['cases']}/{f['cases']} cases"
+    if f.get('baseline_score'):
+        verdict += f"; {100 * (f['mean_score'] / f['baseline_score'] - 1):+.1f}% score/case vs seed"
+    if k is not None:
+        verdict += f"; K must fall to ~{2501 - f['reference_score']:.0f} to match the winner"
+    lines.append(verdict)
+    standing = sorted(f['standing'] + [['>> YOU', f['mean_score']]], key=lambda x: -x[1])
+    lines.append('approx. standing (search-set mean vs contest per-case means):')
+    lines.append('  ' + ' | '.join(f"{name} {value:.0f}" + (' <<' if name == '>> YOU' else '') for name, value in standing))
+    q = f['quantiles']
+    lines.append('score/case quantiles:  ' + '  '.join(f'{name} {q[name]}' for name in
+                                                      ('min', 'p10', 'p25', 'p50', 'p75', 'p90', 'max')))
+    tables = []
+    if f.get('buckets'):
+        rows = ['by instance structure (rank tertiles of the cases):',
+                '  bucket                         cases  mean score  mean K' + ('  K vs seed' if 'k_vs_baseline' in f['buckets'][0] else '')]
+        for b in f['buckets']:
+            label = f"{b['feature']} {b['bucket']} ({b['range']})"
+            rows.append(f"  {label:<31}{b['cases']:>5} {b['mean_score']:>11} {b['mean_k']:>7}"
+                        + (f"  {b['k_vs_baseline']:+9.2f}" if 'k_vs_baseline' in b else ''))
+        tables.append(rows)
+    if f.get('worst'):
+        rows = ['worst 5 cases:  case  score     K  edges  border  time_s']
+        for w in f['worst']:
+            rows.append(f"               #{w['case']:<4} {w['score']:>5} {w['k']:>5} {w['edges'] if w['edges'] is not None else '-':>6}"
+                        f" {w['border'] if w['border'] is not None else '-':>7} {w['time_s']:>7.2f}")
+        tables.append(rows)
+    r = f['runtime']
+    tail = [f"runtime/case (cpu): p50 {r['p50']:.2f} s  p90 {r['p90']:.2f} s  max {r['max']:.2f} s | >1.90 s: {r['over_1_9']}"
+            f" | limit {r['limit']:.2f} s cpu" + (f"; compile {f['resources']['compile_s']:.1f} s" if f['resources'].get('compile_s') else '')]
+    res = f['resources']
+    tail.append(f"resources: wall {res['wall_s']:.1f} s for {f['cases']} cases on {res['slots']} slots ({res['rounds']} rounds);"
+                f" cpu {res['cpu_s']:.0f} s; peak {res['peak_mib']:.0f} MiB of {res['mem_limit_mib']} MiB per case")
+    return lines, tables, tail
+
+
+def _ahc_failure_lines(c):
+    f = c['feedback']
+    lines = [f"status: {c['status']} | reward 0 | phase {c['phase']}"]
+    err = (c.get('error') or {}).get('excerpt') or f.get('error') or ''
+    lines.append(f"error: {err}")
+    tables = []
+    if f.get('errors'):
+        others = [f"#{e['case']} {e['status']}: {e['msg']}" for e in f['errors'][1:]]
+        if others:
+            tables.append(['others: ' + '; '.join(others)])
+    extra = []
+    if f.get('counts'):
+        counts = ', '.join(f'{n} {k}' for k, n in sorted(f['counts'].items()))
+        extra.append(f"cases: {f['finished']} finished ({counts})"
+                     + (f"; {f['not_run']} not run (grading stops at the first failure)" if f['not_run'] else ''))
+    if f.get('timeouts'):
+        extra.append('timeouts: ' + ', '.join(f"#{t['case']} cpu {t['cpu_s']:.2f} s wall {t['wall_s']:.2f} s" for t in f['timeouts']))
+    if f.get('valid_mean_score') is not None:
+        extra.append(f"would-be mean score/case on the {f['valid_cases']} valid finished cases: {f['valid_mean_score']:.1f}"
+                     f" (not rewarded); their cpu p50 {f['valid_runtime']['p50']:.2f} s p90 {f['valid_runtime']['p90']:.2f} s")
+    tail = extra + ([f"fix hint: {f['fix_hint']}"] if f.get('fix_hint') else [])
+    return lines, tables, tail
+
+
+def render_ahc(contract, limit=AHC_FEEDBACK_CHARS):
+    """Text block for the prompt; truncation follows v4: drop tables last-first, then cut excerpts."""
+    valid = contract['status'] == 'ok'
+    head, tables, tail = (_ahc_valid_lines if valid else _ahc_failure_lines)(contract)
+
+    def assemble(head, tables, tail):
+        body = ['=== Evaluator feedback ===', *head]
+        for table in tables:
+            body += table
+        body += tail + ['=== end feedback ===']
+        return '\n'.join(body)
+
+    text = assemble(head, tables, tail)
+    while len(text) > limit and tables:
+        tables = tables[:-1]
+        text = assemble(head, tables, tail)
+    if len(text) > limit:
+        head = [line[:160] for line in head]
+        tail = [line[:200] for line in tail]
+        text = assemble(head, tables, tail)
+    return text[:limit + 400]
+
+
+# ---------------------------------------------------------------- AHC prompt (client side)
+AHC_PROMPTS = __import__('pathlib').Path(__file__).parent / 'prompts' / 'ahc'
+# Root programs (SCIENCE_AHC_SEED): 'rowcol' is the v4 discovery seed (delete rows/columns while valid,
+# the first step of the 9th-place write-up); 'copy' is the trivial floor. Leaderboard programs for the
+# 'own level' (Gemma x16) and 'improve SOTA' (claude-opus-5.5 x16) arms are added here only after their
+# licence is checked.
+AHC_SEEDS = {'rowcol': 'ahc024_seed_rowcol.cpp', 'copy': 'ahc024_seed_copy.cpp'}
+
+
+def ahc_score(value):
+    """A tree value (reward) as the native mean score per case, at the prompt's fixed precision."""
+    from .ahc_resources import score_from_reward
+    score = score_from_reward('ahc024', value) if value else None
+    return f'{score:.1f}' if score is not None else 'invalid'
+
+
+def ahc_seed(name='rowcol'):
+    """(code, reward, rendered feedback) of a root program; the grade is pinned next to the source."""
+    import json
+    code = (AHC_PROMPTS / AHC_SEEDS[name]).read_text()
+    graded = AHC_PROMPTS / f'ahc024_seed_{name}.grade.json'
+    if graded.is_file():
+        record = json.loads(graded.read_text())
+        return code, record['reward'], record['observation']
+    from .ahc_resources import manifest, reward
+    baseline = manifest()['problems']['ahc024']['baseline']
+    return code, (reward('ahc024', baseline['mean_score']) if name == 'rowcol' else None), ''
+
+
+# Answer boundaries of the model families (as ttt_discover.answer_only_code; the inkling fork adds inkling/gptoss).
+AHC_ANSWER_SEPARATORS = {'qwen': '</think>', 'gemma': '<channel|>', 'gptoss': '<|channel|>final<|message|>'}
+AHC_ANSWER_ONLY_FAMILIES = ('muse', 'inkling')
+_AHC_FENCE = re.compile(r'```(?:cpp|c\+\+)[ \t]*\n(.*?)```', re.S)
+
+
+def ahc_extract_code(content, family):
+    """The candidate C++ of one reply, as the AHC client env extracts it (answer-only, like Erdős rl28k).
+
+    ``content`` is the renderer's parsed message content. Qwen/Gemma/gpt-oss content still holds the
+    thinking, so only the text after the family's last answer boundary counts; Muse/Inkling content
+    is already the answer channel. ``family='full'`` (TTD_ANSWER_ONLY_CODE unset) searches the whole
+    content. The last COMPLETE ```cpp (or ```c++) block wins; a missing boundary or an unclosed block
+    gives '' (no code, reward 0), never a fallback into the reasoning.
+    """
+    answer = content
+    if family in AHC_ANSWER_SEPARATORS:
+        separator = AHC_ANSWER_SEPARATORS[family]
+        if separator not in answer:
+            return ''
+        answer = answer.rsplit(separator, 1)[-1]
+    elif family not in AHC_ANSWER_ONLY_FAMILIES + ('full',):
+        raise ValueError(f'unsupported answer family {family!r}')
+    blocks = _AHC_FENCE.findall(answer)
+    if not blocks or not blocks[-1].strip():
+        return ''
+    return blocks[-1].strip('\n') + '\n'
+
+
+def ahc_answer_family(environment=None):
+    """The family ahc_extract_code uses in the client: TTD_ANSWER_MODEL_FAMILY when answer-only, else 'full'."""
+    import os
+    environment = os.environ if environment is None else environment
+    if environment.get('TTD_ANSWER_ONLY_CODE', '0') != '1':
+        return 'full'
+    return environment['TTD_ANSWER_MODEL_FAMILY']
+
+
+def ahc_prompt(state, *, repair=False):
+    """The v4 AHC024 template with the parent's code, scores and rendered feedback.
+
+    ``state`` needs code, value (reward), parent_values (most recent first) and observation. Scores are
+    shown at one decimal, coarser than the regrade noise, so prompts stay byte-stable across regrades.
+    """
+    from .ahc_resources import manifest, reference_per_case
+    template = (AHC_PROMPTS / 'ahc024.txt').read_text()
+    baseline = manifest()['problems']['ahc024']['baseline']['mean_score']
+    grandparent = state.parent_values[0] if state.parent_values else None
+    values = {
+        '{REF_PER_CASE}': f'{reference_per_case("ahc024"):.1f}',
+        '{K_REF}': f'{2501 - reference_per_case("ahc024"):.1f}',
+        '{PARENT_CODE}': state.code.strip('\n'),
+        '{PARENT_SCORE}': ahc_score(state.value),
+        '{GRANDPARENT_SCORE}': ahc_score(grandparent) if grandparent else f'{baseline:.1f}',
+        '{BASELINE_SCORE}': f'{baseline:.1f}',
+        '{TARGET_SCORE}': f'{reference_per_case("ahc024"):.1f}',
+        '{PARENT_FEEDBACK}': (state.observation or '(no feedback recorded)').strip(),
+    }
+    prompt = template
+    for key, value in values.items():
+        prompt = prompt.replace(key, value)
+    if repair:
+        prompt = prompt.replace('You are iteratively optimizing the mean score per case (higher is better).\n'
+                                'Here is the last code we ran:',
+                                'This program FAILED (see the evaluator feedback). First make it valid on every '
+                                'case, then improve it.\nHere is the failed code:')
+    return prompt

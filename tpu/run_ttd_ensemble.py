@@ -88,6 +88,7 @@ def main() -> None:
         "frontier_algo": ("examples.frontier_algo.env", "FrontierAlgoEnv"),
         "science_routing": ("tpu.science.training_env", "RoutingTrainingEnv"),
         "science_placement": ("tpu.science.training_env", "PlacementTrainingEnv"),
+        "science_ahc": ("tpu.science.training_env", "AHCTrainingEnv"),
     }
     _ENVS.update({name: ("pallas_arena.rl.env", "RecurrentGemmaEnv")
                   for name in ("recurrent_gemma", "recurrentgemma", "pallas_rglru", "rg_lru")})

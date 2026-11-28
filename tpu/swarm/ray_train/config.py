@@ -74,9 +74,11 @@ class Cache:
     sync_seconds: int = 60
 
 
-GRADING_FAMILIES = ('math', 'routing', 'placement')
+GRADING_FAMILIES = ('math', 'routing', 'placement', 'ahc')
 # Older profiles and bundles call the math sandbox family 'ac2'.
 FAMILY_ALIASES = {'ac2': 'math'}
+# Default AHC box (tpu/science/ahc_resources.py): 64 one-core case slots plus a coordinator core.
+AHC_BOX = dict(program_cpus=65, program_memory_gib=68)
 # Sandbox tasks whose programs run through the math executor (flat numeric results).
 SANDBOX_ENVS = ('ac_inequalities', 'erdos_min_overlap')
 # Math programs reserve 4 GiB in the core pool but are killed only above 8 GiB.
@@ -571,7 +573,8 @@ class Config:
 
     @property
     def science_task(self):
-        return {"science_routing": "routing", "science_placement": "placement"}.get(self.client_env.get("TTD_ENV"))
+        return {"science_routing": "routing", "science_placement": "placement",
+                "science_ahc": "ahc"}.get(self.client_env.get("TTD_ENV"))
 
     @property
     def borrows_inference(self):
@@ -593,6 +596,8 @@ class Config:
                             cpus=10 if parallel else 4, memory_gib=12 if parallel else 8),
             'placement': dict(slots_per_host=self.science_placement_slots_per_host,
                               cpus=4, memory_gib=4 if modern else 8),
+            # One AHC candidate = one box of 64 one-core case slots + a coordinator core (ahc_resources).
+            'ahc': dict(slots_per_host=2, cpus=AHC_BOX['program_cpus'], memory_gib=AHC_BOX['program_memory_gib']),
         }
         declared = self.grading.families or {}
         if not declared and self.default_sandbox_grading:
@@ -622,6 +627,8 @@ class Config:
             return 'routing'
         if 'placement' in families:
             return 'placement'
+        if 'ahc' in families:
+            return 'ahc'
         return self.science_task
 
     def _validate_grading(self):
@@ -641,6 +648,13 @@ class Config:
                 raise ValueError(f'grading family {name}: memory_max_gib must be at least memory_gib')
             if name != 'math' and spec['memory_max_gib'] != spec['memory_gib']:
                 raise ValueError(f'grading family {name}: science contracts kill at their reservation')
+        if 'ahc' in families:
+            from tpu.science.ahc_resources import contract as ahc_contract
+            spec = families['ahc']
+            box = ahc_contract(slots=spec['cpus'] - 1)
+            if spec['memory_gib'] != box['program_memory_gib']:
+                raise ValueError(f"grading family ahc: {spec['cpus']} CPUs (= {spec['cpus'] - 1} case slots + coordinator) "
+                                 f"need memory_gib {box['program_memory_gib']}")
         if 'math' in families and not (families['math']['slots_per_host'] <= 64 and families['math']['cpus'] <= 8
                                        and families['math']['memory_max_gib'] <= 64):
             raise ValueError('math grading: at most 64 slots, 8 CPUs and 64 GiB per host')
