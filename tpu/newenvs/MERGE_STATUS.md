@@ -59,7 +59,17 @@ vLLM sampling backend, and the reviewed native-contract fingerprints (helpers no
   `test_native_training.py::test_reject_unsupported_native_min_thinking_and_tp2_model`, fails the same way on the
   train-faster base `da34d826` (pre-existing).
 - registry: `tpu/newenvs/tests/test_registry.py` 13 passed.
-- broad run (tests/tpu_swarm, tpu/science/tests, tests/tinker): see the section below.
+- broad run (tests/tpu_swarm, tpu/science/tests, tests/tinker; without test_tunix_lora_mix, test_pool_reconciliation
+  and test_tasks, which need tunix / sky / tpuswarm installed): 114 failed or errored at `34020ccd`. All of those
+  were rerun on the base `da34d826` (discover `8980b00`): 111 fail there too (environment-bound: tunix, megatron,
+  fsdp, Tinker connectivity, sky, systemd). The 3 that failed only here were fixed in the follow-up commit:
+  `test_overlay_grading_imports` (x2): feedback.py, grading_transport.py and worker.py now import the AHC/Kakeya
+  modules, so `overlay.GRADING_FILES` ships routing_suite + ahc*, and `build.GRADING_BUNDLE_FILES` ships the
+  kakeya_* / ahc* graders, isolation.py, ahc_run.c and manifests/ahc-v1.json.
+  `test_runtime_parity::test_native_contract_rejects_unreviewed_client_changes[method]` mutated text that the
+  helper refactor removed; it now mutates `_native_group`'s transition, and a new `[helper]` case mutates
+  `_close_and_cue_tokens`. After the fix, the 30 build/overlay/grading test files: 532 passed; the 11 that fail
+  also fail on the base.
 - discover (`uv run --isolated --with pytest pytest tests/` in discover-newenvs): 167 passed, 14 skipped.
 
 ## Re-merge later commits

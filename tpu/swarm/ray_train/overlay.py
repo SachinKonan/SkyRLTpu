@@ -99,7 +99,10 @@ GRADING_FILES = {'tpu/swarm/ray_train/__init__.py', 'tpu/swarm/ray_train/events.
                  # The kakeya family: client env, sandboxed runner, its Ray task and the shared validator.
                  'tpu/science/kakeya_env.py', 'tpu/science/kakeya_grade.py', 'tpu/science/kakeya_runner.py',
                  'tpu/science/kakeya_verify.py', 'tpu/science/isolation.py', 'tpu/science/unit.py',
-                 'tpu/science/feedback.py'}
+                 'tpu/science/feedback.py',
+                 # feedback.py / grading_transport.py / worker.py import these on the AHC and routing paths.
+                 'tpu/science/routing_suite.py', 'tpu/science/ahc.py', 'tpu/science/ahc_ray.py',
+                 'tpu/science/ahc_resources.py'}
 DATABASE_FILES = {"skyrl/tinker/db_models.py"}
 # Opt-in (client_env TTD_ENGINE_DB_RETRY=1): engine that retries 'database is locked' instead of exiting, for trainers
 # whose tinker.db sits on a slow shared disk (OD v4-64 head, 2026-11-10).

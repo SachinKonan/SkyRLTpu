@@ -222,7 +222,7 @@ def _client_source(tmp_path, transform):
     return tmp_path
 
 
-@pytest.mark.parametrize('change', ['inheritance', 'annotated', 'tuple', 'postclass', 'method', 'missing'])
+@pytest.mark.parametrize('change', ['inheritance', 'annotated', 'tuple', 'postclass', 'method', 'helper', 'missing'])
 def test_native_contract_rejects_unreviewed_client_changes(tmp_path, change):
     def transform(text):
         if change == 'inheritance':
@@ -235,8 +235,12 @@ def test_native_contract_rejects_unreviewed_client_changes(tmp_path, change):
         if change == 'postclass':
             return text + '\nGemmaTwoPhaseTokenCompleter.ANSWER_CUE = "wrong"\n'
         if change == 'method':
-            return text.replace('transition = self.tokenizer.encode(self.THINK_CLOSE + self.ANSWER_CUE,',
-                                'transition = self.tokenizer.encode(self.THINK_CLOSE,')
+            assert text.count('transition = self._close_and_cue_tokens()') == 1
+            return text.replace('transition = self._close_and_cue_tokens()', 'transition = self._close_tokens()')
+        if change == 'helper':   # the close + cue helpers are pinned too (TTD_ANSWER_CUE, newenvs)
+            old = 'return self.tokenizer.encode(self._forced_transition_text(), add_special_tokens=False)'
+            assert text.count(old) == 1
+            return text.replace(old, 'return self.tokenizer.encode(self.THINK_CLOSE, add_special_tokens=False)')
         return text.replace('class GemmaTwoPhaseTokenCompleter(', 'class MissingCompleter(')
     source = _client_source(tmp_path, transform)
     with pytest.raises(ValueError, match='contract error'):

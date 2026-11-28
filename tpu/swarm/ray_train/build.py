@@ -18,7 +18,10 @@ from .config import ACCELERATOR_RUNTIME, Config
 GRADING_BUNDLE_FILES = ("__init__.py", "math_grade.py", "math_runner.py", "farm_resources.py", "cgroup_limits.py",
                         "cpu_slots.py", "worker.py", "grading_dedup.py", "grading_transport.py",
                         "routing_resources.py", "placement_resources.py", "placement_runtime.py", "rewards.py", "core_pool.py",
-                        "unit.py")
+                        "unit.py",
+                        # New-env families (agent/newenvs): grading_transport/worker dispatch to them.
+                        "isolation.py", "kakeya_grade.py", "kakeya_runner.py", "kakeya_verify.py",
+                        "ahc.py", "ahc_ray.py", "ahc_resources.py", "ahc_run.c", "manifests/ahc-v1.json")
 
 
 def runtime_start(config, source):
