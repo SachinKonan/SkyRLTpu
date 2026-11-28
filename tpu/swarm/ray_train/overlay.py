@@ -219,7 +219,13 @@ def install(directory, destination):
     allowed.extend([base | {INIT_STATE_SEED_FILE} for base in [set(), *allowed]])
     grading ={name for name in GRADING_FILES if (directory / name).is_file()} or GRADING_FILES
     allowed.extend([base | grading for base in [set(), *allowed]])
-    if set(records) not in allowed:
+    files = set(records)
+    # manifest() adds AHC_FILES (toolchain prep script, sandbox launcher source, suite manifest, prompts, readiness
+    # helper) to an AHC farm's / trainer's grading set; accept exactly that whole addition on top of the grading files.
+    ahc_only = AHC_FILES - GRADING_FILES
+    if ahc_only <= files and grading <= files:
+        files -= ahc_only
+    if files not in allowed:
         raise RuntimeError("unexpected source overlay file set")
     for name, expected in records.items():
         source = directory / name

@@ -208,6 +208,16 @@ vLLM sampling backend, and the reviewed native-contract fingerprints (helpers no
     boxes) + test_ahc + test_core_pool_physical: 41 passed, 6 skipped (toolchain). Not run on hardware (user: the
     h00 canary relaunch is the real check).
 
+- AHC source overlay install (2026-11-28, the 005d67ba h00 canary failed at `host.source_ready`: `overlay.install`
+  "unexpected source overlay file set"). `manifest()` adds `AHC_FILES` for AHC farms/trainers, but no `allowed` set in
+  `install()` contained the AHC-only files (prepare_ahc_host.sh, ahc_run.c, the suite manifest, prompts, and
+  ahc_readiness.py), so every AHC host refused its overlay; 4700267c fails the same way (checked with the real
+  h00 farm and phase1-ahc024-qwen-s1 profiles), it just never got that far. `install()` now accepts exactly
+  `AHC_FILES - GRADING_FILES` on top of a full grading set. overlay.py is outside tpu/science: both grader hashes
+  unchanged (full `019230d7...`, slim `9bcc360b...`). Test: `test_ahc.py::test_overlay_install_accepts_the_ahc_manifest`
+  (AHC + routing manifests through `install()`); the real AHC farm, AHC trainer, Kakeya trainer and kgfarm profiles'
+  manifests install with the fix.
+
 ## Re-merge later commits
 
     cd /scratch/gpfs/ZHUANGL/sk7524/SkyRL-Main-infer-newenvs

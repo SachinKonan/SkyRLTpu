@@ -383,3 +383,21 @@ def test_overlay_ships_the_ahc_files_only_to_ahc_profiles():
     assert AHC_FILES <= set(manifest(root, ahc_run))
     routing = Config(**common, client_env={'TTD_ENV': 'science_routing'})
     assert not AHC_FILES & set(manifest(root, routing))
+
+
+def test_overlay_install_accepts_the_ahc_manifest(tmp_path):
+    """The 005d67ba h00 canary died at host.source_ready: install() had no allowed set with AHC_FILES."""
+    import shutil
+    from tpu.swarm.ray_train.config import Config, Grading
+    from tpu.swarm.ray_train.overlay import install, manifest
+    root = Path(__file__).resolve().parents[3]
+    common = dict(run_id='t', accelerator='tpu-v6e-8', hosts=1, bucket='gs://b', base_bundle='x', base_bundle_sha256='0' * 64)
+    for i, config in enumerate((Config(**common, grading=Grading(families={'ahc': {}}), client_env={'TTD_ENV': 'science_ahc'}),
+                                Config(**common, client_env={'TTD_ENV': 'science_routing'}))):
+        records = manifest(root, config)
+        src = tmp_path / f'src{i}'
+        for name in records:
+            (src / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / name, src / name)
+        (src / 'manifest.json').write_text(json.dumps(records))
+        install(src, tmp_path / f'dst{i}')
