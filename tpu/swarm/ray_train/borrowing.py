@@ -112,6 +112,10 @@ class Borrower:
         self.phase_deadline = 0
         self.phase_watchdog = None
         self.required_contract = None
+        # cancel_inflight_on_commit: requests in flight here (request id -> lease), and those a farm acknowledged
+        # cancelling for us (cancel_remote_work). Only those are uncharged when they fail.
+        self.requests_in_flight = {}
+        self.commit_cancelled = set()
 
     def update_urls(self, model, urls):
         if not self.settings.external_pool_updates:
@@ -507,6 +511,7 @@ class Borrower:
             return None  # Caller uses its unchanged local path.
         lease.active += 1
         request_id = uuid.uuid4().hex
+        self.requests_in_flight[request_id] = lease
         request = watcher = None
         try:
             body = dict(payload, model=lease.adapter)
@@ -546,16 +551,34 @@ class Borrower:
                 lease.lost.set()
                 self._event('generation_failed', service=lease.url, reason=type(exc).__name__)
                 return None
+            if request_id in self.commit_cancelled:
+                # The farm acknowledged cancelling this very request for us (cancel_remote_work): not a farm failure.
+                self._event('generation_commit_cancelled', service=lease.url, request_id=request_id,
+                            reason=type(exc).__name__)
+                return None
             self._request_failed(lease, exc)
             return None
         finally:
             for pending in (request, watcher):
                 if pending is not None and not pending.done():
                     pending.cancel()
-            await asyncio.gather(*(t for t in (request, watcher) if t is not None), return_exceptions=True)
-            async with self.changed:
+            try:
+                await asyncio.gather(*(t for t in (request, watcher) if t is not None), return_exceptions=True)
+            finally:
+                # Always released, even when a second cancel interrupts the wait above: a skipped decrement would
+                # hold every lease.active == 0 drain (end(), _release) forever. Notify without awaiting the lock.
+                self.requests_in_flight.pop(request_id, None)
+                self.commit_cancelled.discard(request_id)
                 lease.active -= 1
+                self._notify_soon()
+
+    def _notify_soon(self):
+        async def notify():
+            async with self.changed:
                 self.changed.notify_all()
+        task = asyncio.get_running_loop().create_task(notify())
+        _CANCELS.add(task)  # keep a reference until it ran
+        task.add_done_callback(_CANCELS.discard)
 
     async def _direct_generation(self, lease, body):
         # REMOVE once every farm advertises generation_protocol 1 (rollout fallback for old farms).
@@ -693,14 +716,26 @@ class Borrower:
         lease = self.lease
         if lease is None or lease.lost.is_set():
             return 0
+        # Mark the requests in flight on this lease BEFORE asking: the farm may fail them (and generate() see it)
+        # before its 200 arrives. Unmarked again unless the farm acknowledges.
+        marked = {rid for rid, held in self.requests_in_flight.items() if held is lease} - self.commit_cancelled
+        self.commit_cancelled |= marked
+        acknowledged = False
         try:
             response = await self.http.post(lease.url + '/skyrl/v1/lease/cancel_work', headers=lease.headers,
                                             json={'reason': reason}, timeout=self.settings.external_pool_rpc_timeout)
             if response.status_code == 200:
+                # The farm cancelled everything it held under this lease (those submitted meanwhile included): the
+                # requests in flight on it fail because of us, and generate() must not charge them to the farm.
+                acknowledged = True
+                self.commit_cancelled |= {rid for rid, held in self.requests_in_flight.items() if held is lease}
                 return response.json().get('cancelled', 0)
             self._event('remote_cancel_refused', service=lease.url, status=response.status_code)
         except Exception as exc:
             self._event('remote_cancel_failed', service=lease.url, reason=type(exc).__name__)
+        finally:
+            if not acknowledged:
+                self.commit_cancelled -= marked
         return None
 
     async def end(self, phase=None):
