@@ -203,17 +203,23 @@ def test_failed_update_stops_the_run_and_keeps_its_intent(sources, tmp_path):
     assert saved['intent']['jobs'] and saved['update'] == 0 and len(saved['pending']) >= 2
 
 
-def test_interrupted_update_is_replayed_with_the_same_jobs_before_any_dispatch(sources, tmp_path):
+def test_interrupted_update_is_replayed_with_the_same_jobs_while_other_models_run(sources, tmp_path):
     r, events = make(sources, tmp_path, script=['gemma'] * 12, jobs=12, every=2, slots=1)
     r.exp['gemma'].fail_train = True
     with pytest.raises(RuntimeError):
         asyncio.run(r.run())
     intent = json.load(open(tmp_path / 'ck.json'))['train']['gemma']['intent']['jobs']
-    r2, events2 = make(sources, tmp_path, script=['gemma'] * 12, jobs=12, every=2, slots=1)
+    r2, events2 = make(sources, tmp_path, script=['qwen', 'gemma'] * 6, jobs=12, every=2, slots=1)
     r2 = MomoRunner.resume(str(tmp_path / 'ck.json'), r2.sel, r2.exp, r2.slots, r2.cfg)
-    r2.exp['gemma'].runner_ref[0] = r2
+    for e in r2.exp.values():
+        e.runner_ref[0] = r2
+    r2.exp['gemma'].train_delay = 0.2                     # a slow replay (Gemma's real one re-streams ~1k datums)
     out = asyncio.run(r2.run())
-    assert events2[0][0] == 'train' and list(events2[0][2]) == intent     # replay first, same job ids
+    replay = next(e for e in events2 if e[0] == 'train' and e[1] == 'gemma')
+    assert list(replay[2]) == intent                       # same job ids
+    pub = next(i for i, e in enumerate(events2) if e[0] == 'publish' and e[1] == 'gemma')
+    assert not [e for e in events2[:pub] if e[0] == 'start' and e[1] == 'gemma']   # gemma held until it publishes
+    assert [e for e in events2[:pub] if e[0] == 'start' and e[1] == 'qwen']        # qwen did not wait for it
     assert r2.incarnation == 2 and out['updates']['gemma'][0]['jobs'] == intent
 
 

@@ -32,7 +32,7 @@ MOMO-train (train_every_jobs = K > 0; off = the behaviour above, unchanged), per
     held queue in its waiting cap. train_frozen: the same schedule, updates skipped (the clean control).
     Each update first checkpoints a train intent (its job ids, expected update index, base state); the checkpoint
     after the update clears it. A run stopped inside train() (lost reply, kill) replays the intent with the SAME job
-    ids on --resume before any dispatch (the Inkling shim is idempotent per job_ids; a TPU expander restarts from the
+    ids on --resume, in the background (only that model is held until the replay publishes) (the Inkling shim is idempotent per job_ids; a TPU expander restarts from the
     recorded base state on its persisted streamed groups). A failed update stops the run (fatal); an update the
     expander reports as skipped (no trainable datum) drops its jobs and keeps the adapter.
     Job ids: external ids '<block>:<incarnation>:<job>' (incarnation +1 at every start, persisted at once), so a job
@@ -305,19 +305,19 @@ class MomoRunner:
             self.changed.set()
             self._maybe_update(model)      # v+1 jobs may already be K (committed during the writeback wait)
 
-    async def _replay_intents(self):
-        """--resume: finish the updates a previous incarnation started (train intent in the checkpoint) before any
-        job is dispatched, with the same job ids, so no job samples an adapter the trainer has already replaced."""
+    def _replay_intents(self):
+        """--resume: finish the updates a previous incarnation started (train intent in the checkpoint), with the same
+        job ids, as ordinary background updates: only the replaying model is held (none of its jobs start before the
+        replayed update publishes, so no job samples an adapter the trainer has already replaced); the other models
+        dispatch at once. A failed replay is fatal like any update."""
         todo = [m for m in self.trainable if self.train[m].get('intent')]
         if not todo:
             return
-        logger.warning('replaying interrupted updates of %s before any dispatch', todo)
-        out = await asyncio.gather(*(self._update(m) for m in todo), return_exceptions=True)
-        errors = [(m, r) for m, r in zip(todo, out) if isinstance(r, BaseException)]
-        if errors:
-            self.fatal = RuntimeError('replay: update failed for '
-                                      + ', '.join(f'{m}: {error_signature(e)}' for m, e in errors))
-            raise self.fatal
+        logger.warning('replaying interrupted updates of %s (their jobs held; other models dispatch)', todo)
+        for m in todo:
+            if not self.cfg.train_frozen:
+                self.open[m].clear()
+            self.updating[m] = asyncio.create_task(self._update_task(m))
 
     async def _update(self, model: str):
         st = self.train[model]
@@ -572,7 +572,7 @@ class MomoRunner:
         try:
             if self.cfg.train_every_jobs:
                 self.checkpoint()                  # persist this incarnation before any job id is handed out
-                await self._replay_intents()
+                self._replay_intents()
                 for m in self.trainable:           # a resumed model may already hold K pending jobs
                     self._maybe_update(m)
             await self._dispatcher()
