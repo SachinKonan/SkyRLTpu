@@ -62,8 +62,16 @@ def load_recipe(problem: str, env_txt: str | None = None, overrides: dict | None
     return env
 
 
+KEYS_DIR = os.environ.get('INKLING_TINKER_KEYS_DIR', os.path.expanduser('~/.tinker_keys'))
+
+
 def _resolve_key(api_key: str) -> str:
     if api_key in ('1', '2', '3', 'TAI', 'HARISH'):
+        # Off-della hosts (MOMO shims on the TPU hosts, 2026-11-28): one file per key NAME, mode 600, never in env/logs.
+        f = os.path.join(KEYS_DIR, api_key)
+        if os.path.isfile(f):
+            with open(f) as fh:
+                return fh.read().strip()
         var = 'TINKER_API_KEY' if api_key == '1' else f'TINKER_API_KEY_{api_key}'
         return subprocess.run(['bash', '-ic', f'printf %s "${var}"'], capture_output=True, text=True).stdout
     return api_key
