@@ -1,0 +1,98 @@
+"""The new-environment registry: cue per problem, budgets per model kind, and agreement with the code it describes."""
+import ast
+import re
+from pathlib import Path
+
+import pytest
+
+from tpu.newenvs import registry as R
+
+ROOT = Path(__file__).resolve().parents[3]
+ALL_MODELS = sorted(R.MODELS)
+
+
+def _decoded(env_value):
+    return env_value.encode().decode("unicode_escape")
+
+
+@pytest.mark.parametrize("model", ALL_MODELS)
+def test_ahc_sets_the_cpp_cue_for_every_model(model):
+    env = R.client_env("ahc024", model)
+    assert _decoded(env["TTD_ANSWER_CUE"]) == "Here is the final complete program:\n\n```cpp\n"
+    assert env["TTD_ENV"] == "science_ahc" and env["TTD_PROBLEM_TYPE"] == "ahc"
+
+
+@pytest.mark.parametrize("model", ALL_MODELS)
+def test_kakeya_leaves_the_default_python_cue(model):
+    env = R.client_env("kakeya", model)
+    assert "TTD_ANSWER_CUE" not in env
+    assert env["TTD_ENV"] == "kakeya_thin_triangles" and env["KAKEYA_BUDGET_S"] == "300"
+
+
+def test_onprem_and_inkling_budgets_differ_as_specified():
+    for problem in R.PROBLEMS:
+        for name in ("gemma", "qwen"):
+            env, fields = R.client_env(problem, name), R.profile_fields(problem, name)
+            assert env["TTD_FIXED_THINK_TOKENS"] == "0"            # native rl28k budget, no fixed budget
+            assert fields["client_context_window"] == 28672 and fields["client_phase1_max_tokens"] == 22528
+            assert fields["inference"]["native_thinking_budget"] is True
+            assert fields["client_learning_rate"] == "4e-5"
+            assert env["TTD_ADV_ESTIMATOR"] == "piecewise_valid_entropic_centered_adaptive"
+            assert (env["TTD_ADV_PIECEWISE_RHO"], env["TTD_ADV_PIECEWISE_INVALID_REWARD"]) == ("0.5", "0")
+            assert "TTD_PROMPT_EXTRA_RULE" not in env              # TPU prompts unchanged
+        ink = R.client_env(problem, "inkling")
+        assert (ink["TTD_FIXED_THINK_TOKENS"], ink["TTD_FIXED_TOTAL_TOKENS"], ink["TTD_FIXED_BUDGET_FIT"]) == \
+            ("22000", "32000", "1")                               # 22,000 think + 10,000 answer
+        assert ink["TTD_M0_CONTEXT_WINDOW"] == "65536" and ink["TTD_INKLING_EFFORT"] == "0.8"
+        assert ink["LEARNING_RATE"] == "5.4e-5" and ink["LORA_RANK"] == "32"
+        assert ink["TTD_REJECT_TRUNCATED"] == "0"
+        assert ink["TTD_ADV_ESTIMATOR"] == "piecewise_valid_entropic_centered"
+        assert "12,000 characters" in ink["TTD_PROMPT_EXTRA_RULE"]
+        assert R.profile_fields(problem, "inkling") == {}
+    assert "C++" in R.client_env("ahc024", "inkling")["TTD_PROMPT_EXTRA_RULE"]
+    assert "C++" not in R.client_env("kakeya", "inkling")["TTD_PROMPT_EXTRA_RULE"]
+
+
+@pytest.mark.parametrize("problem", sorted(R.PROBLEMS))
+def test_campaign_shape(problem):
+    for model in ALL_MODELS:
+        env = R.client_env(problem, model)
+        assert (env["GROUPS_PER_BATCH"], env["GROUP_SIZE"], env["NUM_EPOCHS"]) == ("16", "32", "25")
+        assert env["TTD_LOSS_FN"] == "importance_sampling" and env["TTD_ANSWER_ONLY_CODE"] == "1"
+        assert env["TTD_ANSWER_MODEL_FAMILY"] == R.MODELS[model].answer_family
+
+
+def test_default_cue_matches_the_farm_and_the_completer():
+    api = ast.parse((ROOT / "tpu/swarm/ray_train/thinking_budget/thinking_budget_api.py").read_text())
+    farm = next(ast.literal_eval(n.value) for n in api.body if isinstance(n, ast.Assign)
+                and getattr(n.targets[0], "id", None) == "ANSWER_CUE")
+    completers = (ROOT / "third_party/discover/ttt_discover/tinker_utils/completers.py").read_text()
+    assert farm == R.DEFAULT_ANSWER_CUE
+    assert f"ANSWER_CUE = {R.DEFAULT_ANSWER_CUE!r}".replace("'", '"') in completers
+    # The completer decodes the env form back to the registry's cue.
+    assert _decoded(R.encode_cue(R.CPP_ANSWER_CUE)) == R.CPP_ANSWER_CUE
+
+
+def test_registry_matches_the_grader_code():
+    config = (ROOT / "tpu/swarm/ray_train/config.py").read_text()
+    families = ast.literal_eval(re.search(r"^GRADING_FAMILIES = (\(.*?\))", config, re.M).group(1))
+    transport = (ROOT / "tpu/science/grading_transport.py").read_text()
+    caps = ast.literal_eval(re.search(r"^DEFAULT_TIME_CAPS = (\{.*?\})", transport, re.M).group(1))
+    boot = (ROOT / "tpu/swarm/ray_train/seed_bootstrap.py").read_text()
+    for p in R.PROBLEMS.values():
+        assert p.grader_family in families
+        assert caps[p.grader_family] == p.grade_time_cap_s
+        assert f"'{p.ttd_env}'" in boot
+    kakeya = (ROOT / "tpu/science/kakeya_env.py").read_text()
+    assert f"CODE_CHAR_CAP = {R.PROBLEMS['kakeya'].code_char_cap}" in kakeya
+    assert re.search(r"DEFAULT_BUDGET_S = 300\b", kakeya)
+    assert f"source_chars={R.PROBLEMS['ahc024'].code_char_cap}" in (ROOT / "tpu/science/ahc_resources.py").read_text()
+
+
+def test_json_export_is_current():
+    assert R.EXPORT.read_text() == R.export_text()
+
+
+def test_forced_transition_per_problem():
+    assert R.forced_transition("ahc024", "<channel|>") == "<channel|>" + R.CPP_ANSWER_CUE
+    assert R.forced_transition("kakeya", "\n</think>\n\n") == "\n</think>\n\n" + R.DEFAULT_ANSWER_CUE

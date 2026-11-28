@@ -1,0 +1,74 @@
+# agent/newenvs merge status
+
+Integration branch for MOMO's new environments. Base: `worktree-train-faster` @ `da34d826` (the live tvg/MOMO
+code, about 211 commits ahead of `agent/rq4-release`). Only committed work is merged. Nothing here is deployed.
+
+| Source | Head merged | Commits in | Not in (uncommitted at merge time) |
+|---|---|---|---|
+| `worktree-train-faster` (base) | `da34d826` | everything up to "inference.cancel_inflight_on_commit" | |
+| `agent/ahc024-grader` | `91576928` | `6defc114` WIP checkpoint, `3a9aa2fe` probe grader + `feedback.ahc_extract_code`, `7aae2131` overlay ships the AHC grader files, `91576928` SMT-sibling refusal for 1-vCPU-per-case boxes | none (worktree clean) |
+| `agent/kakeya-grader` | `16e75070` | `306bf6aa` Kakeya-128 family (sandboxed runner, bounded JSON results, exact recheck, client env), `16e75070` 300 s budget, exit-class/wall-time metrics, offline probe grader | edits to `tests/tpu_swarm/test_kakeya_probe.py` and `tpu/science/tools/probe_grade_kakeya.py` in SkyRL-Main-infer-kakeya |
+| discover `agent/newenvs` | `bc05f96` | see the submodule section | |
+
+## Conflicts resolved
+
+AHC merge (`db038a86`): `tpu/science/training_env.py` `candidate_prompt` keeps train-faster's signature
+(`value=None`) and its prompt-style helpers above it, with the AHC branch unchanged at the top of the function.
+config.py, grading_service.py, grading_transport.py, feedback.py and overlay.py merged without conflicts.
+
+Kakeya merge (`2b506556`), the registration points both branches extend:
+- `config.py`: `GRADING_FAMILIES = ('math', 'routing', 'placement', 'ahc', 'kakeya')`; the default family slots
+  keep both the AHC box and the Kakeya entry; `AHC_BOX` and `CONSTRUCTION_ENVS` both kept.
+- `grading_transport.py`: `DEFAULT_TIME_CAPS` has `'ahc': 240` and `'kakeya': 390`; `LocalRayPool` dispatches both.
+- `grading_service.py`: both dispatch branches and both readiness probes.
+- `seed_bootstrap.py` `TASKS` and `run_ttd_ensemble.py` `_ENVS`: `science_ahc` and `kakeya_thin_triangles`.
+- `feedback.py`: both `feedback_limit` branches; AHC renderer and prompt, then the Kakeya renderer.
+
+Train-faster's code paths are unchanged (`grading_only` and the rest come from the base). The AHC family is
+farm-only: `bootstrap.workload_resources` gives trainer hosts `grading_math` / `grading_kakeya` tokens only, as the
+two branches wrote it.
+
+## Submodule third_party/discover = bc05f96 (agent/newenvs of the shared discover repo)
+
+    bc05f96  Merge the train-faster discover pin (8980b00) into agent/newenvs
+    a1770f7  Native path sends forced_thinking_transition = model close + TTD_ANSWER_CUE (integrator)
+    5635eea  train-ink's line (release pin fb8cd48 + 23 commits, up to TTD_ANSWER_CUE)
+    8980b00  train-faster's pin (fb8cd48 + 4 commits: iclr-rebut snapshot, frozen adapter tar)
+
+The two lines diverged from `fb8cd48` (train-ink's 23 commits do NOT fast-forward from `8980b00`). The merge keeps
+train-ink's side in all four conflicts (Erdős record env, streamed fb batching, answer cue helpers, start-state
+direction text). Defaults that differ from what `8980b00` did, unconditionally:
+- `remove_mask` zeroes the advantages of injected (mask 0) tokens before dropping the mask (train-ink 946d8d0):
+  the forced close + cue are no longer trained.
+- start-state prompts print the true improvement direction ("lower is better" when minimizing) unless
+  `TTD_STATE_PROMPT_LEGACY=1`.
+Everything else new is behind env switches.
+
+The SkyRL side of the cue (`7d763bbc`): SDK patch field, API types, futures replay, both forwarding routes, the
+vLLM sampling backend, and the reviewed native-contract fingerprints (helpers now pinned too).
+
+## Tests at 2b506556 (+ registry commit)
+
+    PYTHONPATH=. uv run --isolated --extra dev --extra jax --extra tinker --extra ray \
+        --with-editable third_party/discover pytest -q -p no:cacheprovider <files>
+
+- graders: `tpu/science/tests/test_ahc.py tests/tpu_swarm/test_kakeya_grader.py tests/tpu_swarm/test_kakeya_probe.py`:
+  126 passed, 6 skipped (bubblewrap / toolchain).
+- cue end to end + native suites (test_native_answer_cue, test_native_thinking_budget, test_native_training,
+  test_native_external_transport, tests/tinker/test_external_dispatch): 190 passed, 2 skipped, 1 failed. The failure,
+  `test_native_training.py::test_reject_unsupported_native_min_thinking_and_tp2_model`, fails the same way on the
+  train-faster base `da34d826` (pre-existing).
+- registry: `tpu/newenvs/tests/test_registry.py` 13 passed.
+- broad run (tests/tpu_swarm, tpu/science/tests, tests/tinker): see the section below.
+- discover (`uv run --isolated --with pytest pytest tests/` in discover-newenvs): 167 passed, 14 skipped.
+
+## Re-merge later commits
+
+    cd /scratch/gpfs/ZHUANGL/sk7524/SkyRL-Main-infer-newenvs
+    bash tpu/newenvs/remerge_graders.sh --dry-run   # what would come in
+    bash tpu/newenvs/remerge_graders.sh             # merge committed heads of both grader branches + run tests
+
+Then update the table above. For a new discover commit: land it on discover `agent/newenvs` (worktree
+/scratch/gpfs/ZHUANGL/sk7524/discover-newenvs), then `bash tpu/newenvs/sync_discover.sh` and commit the gitlink
+together with any contract fingerprint update (`python -m tpu.swarm.ray_train.thinking_budget.contract
+--print-method-hashes`, after reviewing the method diff).
