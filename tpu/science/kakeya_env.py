@@ -12,7 +12,7 @@ with its own copy of the validator, maps it to the reward and renders the v4 fee
     reward = max(1e-6, K / (K + A)), K = 191403/1605632 (Keich), A = the float64 union area,
     valid only if the exact recheck agrees to 1e-12; every invalid status gets 0.
 
-Settings (environment): KAKEYA_BUDGET_S (candidate wall budget, default 300), KAKEYA_VERIFY_S (60),
+Settings (environment): KAKEYA_BUDGET_S (candidate wall budget, default DEFAULT_BUDGET_S = 300), KAKEYA_VERIFY_S (60),
 KAKEYA_CLIENT_EXACT=1 (repeat the exact recheck on the client too; ~1 s of client CPU each).
 TTD_EVAL_BACKEND=hybrid|farm grades through ``tpu.science.grading_transport``; ``local`` runs the
 same sandboxed runner in a subprocess here (development and tests; no Ray, no core pool).
@@ -45,8 +45,12 @@ BLOB = re.compile(r'[A-Za-z0-9+/=_-]{160,}|[0-9a-fA-F]{96,}')
 PROMPT_TOKEN_TARGET = 6000
 
 
+# Per-candidate wall budget: HorizonMath's own sandbox timeout (the conditions of the 0.1091480 bar).
+DEFAULT_BUDGET_S = 300
+
+
 def budget_seconds():
-    return int(os.environ.get('KAKEYA_BUDGET_S', '300'))
+    return int(os.environ.get('KAKEYA_BUDGET_S') or DEFAULT_BUDGET_S)
 
 
 def verify_seconds():
@@ -255,7 +259,8 @@ def _resources(payload, budget, cpus, kill):
     memory = (metrics.get('allocation_memory') or {}).get('memory_peak_mib')
     return dict(wall_s=metrics.get('candidate_seconds'), cpu_s=metrics.get('candidate_cpu_seconds'),
                 peak_mem_gib=(memory / 1024 if memory else peak / 1024 ** 3 if peak else None),
-                limits=dict(case_s=budget, cpus=cpus, mem_gib=kill))
+                exit_class=metrics.get('exit_class'), exit_code=metrics.get('candidate_exit_code'),
+                grade_s=metrics.get('worker_seconds'), limits=dict(case_s=budget, cpus=cpus, mem_gib=kill))
 
 
 def build_contract(payload, parent, program_offset, *, budget, cache_key, grader, hit=False):
@@ -341,13 +346,14 @@ def cache_key(program, budget, grader, replica=None):
     return stable_request_id(FAMILY, CONTRACT, grader or '', budget, verify_seconds(), digest, replica or '')
 
 
-def grade_local(program, budget):
-    """Run the family's sandboxed runner in a subprocess here (no Ray, no core pool, no systemd)."""
+def grade_local(program, budget, cpus=None):
+    """Run the family's sandboxed runner in a subprocess here (no Ray, no core pool, no systemd).
+    ``cpus``: the CPU ids to pin the candidate to (default: the first of this process's affinity)."""
     import json
     import subprocess
     import sys
     root = Path(__file__).resolve().parents[2]
-    cpus = sorted(os.sched_getaffinity(0))[:family_limits()[0]]
+    cpus = list(cpus) if cpus else sorted(os.sched_getaffinity(0))[:family_limits()[0]]
     with tempfile.TemporaryDirectory(prefix='kakeya-') as folder:
         folder = Path(folder)
         request = dict(program_code=program, function_name=ENTRYPOINT, cpus=cpus, eval_timeout_seconds=budget,
@@ -401,23 +407,30 @@ class KakeyaReward(BaseRewardEvaluator):
         return transport.grade_sync(request), hit
 
     def get_reward(self, code, state):
-        from .grading_transport import local_grader_sha256
-        parent = np.asarray(state.construction, dtype=np.float64)
-        budget = budget_seconds()
-        grader = local_grader_sha256()
-        program, offset = program_for(code, parent)
-        key = cache_key(program, budget, grader)
-        rejected = static_check(code)
-        if rejected:
-            payload = dict(status='compile_error', phase='static', error=rejected[0], error_kind='StaticCheck',
-                           fix_hint=rejected[1], stdout='', metrics={})
-            hit = False
-        else:
-            payload, hit = self.grade_program(program, budget, key)
-            payload = client_recheck(payload)
-        contract = build_contract(payload, parent, offset, budget=budget, cache_key=key, grader=grader, hit=hit)
-        block = render(contract)
-        return result_row(contract, block)
+        return grade_code(code, state.construction, self.grade_program)
+
+
+def grade_code(code, parent, grade_program):
+    """The client's whole grade of one extracted program against a parent state: static check, preamble,
+    ``grade_program(program, budget, request_id) -> (runner payload, cache hit)``, the client's recheck,
+    the v4 contract and the feedback block. ``KakeyaReward`` and the offline probe both call this."""
+    from .grading_transport import local_grader_sha256
+    parent = np.asarray(parent, dtype=np.float64)
+    budget = budget_seconds()
+    grader = local_grader_sha256()
+    program, offset = program_for(code, parent)
+    key = cache_key(program, budget, grader)
+    rejected = static_check(code)
+    if rejected:
+        payload = dict(status='compile_error', phase='static', error=rejected[0], error_kind='StaticCheck',
+                       fix_hint=rejected[1], stdout='', metrics=dict(exit_class='static_reject'))
+        hit = False
+    else:
+        payload, hit = grade_program(program, budget, key)
+        payload = client_recheck(payload)
+    contract = build_contract(payload, parent, offset, budget=budget, cache_key=key, grader=grader, hit=hit)
+    block = render(contract)
+    return result_row(contract, block)
 
 
 def result_row(contract, block):
@@ -427,9 +440,13 @@ def result_row(contract, block):
                'kakeya/cache_hit': bool(contract['cache']['hit']),
                'kakeya/feedback_chars': len(block),
                'kakeya/contract_json': json.dumps(contract, separators=(',', ':'), allow_nan=False, default=float)}
-    for key in ('wall_s', 'cpu_s', 'peak_mem_gib'):
+    for key in ('wall_s', 'cpu_s', 'peak_mem_gib', 'grade_s'):
         if contract['resources'].get(key) is not None:
             metrics['kakeya/' + key] = float(contract['resources'][key])
+    # How the candidate process ended (kakeya_runner.EXIT_CLASSES), next to the verdict in kakeya/status.
+    metrics['kakeya/exit_class'] = contract['resources'].get('exit_class') or 'unknown'
+    if contract['resources'].get('exit_code') is not None:
+        metrics['kakeya/exit_code'] = int(contract['resources']['exit_code'])
     if ok:
         metrics.update({'kakeya/area': contract['score'], 'kakeya/exact_diff': contract['log_only']['exact_diff']})
     return dict(reward=float(contract['reward']), correctness=1.0 if ok else 0.0,

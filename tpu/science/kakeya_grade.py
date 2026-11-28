@@ -128,7 +128,8 @@ def grade_kakeya_admitted(spec, families, root=None):
             # takes the runner with it). The candidate caused it, so it is a grade, not a retry.
             result = dict(status='resource_exceeded', phase='run', result=None, error_kind='UnitLimit',
                           error=f'grading unit stopped (exit {code}): memory above {memory_max} GiB or the '
-                                f'{seconds} s unit lifetime', stdout='', verify=None, metrics={})
+                                f'{seconds} s unit lifetime', stdout='', verify=None,
+                          metrics=dict(exit_class='unit_limit', candidate_seconds=time.monotonic() - started))
         else:
             raise GradingInfrastructureFailure('kakeya unit finished without a result file')
         if result.get('status') == 'infra_error':

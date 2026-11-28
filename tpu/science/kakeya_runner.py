@@ -20,6 +20,9 @@ Contract (``request.json`` -> ``result.json``):
             "error_kind": str | null, "stdout": str, "verify": {...} | null, "metrics": {...}}
 status: ok | runtime_error | timeout | invalid_output | verify_failed | resource_exceeded |
 infra_error. ``started.json`` is written before the candidate starts.
+
+``metrics.exit_class`` says how the candidate process ended, independent of the verdict on its
+intercepts (EXIT_CLASSES); ``metrics.candidate_seconds`` is its wall time (sandbox start to exit).
 """
 import argparse
 import json
@@ -93,6 +96,15 @@ except BaseException:
 _channel.write(_text)
 _channel.close()
 '''
+
+
+# How the candidate process ended. 'returned': run() returned a value (whatever the verdict on it);
+# 'exception': run() or the module raised; 'bad_result': the value or the result channel was not bounded
+# numeric JSON; 'timeout': killed at the budget; 'memory': MemoryError; 'output_limit': stdout file cap;
+# 'killed': ended by a signal with no result (e.g. RLIMIT_CPU); 'exit': nonzero exit with no result.
+# kakeya_grade adds 'unit_limit' (the unit's memory or lifetime limit), the client 'static_reject'.
+EXIT_CLASSES = ('returned', 'exception', 'bad_result', 'timeout', 'memory', 'output_limit', 'killed', 'exit',
+                'unit_limit', 'static_reject')
 
 
 class ResultError(ValueError):
@@ -269,17 +281,22 @@ def run_candidate(request, work):
                    candidate_exit_code=code, isolation='bwrap')
     stdout = tail(stdout_path, limit)
     if timed_out:
+        metrics['exit_class'] = 'timeout'
         return 'timeout', None, f'killed at {timeout:.0f} s with no intercepts returned', 'Timeout', stdout, metrics
     if stdout_path.stat().st_size >= file_limit:
+        metrics['exit_class'] = 'output_limit'
         return 'resource_exceeded', None, f'program output exceeded {file_limit} bytes', 'OutputLimit', stdout, metrics
     try:
         payload = load_result(sink[0])
     except ResultError as exc:
         if not sink[0] and code:
             if code < 0:
+                metrics['exit_class'] = 'killed'
                 return ('resource_exceeded' if code == -signal.SIGKILL else 'runtime_error', None,
                         f'process killed by signal {-code}', 'Signal', stdout, metrics)
+            metrics['exit_class'] = 'exit'
             return 'runtime_error', None, f'process exited with code {code}', 'ExitCode', stdout, metrics
+        metrics['exit_class'] = 'bad_result'
         return 'invalid_output', None, str(exc), 'ResultError', stdout, metrics
     if payload.get('usage'):
         metrics.update(candidate_cpu_seconds=float(payload['usage'][0]),
@@ -288,7 +305,9 @@ def run_candidate(request, work):
         kind = payload['kind']
         status = ('resource_exceeded' if kind == 'MemoryError' else
                   'invalid_output' if kind == 'OutputError' else 'runtime_error')
+        metrics['exit_class'] = {'MemoryError': 'memory', 'OutputError': 'bad_result'}.get(kind, 'exception')
         return status, None, payload['error'], kind, stdout, metrics
+    metrics['exit_class'] = 'returned'
     return 'ok', payload['result'], None, None, stdout, metrics
 
 
