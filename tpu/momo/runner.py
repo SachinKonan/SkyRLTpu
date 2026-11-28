@@ -4,9 +4,9 @@ dispatch (whenever outstanding work < max_outstanding and budget is left):
     parents = pool.select(k)            # PUCT (sampler score) + per-state job cap + lineage blocking, at dispatch
     adapter = selector(parent writers)  # Thompson over the model x writer table, then the model's next adapter
     reserve parents; charge budget (len(parents) x children programs); put the job on adapter.model's queue
-    a model with max_waiting_per_model jobs already waiting (default 1) is skipped by the selector until one of
-    its slots frees (the others keep dispatching; dispatch pauses only when no model can take a job): parents and
-    model are chosen when work can start, so reserved parents and the table's counts stay fresh
+    fair dispatch: a job for a busy model waits in that model's queue (up to max_waiting_per_model, default 1);
+    when the picked model's queue is full, dispatch waits for it rather than giving the job to another model, so
+    job shares follow the selector, not model speed
 worker (one per slot of each model):
     wait out the model's failure backoff, then
     job -> expander[model].expand(adapter, parents, children) within job_timeout -> graded children
@@ -24,12 +24,12 @@ MOMO-train (train_every_jobs = K > 0; off = the behaviour above, unchanged), per
     (sampled by an older version, or committed during the update) is stale: its programs count for the search, it is
     never trained on. When a model has K pending jobs (and budget is left to sample the result), its update starts as
     a background task: train(job ids, hooks) (TPU: optim_step on the gradients streamed per graded group, then save
-    + commit; Inkling: the shim's /train). While the model updates its queued jobs are HELD (not started: they would
-    sample the old version). When the new weights are ready to publish (hooks.before_publish) every job of that
-    model still in flight (generating or grading) is CANCELLED: budget refunded, parent locks released, not a
-    failure (no backoff, no table record), so the loop re-selects (possibly another model). After the publish
-    (hooks.after_publish) the held jobs start on v+1. Other models never wait: dispatch skips the updating model's
-    held queue in its waiting cap. train_frozen: the same schedule, updates skipped (the clean control).
+    + commit; Inkling: the shim's /train). While it trains the model KEEPS SAMPLING its old weights; those jobs
+    count for the search, never for training. When the new weights are ready to publish (hooks.before_publish) the
+    model's queued jobs are held for the short publish and every job of that model still in flight (generating or
+    grading) is CANCELLED: budget refunded, parent locks released, not a failure (no backoff, no table record), so
+    the loop re-selects. After the publish (hooks.after_publish) held jobs start on v+1, and v+1 jobs count toward
+    the next update. train_frozen: the same schedule, updates skipped (the clean control).
     Each update first checkpoints a train intent (its job ids, expected update index, base state); the checkpoint
     after the update clears it. A run stopped inside train() (lost reply, kill) replays the intent with the SAME job
     ids on --resume, in the background (only that model is held until the replay publishes) (the Inkling shim is idempotent per job_ids; a TPU expander restarts from the
@@ -105,15 +105,18 @@ class Job:
 
 
 class _Hooks:
-    """Passed to Expander.train: before_publish() cancels the model's in-flight jobs; after_publish() lets its held
-    jobs start on the new version."""
+    """Passed to Expander.train. before_publish(): the new weights are ready; hold the model's queued jobs and cancel
+    its jobs still running (they sample the old weights). after_publish(): the new version is live; held jobs start
+    on it and its jobs count toward the next update."""
     def __init__(self, runner: 'MomoRunner', model: str):
         self.runner, self.model = runner, model
 
     async def before_publish(self):
+        self.runner.open[self.model].clear()
         return await self.runner._supersede(self.model)
 
     async def after_publish(self):
+        self.runner.published[self.model] = True
         self.runner.open[self.model].set()
 
 
@@ -125,7 +128,7 @@ class RunConfig:
     eps: float = 0.0                     # win margin on the VALUE scale: the re-grade noise floor (Erdos 1e-9;
                                          # circuit 4e-3 cost ~ 1e-3 in value = 1/(1+cost) at cost ~1)
     max_outstanding: int = 16            # queued + running jobs; keep ~ total slots so parents stay fresh
-    max_waiting_per_model: int = 1       # a model with this many jobs waiting is skipped by the selector (0 = no limit)
+    max_waiting_per_model: int = 1       # queue depth per model; a pick for a full queue makes dispatch wait (0 = no limit)
     max_failures: int = 50               # failed jobs (refunded) before the run aborts
     checkpoint_every: int = 4
     checkpoint_path: str | None = None
@@ -189,6 +192,8 @@ class MomoRunner:
         for e in self.open.values():
             e.set()
         self.superseded = 0                      # jobs cancelled + refunded at a publish of their model
+        self.published: dict[str, bool] = {}     # model -> its running update has published the new version
+        self.blocked: str | None = None          # the selector picked this model while its queue was full
         self.stopping = False
         self.inflight: dict[str, Job] = {}
         self.incarnation = 1                     # +1 per resume (MOMO-train checkpoints persist it)
@@ -218,14 +223,26 @@ class MomoRunner:
         k = min(self.cfg.parents_per_job, rem // self.cfg.children)
         if k <= 0:
             return False
-        healthy = self._open_models()
+        healthy = self._healthy()
         if not healthy:
             return False
+        if self.blocked is not None:
+            if self.blocked not in healthy:
+                self.blocked = None                 # it went into backoff: the pick lapses
+            elif self.queues[self.blocked].qsize() >= self._queue_cap(self.blocked):
+                return False                        # still full: wait (the pick is not given to another model)
         parents = self.pool.select(k)
         if not parents:
             return False
         writers = [self.pool.writer.get(p['id'], '?') for p in parents]
-        adapter = self.sel.choose(writers, allowed_models=healthy)
+        if self.blocked is not None:
+            adapter = self.sel.choose(writers, allowed_models={self.blocked})
+            self.blocked = None
+        else:
+            adapter = self.sel.choose(writers, allowed_models=healthy)
+            if self.queues[adapter.model].qsize() >= self._queue_cap(adapter.model):
+                self.blocked = adapter.model        # fair: dispatch waits until this model has queue room
+                return False
         self.pool.reserve([p['id'] for p in parents])
         self.max_pending_seen = max(self.max_pending_seen, max(self.pool.pending.values()))
         programs = len(parents) * self.cfg.children
@@ -239,19 +256,17 @@ class MomoRunner:
         return True
 
     def _queue_cap(self, model: str) -> int:
-        """Jobs a model may hold waiting: max_waiting_per_model (0 = no limit); while it updates, its slots (the
-        held jobs that start right after the publish)."""
-        if model in self.updating:
-            return self.slots.get(model, 1)
+        """Jobs a model may hold waiting for a free slot: max_waiting_per_model (0 = no limit)."""
         return self.cfg.max_waiting_per_model or 1 << 30
 
-    def _open_models(self) -> set[str]:
-        """Models a new job may go to: healthy and below their waiting cap. A model whose slots and waiting cap are
-        full only stops ITS OWN dispatch: the selector chooses among the others (it used to pause every model)."""
-        return {m for m in self._healthy() if self.queues[m].qsize() < self._queue_cap(m)}
-
     def _room(self) -> bool:
-        return bool(self._open_models())
+        """Fair dispatch: the selector picks among all healthy models; a job for a busy model waits in its queue (up
+        to max_waiting_per_model). When the picked model's queue is full, dispatch WAITS for it instead of giving the
+        job to another model, so each model's share of jobs (and updates) follows the selector, not model speed."""
+        if self.blocked is not None:
+            return self.queues[self.blocked].qsize() < self._queue_cap(self.blocked) \
+                or self.blocked not in self._healthy()
+        return bool(self._healthy())
 
     async def _dispatcher(self):
         while True:
@@ -278,8 +293,7 @@ class MomoRunner:
         if (self.stopping or model in self.updating or len(st['pending']) < self.cfg.train_every_jobs or self.fatal
                 or self._remaining() < self.cfg.children):
             return
-        if not self.cfg.train_frozen:
-            self.open[model].clear()   # at once: the committing worker must not start another old-version job
+        self.published[model] = False  # the model keeps sampling its old weights while it trains
         task = asyncio.create_task(self._update_task(model))
         self.updating[model] = task
 
@@ -315,8 +329,7 @@ class MomoRunner:
             return
         logger.warning('replaying interrupted updates of %s (their jobs held; other models dispatch)', todo)
         for m in todo:
-            if not self.cfg.train_frozen:
-                self.open[m].clear()
+            self.published[m] = False
             self.updating[m] = asyncio.create_task(self._update_task(m))
 
     async def _update(self, model: str):
@@ -328,7 +341,6 @@ class MomoRunner:
         else:
             st['intent'] = dict(jobs=jobs, expected_update=st['update'] + 1, base=dict(st['state']))
             self.checkpoint()          # before train(): a lost reply or a kill replays these job ids on --resume
-            self.open[model].clear()   # hold this model's queued jobs: they would sample the old version
             try:
                 info = await asyncio.wait_for(self.exp[model].train(jobs, _Hooks(self, model)),
                                               self.cfg.update_timeout) or {}
@@ -471,9 +483,11 @@ class MomoRunner:
         if model in self.train:
             st = self.train[model]
             version = self.exp[model].job_version(job.ext)
-            # current = the version the expander serves now and the model is not between its cut and its publish
-            # (after the publish, v+1 jobs count for the next update even while the writeback wait still runs)
-            if version is not None and version == self.exp[model].version and self.open[model].is_set():
+            # current = sampled by the version the expander serves now, and not committed while that version is
+            # being replaced (an update that has not published yet: its data is already cut). After the publish,
+            # v+1 jobs count for the next update even while the writeback wait still runs.
+            if (version is not None and version == self.exp[model].version
+                    and (model not in self.updating or self.published.get(model))):
                 st['pending'].append(job.ext)
             else:                  # sampled by an older version, or committed while the model updates: search only
                 st['stale'] = st.get('stale', 0) + 1

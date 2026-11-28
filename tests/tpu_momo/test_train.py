@@ -218,8 +218,10 @@ def test_interrupted_update_is_replayed_with_the_same_jobs_while_other_models_ru
     replay = next(e for e in events2 if e[0] == 'train' and e[1] == 'gemma')
     assert list(replay[2]) == intent                       # same job ids
     pub = next(i for i, e in enumerate(events2) if e[0] == 'publish' and e[1] == 'gemma')
-    assert not [e for e in events2[:pub] if e[0] == 'start' and e[1] == 'gemma']   # gemma held until it publishes
     assert [e for e in events2[:pub] if e[0] == 'start' and e[1] == 'qwen']        # qwen did not wait for it
+    early = {e[2] for e in events2[:pub] if e[0] == 'start' and e[1] == 'gemma'}    # gemma kept sampling v0
+    trained = {j for u in out['updates']['gemma'] for j in u['jobs']}
+    assert not early & (trained - set(intent))             # ... but those jobs never trained the next version
     assert r2.incarnation == 2 and out['updates']['gemma'][0]['jobs'] == intent
 
 
@@ -312,27 +314,24 @@ def test_rollout_parent_keeps_the_trajectory_group(monkeypatch):
     assert back.builder is None and back.env_group_builder().logging_tags() == ['circuit']
 
 
-def test_hold_blocks_starts_during_an_update_and_caps_the_held_queue(sources, tmp_path):
-    # gemma jobs are fast and the update slow: without the hold many gemma jobs would start (and finish) on the old
-    # version during the update; with it only jobs that left the hold before it closed (<= slots) can start.
+def test_a_training_model_keeps_sampling_its_old_weights_for_the_search_only(sources, tmp_path):
+    """No hold while a model trains: its jobs keep running on the old version; jobs that commit before the publish
+    are search-only (stale), jobs still running at the publish are cancelled; neither ever trains a version."""
     r, events = make(sources, tmp_path, script=['gemma'] * 40, jobs=16, every=2, slots=2)
     g = r.exp['gemma']
     g.sleep = 0.002
-    seen = []
-
-    async def slow(exp):
-        for _ in range(30):
-            seen.append(r.queues['gemma'].qsize())
-            await asyncio.sleep(0.01)
-    g.on_train = slow
+    g.train_delay = 0.2
     out = asyncio.run(r.run())
     tr = [i for i, e in enumerate(events) if e[0] == 'train']
     pub = [i for i, e in enumerate(events) if e[0] == 'publish']
-    for a, b in zip(tr, pub):
-        started = [e for e in events[a:b] if e[0] == 'start' and e[1] == 'gemma']
-        assert len(started) <= 2, started
-    assert seen and max(seen) <= 2                      # held queue capped at the model's slots
-    assert out['completed_programs'] == 16 * 8 * 4
+    during = {e[2] for a, b in zip(tr, pub) for e in events[a:b] if e[0] == 'start'}
+    assert len(during) > 2                                  # it kept sampling while it trained
+    trained = {j for u in out['updates']['gemma'] for j in u['jobs']}
+    assert not during & trained
+    rows = {row['job_ext']: row for row in map(json.loads, open(tmp_path / 'jobs.jsonl'))}
+    for u in out['updates']['gemma']:                       # every trained job was sampled by the version it trains
+        assert {rows[j]['update'] for j in u['jobs']} == {u['update'] - 1}
+    assert out['stale_jobs']['gemma'] >= 1 and out['completed_programs'] == 16 * 8 * 4
 
 
 def test_cancelled_error_inside_train_stops_the_run(sources, tmp_path):

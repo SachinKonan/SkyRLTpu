@@ -413,9 +413,9 @@ def test_commit_counts_one_visit_per_rollout(pool_sources):
     assert [pool.n.get(a, 0) for a in anc] == [x + 32 for x in a0]
 
 
-def test_a_full_model_does_not_stall_the_others(pool_sources):
-    """qwen (1 slot, slow) is always preferred; once its slot and waiting spot are full the selector takes gemma
-    instead of pausing every model until a qwen job ends."""
+def test_a_pick_for_a_busy_model_waits_for_it(pool_sources):
+    """Fair dispatch: qwen (1 slot, slow) is always the selector's pick; when its slot and queue are full the job
+    WAITS for qwen instead of going to the idle, fast gemma, so the job share follows the selector, not speed."""
     events = []
 
     class Timed(FakeExpander):
@@ -428,13 +428,11 @@ def test_a_full_model_does_not_stall_the_others(pool_sources):
             await asyncio.sleep(self.delay)
             return await super().expand(adapter, parents, children)
 
-    runner, checks, ref = build(pool_sources, 12 * 256, max_out=8)
-    runner.exp = {'gemma': Timed('gemma', 0.005, ref, {'gemma': 0.5, 'qwen': 0.5}, checks, seed=0),
-                  'qwen': Timed('qwen', 0.3, ref, {'gemma': 0.5, 'qwen': 0.5}, checks, seed=1)}
+    runner, checks, ref = build(pool_sources, 6 * 256, max_out=8)
+    runner.exp = {'gemma': Timed('gemma', 0.001, ref, {'gemma': 0.5, 'qwen': 0.5}, checks, seed=0),
+                  'qwen': Timed('qwen', 0.05, ref, {'gemma': 0.5, 'qwen': 0.5}, checks, seed=1)}
     runner.slots = {'gemma': 1, 'qwen': 1}
     runner.sel.choose_model = lambda writers, allowed_models=None: 'qwen' if 'qwen' in allowed_models else 'gemma'
     asyncio.run(runner.run())
-    gem = [e for e in events if e[1] == 'gemma']
-    assert runner.completed_programs == 12 * 256
-    assert len(gem) >= 8, 'gemma must keep working while qwen is full'
-    assert all(q.qsize() == 0 for q in runner.queues.values())
+    assert runner.completed_programs == 6 * 256
+    assert [e[1] for e in events] == ['qwen'] * 6          # gemma never got qwen's picks
