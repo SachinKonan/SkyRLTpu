@@ -8,7 +8,8 @@ set -euo pipefail
 NAME=$1; STEPS=$2; LORA_SEED=${3:-1}
 CODE=/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling/code
 PY=/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling/venv/bin/python
-RUN=/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling-runs/$NAME
+# LAUNCH_RUN_ROOT / LAUNCH_DRY=1: test the whole env setup in a scratch root and stop before the client starts.
+RUN=${LAUNCH_RUN_ROOT:-/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling-runs}/$NAME
 REG=/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling/ops/registry.json
 mkdir -p "$RUN"
 # Code pinning: the first launch records the deployed snapshots in $RUN/code.pin; every later (re)start of this run
@@ -17,20 +18,47 @@ mkdir -p "$RUN"
 PIN="$RUN/code.pin"
 if [ -z "${LAUNCH_PINNED:-}" ]; then
   if [ ! -f "$PIN" ]; then
-    REL=$(readlink -f "$CODE/current")   # one read of the release link: skyrl and discover always from the same deploy
-    printf 'PIN_SKYRL=%s\nPIN_DISCOVER=%s\n' "$(readlink -f "$REL/skyrl")" "$(readlink -f "$REL/discover")" > "$PIN.tmp"
+    if [[ "${TTD_RECIPE:-}" == newenvs ]]; then
+      # New-env campaign (envs, 2026-11-28): client code = the campaign's FROZEN SkyRL tree + its discover submodule
+      # (NEWENVS_FROZEN), so prompts, cue, extra rule and grader hashes are the on-prem runs'. That tree has no
+      # tpu/tinker_inkling, so this launcher and its helpers are snapshotted into the run dir (PIN_LAUNCH_DIR).
+      F=$(readlink -f "${NEWENVS_FROZEN:?TTD_RECIPE=newenvs needs NEWENVS_FROZEN}")
+      [ -f "$F/tpu/run_ttd_ensemble.py" ] && [ -d "$F/third_party/discover/ttt_discover" ] \
+        || { echo "refused: $F is not a SkyRL tree with third_party/discover"; exit 2; }
+      SRC=$(dirname "$(readlink -f "$0")")
+      mkdir -p "$RUN/launcher"
+      cp "$SRC/launch_run.sh" "$SRC/diag_run.py" "$SRC/portmap.py" "$SRC/write_registry.py" "$RUN/launcher/"
+      printf 'PIN_SKYRL=%s\nPIN_DISCOVER=%s\nPIN_LAUNCH_DIR=%s\n' "$F" "$(readlink -f "$F/third_party/discover")" \
+        "$RUN/launcher" > "$PIN.tmp"
+    else
+      REL=$(readlink -f "$CODE/current")   # one read of the release link: skyrl and discover always from the same deploy
+      printf 'PIN_SKYRL=%s\nPIN_DISCOVER=%s\n' "$(readlink -f "$REL/skyrl")" "$(readlink -f "$REL/discover")" > "$PIN.tmp"
+    fi
     mv "$PIN.tmp" "$PIN"
   fi
+  PIN_LAUNCH_DIR=""
   # shellcheck disable=SC1090
   . "$PIN"
-  [ -f "$PIN_SKYRL/tpu/tinker_inkling/launch_run.sh" ] && [ -d "$PIN_DISCOVER/ttt_discover" ] \
-    || { echo "[launch_run] pinned code missing: $PIN_SKYRL / $PIN_DISCOVER"; exit 1; }
-  echo "[launch_run] code pinned: $PIN_SKYRL $PIN_DISCOVER"
-  export LAUNCH_PINNED=1 PIN_SKYRL PIN_DISCOVER
-  exec /bin/bash "$PIN_SKYRL/tpu/tinker_inkling/launch_run.sh" "$@"
+  PIN_LAUNCH_DIR="${PIN_LAUNCH_DIR:-$PIN_SKYRL/tpu/tinker_inkling}"
+  [ -f "$PIN_LAUNCH_DIR/launch_run.sh" ] && [ -d "$PIN_DISCOVER/ttt_discover" ] \
+    || { echo "[launch_run] pinned code missing: $PIN_LAUNCH_DIR / $PIN_DISCOVER"; exit 1; }
+  echo "[launch_run] code pinned: $PIN_SKYRL $PIN_DISCOVER (launcher $PIN_LAUNCH_DIR)"
+  export LAUNCH_PINNED=1 PIN_SKYRL PIN_DISCOVER PIN_LAUNCH_DIR
+  exec /bin/bash "$PIN_LAUNCH_DIR/launch_run.sh" "$@"
 fi
 WT=$PIN_SKYRL
 DISC=$PIN_DISCOVER
+LDIR="${PIN_LAUNCH_DIR:-$WT/tpu/tinker_inkling}"
+O=/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling/ops
+if [[ "${TTD_RECIPE:-}" == newenvs ]]; then
+  # The Inkling client needs two run_ttd_ensemble.py changes (67a422ed: '|' model-spec separator for the Mini id;
+  # edef388b: no Ray connect for tpu.science.training_env envs = AHC). Refuse a frozen tree without them rather than
+  # start a run that parses the model id wrong or hangs on Ray.
+  grep -q 'split("|" if "|" in spec else ":")' "$WT/tpu/run_ttd_ensemble.py" \
+    || { echo "refused: $WT/tpu/run_ttd_ensemble.py lacks the '|' model-spec parse (67a422ed)"; exit 2; }
+  grep -q 'tpu.science.training_env" and os.environ.get("RAY_ADDRESS")' "$WT/tpu/run_ttd_ensemble.py" \
+    || { echo "refused: $WT/tpu/run_ttd_ensemble.py connects to Ray for science envs (needs edef388b)"; exit 2; }
+fi
 
 # Tinker key from ~/.bashrc (never printed).
 # TINKER_KEY=2 (user 2026-11-25): the second key (TINKER_API_KEY_2, the user's other org) -- its own free-tier training
@@ -68,8 +96,18 @@ elif [[ "$GRADE_FARMS" == inkc ]]; then
   REG=/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling/ops/registry-inkc.json PORT_BASE=27880
   INK_FARMS_JSON="${INKC_FARMS_JSON:-/scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/inkling/ink-circuit-farms.json}"
   [ -f "$INK_FARMS_JSON" ] || { echo "refused: $INK_FARMS_JSON missing"; exit 2; }
+elif [[ "$GRADE_FARMS" == newenvs-kakeya || "$GRADE_FARMS" == newenvs-ahc ]]; then
+  # New-env grading (envs, 2026-11-28): Kakeya on the grading-only egl3 kgfarms (tunnel-newenvs kakeya, 28101..),
+  # AHC on the 6iuv AHC farms (tunnel-newenvs ahc, 28201..). Same sticky ports as the tunnel (write_registry.py).
+  NL=/scratch/gpfs/ZHUANGL/sk7524/rq4-local/newproblems/launch/discovery
+  REG=$O/registry-${GRADE_FARMS}.json
+  if [[ "$GRADE_FARMS" == newenvs-kakeya ]]; then INK_FARMS_JSON=$NL/ink-kakeya-farms.json PORT_BASE=28100
+  else INK_FARMS_JSON=$NL/ahc-farms.json PORT_BASE=28200; fi
+  [ -f "$INK_FARMS_JSON" ] || { echo "refused: $INK_FARMS_JSON missing"; exit 2; }
 fi
-python3 - "$REG" "$GRADE_FARMS" "${INK_FARMS_JSON:-}" "$PORT_BASE" <<'PY'
+if [[ "$GRADE_FARMS" == newenvs-* ]]; then
+  python3 "$LDIR/write_registry.py" "$INK_FARMS_JSON" "$REG" "$PORT_BASE"
+else python3 - "$REG" "$GRADE_FARMS" "${INK_FARMS_JSON:-}" "$PORT_BASE" <<'PY'
 import json, os, sys, time
 reg, which = sys.argv[1], sys.argv[2]
 if which in ('ink', 'inkc', 'v5p'):
@@ -83,6 +121,7 @@ else:
 tmp = reg + '.tmp%d' % os.getpid(); json.dump(dict(time=time.time(), farms=farms), open(tmp, 'w')); os.replace(tmp, reg)
 print(f'[launch_run] grading registry {reg}: {len(farms)} farms')
 PY
+fi
 NFARMS=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))['farms']))" "$REG")
 
 export PYTHONPATH="$DISC:$WT:$WT/tpu"
@@ -198,22 +237,48 @@ elif [[ "${TTD_RECIPE:-}" == circuit-fix ]]; then
   # No trainer ingress: a dead URL only makes science evaluate() take the transport path (farm-list refreshes from it
   # fail quietly; grades go to the open-grading registry farms). No Ray (run_ttd_ensemble skips connect without RAY_ADDRESS).
   export SKYRL_GRADING_URL=http://127.0.0.1:9 SCIENCE_WORKER_ROOT="$RUN/science-worker"
+# --- TTD_RECIPE=newenvs (envs, 2026-11-28; launch only on the user's go): Kakeya-128 / AHC024 phase 1. Inkling's own
+# production settings come from the campaign registry (tpu/newenvs/registry.py run_client_env + grading routing), written
+# per run to NEWENVS_ENV_FILE; it is sourced LAST so it wins over everything above. Only the Tinker/client mechanics above
+# (pipelining, resume, diagnostics, model-spec guard) stay this launcher's.
+elif [[ "${TTD_RECIPE:-}" == newenvs ]]; then
+  [ -f "${NEWENVS_ENV_FILE:-}" ] || { echo "refused: NEWENVS_ENV_FILE=${NEWENVS_ENV_FILE:-} missing"; exit 2; }
+  [[ "$GRADE_FARMS" == newenvs-* ]] || { echo "refused: newenvs runs grade on GRADE_FARMS=newenvs-kakeya|newenvs-ahc"; exit 2; }
+  unset TTD_ERDOS_RECORD TTD_ERDOS_CVXPY_SOLVERS TTD_ERDOS_PROMPT TTD_ERDOS_ANSWER_RULES TTD_INIT_STATE_SEED \
+        TTD_GRADE_SEED TTD_GRADE_BUDGET_S TTD_ERDOS_PROMPT_CPUS TTD_FCALGO_MAX_CASES
+  export TTD_ELITE_SLOTS=0 TTD_CROSS_WEIGHT=0 TTD_RESTART_RATIO=0
+  set -a
+  # shellcheck disable=SC1090
+  . "$NEWENVS_ENV_FILE"
+  set +a
+  if [[ "$TTD_ENV" == science_ahc ]]; then
+    # As circuit-fix: no Ray, no trainer ingress -- a dead ingress URL makes tpu.science.training_env grade through the
+    # open-grading transport (the registry farms). Not set by the env file, so setting it after the source is safe.
+    export SKYRL_GRADING_URL=http://127.0.0.1:9 SCIENCE_WORKER_ROOT="$RUN/science-worker"
+  fi
+  # The env file must describe THIS run on THIS launcher's registry.
+  [[ "$SKYRL_RUN_ID" == "$NAME" && "$NUM_EPOCHS" == "$STEPS" && "$TTD_M0_LORA_SEED" == "$LORA_SEED" ]] \
+    || { echo "refused: env file is for $SKYRL_RUN_ID / $NUM_EPOCHS steps / seed $TTD_M0_LORA_SEED, not $NAME $STEPS $LORA_SEED"; exit 2; }
+  [[ "$SKYRL_GRADING_REGISTRY" == "$REG" ]] || { echo "refused: env registry $SKYRL_GRADING_REGISTRY != $REG"; exit 2; }
+  [[ "$TTD_ENSEMBLE_MODELS" == "thinkingmachines/Inkling-2-Mini:peft:65536:free|"* ]] || { echo "refused: not the free Mini"; exit 2; }
+  export TTD_RUN_DIR="$RUN" EXPERIMENT_NAME="$NAME" WANDB_PROJECT=tinker-inkling-newenvs
 elif [[ -n "${TTD_RECIPE:-}" ]]; then
   echo "refused: unknown TTD_RECIPE=$TTD_RECIPE"; exit 2
 fi
 export SKYRL_GRADING_MAX_INFRA_RETRIES=8 SKYRL_GRADING_LONG_POLL_SECONDS=20
 export SKYRL_GRADING_JOURNAL="$RUN/grading-journal.jsonl" SKYRL_GRADING_EVENTS="$RUN/grading-events.jsonl"
 
-env | grep -E '^(TTD_|GROUP|NUM_|LEARNING|LORA|CONTEXT|EVAL|SKYRL_|KL_)' | sort > "$RUN/env.txt"
+env | grep -E '^(TTD_|GROUP|NUM_|LEARNING|LORA|CONTEXT|EVAL|SKYRL_|KL_|KAKEYA_|SCIENCE_)' | sort > "$RUN/env.txt"
 echo "CODE_SKYRL=$(readlink -f "$WT")" >> "$RUN/env.txt"; echo "CODE_DISCOVER=$(readlink -f "$DISC")" >> "$RUN/env.txt"
 echo "run $NAME steps $STEPS lora_seed $LORA_SEED grade_seed ${TTD_GRADE_SEED:-none (plain run())} -> $RUN"
+if [[ "${LAUNCH_DRY:-0}" == 1 ]]; then echo "[launch_run] LAUNCH_DRY=1: env written to $RUN/env.txt; client not started"; exit 0; fi
 cd "$WT"
 # Diagnostics: tracebacks on native crashes / fatal signals, unbuffered output, and the exit status recorded.
 export PYTHONFAULTHANDLER=1 PYTHONUNBUFFERED=1
 export DIAG_DIR="$RUN/diag"; mkdir -p "$DIAG_DIR"
 set +e
 # Forensics wrapper (same client; logs signals, kills, exits, heartbeats to $DIAG_DIR).
-"$PY" -X faulthandler -W ignore::DeprecationWarning "$WT/tpu/tinker_inkling/diag_run.py" &
+"$PY" -X faulthandler -W ignore::DeprecationWarning "$LDIR/diag_run.py" &
 PID=$!
 echo "[launch_run] client pid $PID (pgid $(ps -o pgid= -p $PID | tr -d ' '), sid $(ps -o sid= -p $PID | tr -d ' '))"
 # strace: every signal delivered to any thread (with sender pid/uid for catchable ones) and how the process ends.
