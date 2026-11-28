@@ -23,6 +23,10 @@ PROTOCOL = Config.from_env()
 # Server-side long poll per generation result request (seconds).
 LONG_POLL_S = 20
 
+# cancel_inflight_on_commit: a group failing this soon after we asked its farm to cancel our work was cancelled by
+# us, not by the farm; it is never charged as a farm failure (no pause, no probe, no lease loss).
+COMMIT_CANCEL_WINDOW_S = 60
+
 
 class BorrowingProtocolError(RuntimeError):
     pass
@@ -112,6 +116,7 @@ class Borrower:
         self.phase_deadline = 0
         self.phase_watchdog = None
         self.required_contract = None
+        self.commit_cancel_until = 0.0
 
     def update_urls(self, model, urls):
         if not self.settings.external_pool_updates:
@@ -546,16 +551,32 @@ class Borrower:
                 lease.lost.set()
                 self._event('generation_failed', service=lease.url, reason=type(exc).__name__)
                 return None
+            if time.monotonic() < self.commit_cancel_until:
+                # We asked this farm to cancel our work (cancel_remote_work): our cancel, not a farm failure.
+                self._event('generation_commit_cancelled', service=lease.url, request_id=request_id,
+                            reason=type(exc).__name__)
+                return None
             self._request_failed(lease, exc)
             return None
         finally:
             for pending in (request, watcher):
                 if pending is not None and not pending.done():
                     pending.cancel()
-            await asyncio.gather(*(t for t in (request, watcher) if t is not None), return_exceptions=True)
-            async with self.changed:
+            try:
+                await asyncio.gather(*(t for t in (request, watcher) if t is not None), return_exceptions=True)
+            finally:
+                # Always released, even when a second cancel interrupts the wait above: a skipped decrement would
+                # hold every lease.active == 0 drain (end(), _release) forever. Notify without awaiting the lock.
                 lease.active -= 1
+                self._notify_soon()
+
+    def _notify_soon(self):
+        async def notify():
+            async with self.changed:
                 self.changed.notify_all()
+        task = asyncio.get_running_loop().create_task(notify())
+        _CANCELS.add(task)  # keep a reference until it ran
+        task.add_done_callback(_CANCELS.discard)
 
     async def _direct_generation(self, lease, body):
         # REMOVE once every farm advertises generation_protocol 1 (rollout fallback for old farms).
@@ -693,6 +714,8 @@ class Borrower:
         lease = self.lease
         if lease is None or lease.lost.is_set():
             return 0
+        # Groups the farm now fails were cancelled by us: generate() must not charge them to the farm.
+        self.commit_cancel_until = time.monotonic() + COMMIT_CANCEL_WINDOW_S
         try:
             response = await self.http.post(lease.url + '/skyrl/v1/lease/cancel_work', headers=lease.headers,
                                             json={'reason': reason}, timeout=self.settings.external_pool_rpc_timeout)

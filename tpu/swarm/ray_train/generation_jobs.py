@@ -107,7 +107,17 @@ class GenerationJobs:
                 self._finish(entry, 'failed', error=f'{type(exc).__name__}: {getattr(exc, "detail", exc)}'[:512],
                              status=status)
 
+        def ended(task):
+            # A task cancelled before body() ever ran never reaches _finish: end it here, or the entry stays
+            # 'queued' forever (and its cancel_reason keeps blocking the TTL from cancelling it again).
+            if entry['state'] not in FINAL:
+                if task.cancelled():
+                    self._finish(entry, 'cancelled', error=entry.get('cancel_reason') or 'cancelled')
+                else:
+                    self._finish(entry, 'failed', error=f'request ended without a result: {task.exception()!r}'[:512])
+
         entry['task'] = asyncio.create_task(body())
+        entry['task'].add_done_callback(ended)
         return 202, self.view(entry)
 
     def _finish(self, entry, state, *, result=None, error=None, status=None):
