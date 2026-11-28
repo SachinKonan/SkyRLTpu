@@ -75,7 +75,8 @@ case "$cmd" in
     echo "started tinker-tunnel-v5p";;
   tunnel-newenvs)  # new-env grading farms (envs' lists): tunnel-newenvs kakeya (ports 28101..) | ahc (ports 28201..)
     P=${1:?kakeya or ahc}; NL=/scratch/gpfs/ZHUANGL/sk7524/rq4-local/newproblems/launch/discovery
-    case "$P" in kakeya) L=$NL/ink-kakeya-farms.json B=28100;; ahc) L=$NL/ahc-farms.json B=28200;; *) echo "kakeya or ahc"; exit 2;; esac
+    case "$P" in kakeya) L=$NL/ink-kakeya-farms.json B=28100;; ahc) L=$NL/ahc-farms.json B=28200;;
+                 janestreet) L=$NL/js-farms.json B=28300;; *) echo "kakeya, ahc or janestreet"; exit 2;; esac
     pkill -u "$(id -u)" -f "^ssh .*-L 127\.0\.0\.1:$((B + 1)):" 2>/dev/null || true
     sleep 2
     start_unit "tinker-tunnel-newenvs-$P" always --setenv=INK_FARMS="$L" --setenv=PORT_BASE="$B" \

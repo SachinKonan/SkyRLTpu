@@ -96,12 +96,14 @@ elif [[ "$GRADE_FARMS" == inkc ]]; then
   REG=/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling/ops/registry-inkc.json PORT_BASE=27880
   INK_FARMS_JSON="${INKC_FARMS_JSON:-/scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/inkling/ink-circuit-farms.json}"
   [ -f "$INK_FARMS_JSON" ] || { echo "refused: $INK_FARMS_JSON missing"; exit 2; }
-elif [[ "$GRADE_FARMS" == newenvs-kakeya || "$GRADE_FARMS" == newenvs-ahc ]]; then
+elif [[ "$GRADE_FARMS" == newenvs-kakeya || "$GRADE_FARMS" == newenvs-ahc || "$GRADE_FARMS" == newenvs-janestreet ]]; then
   # New-env grading (envs, 2026-11-28): Kakeya on the grading-only egl3 kgfarms (tunnel-newenvs kakeya, 28101..),
   # AHC on the 6iuv AHC farms (tunnel-newenvs ahc, 28201..). Same sticky ports as the tunnel (write_registry.py).
   NL=/scratch/gpfs/ZHUANGL/sk7524/rq4-local/newproblems/launch/discovery
   REG=$O/registry-${GRADE_FARMS}.json
+  # Jane Street (envs 2026-11-28): the JS TPU graders listed in js-farms.json, tunnel ports 28301.. (tunnel-newenvs janestreet).
   if [[ "$GRADE_FARMS" == newenvs-kakeya ]]; then INK_FARMS_JSON=$NL/ink-kakeya-farms.json PORT_BASE=28100
+  elif [[ "$GRADE_FARMS" == newenvs-janestreet ]]; then INK_FARMS_JSON=$NL/js-farms.json PORT_BASE=28300
   else INK_FARMS_JSON=$NL/ahc-farms.json PORT_BASE=28200; fi
   [ -f "$INK_FARMS_JSON" ] || { echo "refused: $INK_FARMS_JSON missing"; exit 2; }
 fi
@@ -243,7 +245,7 @@ elif [[ "${TTD_RECIPE:-}" == circuit-fix ]]; then
 # (pipelining, resume, diagnostics, model-spec guard) stay this launcher's.
 elif [[ "${TTD_RECIPE:-}" == newenvs ]]; then
   [ -f "${NEWENVS_ENV_FILE:-}" ] || { echo "refused: NEWENVS_ENV_FILE=${NEWENVS_ENV_FILE:-} missing"; exit 2; }
-  [[ "$GRADE_FARMS" == newenvs-* ]] || { echo "refused: newenvs runs grade on GRADE_FARMS=newenvs-kakeya|newenvs-ahc"; exit 2; }
+  [[ "$GRADE_FARMS" == newenvs-* ]] || { echo "refused: newenvs runs grade on GRADE_FARMS=newenvs-kakeya|newenvs-ahc|newenvs-janestreet"; exit 2; }
   unset TTD_ERDOS_RECORD TTD_ERDOS_CVXPY_SOLVERS TTD_ERDOS_PROMPT TTD_ERDOS_ANSWER_RULES TTD_INIT_STATE_SEED \
         TTD_GRADE_SEED TTD_GRADE_BUDGET_S TTD_ERDOS_PROMPT_CPUS TTD_FCALGO_MAX_CASES
   export TTD_ELITE_SLOTS=0 TTD_CROSS_WEIGHT=0 TTD_RESTART_RATIO=0
@@ -268,7 +270,7 @@ fi
 export SKYRL_GRADING_MAX_INFRA_RETRIES=8 SKYRL_GRADING_LONG_POLL_SECONDS=20
 export SKYRL_GRADING_JOURNAL="$RUN/grading-journal.jsonl" SKYRL_GRADING_EVENTS="$RUN/grading-events.jsonl"
 
-env | grep -E '^(TTD_|GROUP|NUM_|LEARNING|LORA|CONTEXT|EVAL|SKYRL_|KL_|KAKEYA_|SCIENCE_)' | sort > "$RUN/env.txt"
+env | grep -E '^(TTD_|GROUP|NUM_|LEARNING|LORA|CONTEXT|EVAL|SKYRL_|KL_|KAKEYA_|SCIENCE_|JANESTREET_)' | sort > "$RUN/env.txt"
 echo "CODE_SKYRL=$(readlink -f "$WT")" >> "$RUN/env.txt"; echo "CODE_DISCOVER=$(readlink -f "$DISC")" >> "$RUN/env.txt"
 echo "run $NAME steps $STEPS lora_seed $LORA_SEED grade_seed ${TTD_GRADE_SEED:-none (plain run())} -> $RUN"
 if [[ "${LAUNCH_DRY:-0}" == 1 ]]; then echo "[launch_run] LAUNCH_DRY=1: env written to $RUN/env.txt; client not started"; exit 0; fi
