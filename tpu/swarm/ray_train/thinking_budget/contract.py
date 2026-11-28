@@ -23,6 +23,9 @@ MARKERS = {"qwen3.5-27b": ("<think>", "</think>"),
 # through to TokensWithLogprobs (metadata only; algorithm unchanged).
 # Discover aa3d331: the fixed budget moves into _fixed_budget; TTD_FIXED_BUDGET_FIT=1 shrinks
 # thinking and total by the prompt overflow instead of failing (unset: unchanged).
+# Discover agent/newenvs (bc05f96, integrator-reviewed 2026-11-27): the injected close / close + answer cue go
+# through _close_tokens / _close_and_cue_tokens (TTD_ANSWER_CUE; default = the Python cue, byte-identical to
+# FORMATS), and _native_group sends that text as forced_thinking_transition. The helpers are pinned too.
 # Whitespace/line-number changes do not change these hashes. Update the Discover
 # commit, these fingerprints, and the parent gitlink together after reviewing
 # changes to these methods. To print replacement hashes from the repo root:
@@ -31,11 +34,15 @@ METHODS = {
     '_think_budget': '9f6f088662ef0e4b2c00eacff7991a912c393b16a34e7f07d4e94a3b5750ea4c',
     '_output_limit': '62735ba66feb06b03d7ea2914d0619922f95354a672a12bfe42b6966543d0d6f',
     '_fixed_budget': '6370980f10248654ce39ac8df026b7dd5f7536bc422892a66e6f7a18f8285a72',
+    '_close_tokens': '32887e2a0bb5bc1c4f23f44b08a2a64fa087a3919535c0fcb444b72ffb0f0127',
+    '_answer_cue': 'd405089f48f9bc4329cb2f41aed5a8056abde306cdb5b415dce4f6b462879be5',
+    '_forced_transition_text': '9cb9b40e2f714677c425a887920597a2444712b2bfb687f8e1af66b3da75bc05',
+    '_close_and_cue_tokens': 'caa2628548a6574985d03c5fe59a96e9096533a71238b5461b0755836cfd231e',
     '_sample': 'cb859a2d12d53fbe1b91c2460e77f4e38bf4e59b1f08536dfcf29ac9d7664505',
     '__call__': '8b5173e56b4fd5e31a5fc291136141d16ff0f4a18e12e0ef5e844bc94e28593c',
-    '_two_phase': '749cf18a5eabb14b3b97812a529b3f0597bb91dc8aa7769e2f6243c2ddc430ca',
-    'sample_group': 'dc9462b3cecc6713178e561ac34fa80973dd0f32bf5b0d9411c60c500cb54ef9',
-    '_native_group': '0560f04c454a965fb4a92c4db17e3305381da6bcb249a5b3698adea318edd92c',
+    '_two_phase': '2c14726791cbf08463374944f8c6ce6bc449315961111dafd8afce9336fa7b14',
+    'sample_group': '472aa3e0eaf284781e2f5ec1cb4512e763dfbe2d5aad1b962a0c9ce1280b3d6c',
+    '_native_group': '2e3d5af249d6e3fc881c3f5d7a26b1a95888b19cf38359b6f4ca42219359d54c',
 }
 CONSTANTS = {"THINK_CLOSE", "THINK_CLOSE_MARKER", "ANSWER_CUE"}
 

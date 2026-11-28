@@ -217,6 +217,10 @@ class ExternalInferenceClient:
         native_budget = getattr(request.sampling_params, "thinking_token_budget", None)
         if native_budget is not None:
             payload["thinking_token_budget"] = native_budget
+            # The client's forced close + answer cue (TTD_ANSWER_CUE); absent = the farm's default (Python) cue.
+            transition = getattr(request.sampling_params, "forced_thinking_transition", None)
+            if transition is not None:
+                payload["forced_thinking_transition"] = transition
         # Forward stop conditions (previously dropped: clients only stopped on
         # the model's EOS). Ints are token ids, strings are text stops.
         if request.sampling_params.stop:

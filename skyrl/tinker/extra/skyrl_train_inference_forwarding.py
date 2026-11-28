@@ -131,6 +131,10 @@ class SkyRLTrainInferenceForwardingClient:
         native_budget = getattr(sp, "thinking_token_budget", None)
         if native_budget is not None:
             payload["thinking_token_budget"] = native_budget
+            # The client's forced close + answer cue (TTD_ANSWER_CUE); absent = the farm's default (Python) cue.
+            transition = getattr(sp, "forced_thinking_transition", None)
+            if transition is not None:
+                payload["forced_thinking_transition"] = transition
         # SamplingParams.stop is polymorphic (list[str] | list[int]).
         stop = getattr(sp, "stop", None)
         if stop:

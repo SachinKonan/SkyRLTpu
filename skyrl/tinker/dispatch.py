@@ -238,6 +238,7 @@ class ReplaySamplingParams:
     top_k: int
     top_p: float
     thinking_token_budget: int | None = None
+    forced_thinking_transition: str | None = None
 
 
 @dataclass(frozen=True)
@@ -276,6 +277,7 @@ def replay_request_from_sample_input(sample_input: types.SampleInput) -> ReplayS
             top_k=sp.top_k,
             top_p=sp.top_p,
             thinking_token_budget=sp.thinking_token_budget,
+            forced_thinking_transition=sp.forced_thinking_transition,
         ),
         prompt_logprobs=bool(sample_input.prompt_logprobs),
         sampling_session_id=sample_input.sampling_session_id,
