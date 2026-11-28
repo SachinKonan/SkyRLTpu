@@ -20,10 +20,12 @@ from pathlib import Path
 FAMILY = 'janestreet'
 CONTRACT = 'janestreet-v1'
 TTD_ENV = 'janestreet_online_update'
-EVALUATOR_COMMIT = '0beb542'          # js-online-eval agent/js-online-eval, vendored byte-identical into evaluator/
+EVALUATOR_COMMIT = '9228e2e'          # js-online-eval agent/js-online-eval, vendored byte-identical into evaluator/
 HERE = Path(__file__).resolve().parent
 EVALUATOR = HERE / 'evaluator'
 SEED_RULE = EVALUATOR / 'prompts' / 'seed_evgenia_rule.py'
+# envsjs's candidate-facing prompt, written against the implemented interface (placeholders N_DAYS, WALL_LIMIT_S, SOURCE_CAP).
+PROMPT = EVALUATOR / 'prompts' / 'janestreet_online_update.md'
 
 # The stack the reproduction gate and parity were measured on (envsjs, running v6e worker, 2026-11-28): python 3.10.12,
 # jax/jaxlib 0.4.38, numpy 2.2.6, libtpu 0.0.7, libtpu-nightly 0.1.dev20241010+nightly.cleanup. Another stack is a new
@@ -66,7 +68,9 @@ ARCHS = ('stacked', 'dense')
 MEMBERS = 3
 
 # Readiness: the seed rule (Evgenia's) graded on every chip must reproduce the calibration's r2_base.
-READINESS_TOLERANCE = 1e-6   # envsjs: regrades are bitwise identical; a misconfiguration moves R^2 by >= 1e-3
+READINESS_TOLERANCE = 1e-9   # envsjs: all 32 v6e chips bitwise identical; chip types differ by ~8e-7, a misconfiguration by >= 1e-3
+# Grading is v6e only, and the calibration must come from the same chip type (its device_kind).
+DEVICE_KIND = 'TPU v6 lite'
 # Per-host state (sockets, locks, staged data, venv): one Jane Street farm per host.
 STATE = Path(os.environ.get('JANESTREET_STATE') or Path.home() / '.cache' / 'janestreet')
 

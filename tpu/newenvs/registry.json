@@ -1940,7 +1940,7 @@
       "name": "janestreet",
       "num_cpus_per_task": 1,
       "prompt_sha256": "",
-      "prompt_source": "tpu/science/janestreet/env.py (TEMPLATE / render_prompt; parent = farm-graded Evgenia rule)",
+      "prompt_source": "tpu/science/janestreet/evaluator/prompts/janestreet_online_update.md (envsjs) + env.render_prompt parent/feedback",
       "sets_cue": false,
       "title": "Jane Street daily online-update rule for a frozen GRU ensemble",
       "ttd_env": "janestreet_online_update",

@@ -20,7 +20,8 @@ def js(tmp_path, monkeypatch):
         S.staged(name).mkdir(parents=True)
         w = S.WINDOWS[name]
         (S.staged(name) / 'calibration.json').write_text(json.dumps(
-            dict(first=w['first'], last=w['last'], r2_base=0.021, r2_noadapt=0.018, paired_se_vs_base=0.0007)))
+            dict(first=w['first'], last=w['last'], r2_base=0.021, r2_noadapt=0.018, paired_se_vs_base=0.0007,
+                 device_kind='TPU v6 lite')))
     return S
 
 
@@ -63,7 +64,9 @@ def test_grade_routes_to_a_ready_chip_and_readiness_checks_r2_base(js):
     assert result['status'] == 'ok' and result['metrics']['chip'] == 2 and result['daily_r2'] == [0.02, -0.01]
     assert result['calibration']['r2_base'] == 0.021
     assert G.check_reference(result) is None
-    assert 'differs' in G.check_reference(dict(result, weighted_r2=0.0215))
+    assert 'differs' in G.check_reference(dict(result, weighted_r2=0.021 + 2e-9))     # tolerance 1e-9
+    v5p = dict(result, calibration=dict(result['calibration'], device_kind='TPU v5'))
+    assert 'must be' in G.check_reference(v5p)                                    # calibration from another chip
 
 
 def test_no_ready_worker_is_infrastructure_not_a_zero(js):
@@ -110,7 +113,9 @@ def test_client_static_check_and_seed():
     assert 'cap is 8,000' in E.static_check(seed + '#' * 8000)[0]
     assert 'adapt' in E.static_check('def init_memory(p, t):\n    return {}\n')[0]
     prompt = E.render_prompt(seed, '=== Evaluator feedback ===', 0.021, 0.021, dict(r2_base=0.021, r2_noadapt=0.018))
-    assert '201 days' in prompt and '{' + 'PARENT' not in prompt and 'only `numpy` and `math`' in prompt
+    assert '201 consecutive days' in prompt and 'within 1200 s' in prompt and '8,000 characters' in prompt
+    assert not any('{' + k + '}' in prompt for k in ('N_DAYS', 'WALL_LIMIT_S', 'SOURCE_CAP', 'PARENT_CODE'))
+    assert 'only `numpy` and `math`' in prompt and seed.strip() in prompt and prompt.endswith('is the one used.\n')
     assert 'positive on 50% of days' in E.daily_line([0.02, -0.01])
 
 

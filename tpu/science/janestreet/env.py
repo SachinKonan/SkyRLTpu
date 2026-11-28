@@ -34,7 +34,6 @@ BANNED_CALLS = frozenset({'exec', 'eval', 'compile', 'open', '__import__', 'inpu
 BANNED_ATTRIBUTES = frozenset({'__globals__', '__builtins__', '__subclasses__', '__code__', '__closure__',
                                '__getattribute__', '__dict__', '__bases__', '__mro__', '__loader__', '__spec__',
                                '_ref', '_token', '_call'})
-PROMPT_TOKEN_TARGET = 6000
 WINDOW = os.environ.get('JANESTREET_WINDOW', 'search')
 
 
@@ -71,126 +70,20 @@ def static_check(code):
 
 # ---- prompt -------------------------------------------------------------------------------------
 
-TEMPLATE = '''# Write the daily learning rule for a market forecasting ensemble
-
-## The situation
-Six frozen neural networks forecast a financial target, `responder_6`, for up to 64 stocks at
-each of 968 moments in a trading day. Their forecasts are averaged. Each morning the true values
-for the previous day arrive, and your rule decides how each network learns from them before it
-forecasts the new day. The networks, features, training and data are fixed. Only the learning
-rule changes.
-
-Online learning matters here: without updates the score drops sharply. The current rule is crude.
-It takes one sign-like step per day on `responder_6` alone and forgets everything between days.
-
-## The model
-Each network has four recurrent branches and a 4->1 linear combiner. Branch i predicts one
-auxiliary target, and the combiner mixes the four branch outputs into `responder_6`. Forecasts
-and labels have 5 channels:
-
-| channel | target | horizon (timestamps) | produced by |
-|---|---|---|---|
-| 0 | `responder_6` (scored) | ~20 | combiner `out` |
-| 1 | sum of `responder_6` now, +20, +40 | ~60 | branch 0 |
-| 2 | sum of `responder_8` now, +4 | ~8 | branch 1 |
-| 3 | `responder_8` | ~4 | branch 2 |
-| 4 | `responder_7` | ~120 | branch 3 |
-
-There are two architectures, three networks of each:
-- GRU-A: 3 GRU layers (250, 150, 150) and one linear head per branch.
-- GRU-B: 1 GRU layer (500) and dense heads (500, 300, 1), trained with dropout.
-Write one rule for both. Parameter groups are `gru` (the GRU layers), `heads` and `out` (the combiner).
-
-## What you write
-```python
-def init_memory(params, tools):
-    """Called once before the first day. Return your memory: a dict (or list) of tools handles,
-    numpy arrays and numbers, or {}."""
-
-def adapt(params, memory, day, tools, key):
-    """Called every morning with yesterday's data. Return (new_params, new_memory)."""
-```
-`adapt` runs once per architecture each morning, on a CPU, as ordinary Python. The weights never
-come to your process: `params`, gradients, optimizer states and scale trees are opaque handles
-that live on the accelerator. You combine them only through `tools` and pass them back. Every
-handle covers the 3 networks of the architecture at once. Small results come back as numpy:
-`loss` is [3,5], a global norm is [3]. Any hyperparameter may be a float or a length-3 array
-(one value per network), so per-network schedules are written with numpy, not with `if`.
-`memory` must keep its structure and shapes after `init_memory`, and it may hold at most 3x
-the size of `params` in handles.
-
-## Interface
-`day` is yesterday, as read-only numpy arrays:
-- `day.y` [968,64,5]: true values.
-- `day.y_mask` [968,64,5]: where `day.y` is known. The last timestamps of long-horizon channels
-  are missing.
-- `day.weight` [968,64]: row weight in the score, 0 for absent stocks.
-- `day.pred` [3,968,64,5]: the forecast these params made for that day. It is free.
-
-`tools`:
-- `loss_and_grad(params, day, channel_weights, row_weights, key=None) -> (loss [3,5], grads)`.
-  **Costs 1 pass.** loss_c = sum r*m_c*(yhat_c - y_c)^2 / sum r*m_c*y_c^2 (1 - weighted R^2 of
-  channel c), r = `row_weights` [968,64] >= 0 (`day.weight` is the score's weighting), m_c =
-  `day.y_mask`; `grads` is the gradient of sum_c channel_weights[c]*loss_c (channel_weights: 5
-  numbers). Passing `key` turns on dropout as in training (GRU-B only).
-- `forward(params, day) -> pred [3,968,64,5]` numpy, without dropout. **Costs 0.35 pass.**
-- `history(k)`: the day k mornings before yesterday, k = 1..10, or None if not available yet.
-- `adamw_init(params) -> state`; `adamw_step(params, grads, state, lr, b1=0.9, b2=0.999, wd=0.0,
-  eps=1e-8, scale=None) -> (params, state)`: p <- p*(1 - lr*s*wd) - lr*s*mhat/(sqrt(vhat) + eps),
-  s from `scale`.
-- `group_scale(gru=1., heads=1., out=1., branch=(1., 1., 1., 1.))`: a scale tree for `scale` or
-  `tree.mul`. A scale of 0 freezes that part.
-- `get_out(params) -> (w [3,4,1], b [3,1])` numpy, and `set_out(params, w, b) -> params`: read and
-  replace the combiner (free; e.g. refit it in closed form from `day.pred[..., 1:]`).
-- `tree`: `add, sub, scale(a, s), mul(a, b), lerp(a, b, t)` (= a + t*(b - a)), `zeros_like, sign,
-  square, sqrt, clip_by_global_norm(a, max), where(cond[3], a, b)` return handles;
-  `dot(a, b)` and `global_norm(a)` return numpy [3].
-- `tools.initial_params`: the weights before the first day, read-only.
-
-## Rules and limits
-- Imports: only `numpy` and `math`. No files, network, threads, subprocesses or dynamic code.
-- At most {PASS_CAP} passes per network per morning. Replay and extra steps count.
-- The whole window ({N_DAYS} days) must finish within {WALL_LIMIT_S} s, your Python time included.
-- Return params with the same structure, all finite. The same inputs and `key` must give the same
-  result: seed any numpy randomness with a constant.
-- Learn only from what you are given. You see a day only after it has been forecast. There are no
-  dates or day numbers.
-- Source at most {CODE_CAP} characters; your whole answer must fit in about 6,000 tokens.
-- An error, NaN/Inf, a changed structure or an exceeded limit fails the whole run (reward 0).
-
-## How you are scored
-The networks run through {N_DAYS} consecutive held-out trading days. Each morning your rule
-updates every network, and then they forecast the day. Predictions are clipped to [-5, 5] and
-averaged over the six networks. The score is the weighted R^2 of channel 0 over all rows:
-
-    R^2 = 1 - sum w*(y - yhat)^2 / sum w*y^2
-
-Let u = (R^2 - R^2_noadapt) / (R^2_baseline - R^2_noadapt). No adaptation gives u = 0 and the current
-baseline rule gives u = 1. The reward is max(1e-6, sigmoid(4*(u - 1))): the baseline scores 0.5, no
-adaptation about 0.02, and a failure 0. Gains below the noise floor shown in the feedback are ties.
-Final results come from other days that you never see.
-
+# envsjs's candidate-facing prompt (evaluator/prompts/janestreet_online_update.md, written against the implemented
+# interface), then the loop's parent program and its feedback.
+PARENT = '''
 ## The parent program
-You are iteratively optimizing weighted R^2. Here is the last code we ran:
+You are iteratively optimizing weighted R². Here is the last code we ran:
 ```python
 {PARENT_CODE}
 ```
 
 ## Evaluator feedback on the parent
-Weighted R^2 before -> after the parent (higher is better): {GRANDPARENT_SCORE} -> {PARENT_SCORE}.
-Baseline {BASELINE_SCORE}; no adaptation {NOADAPT_SCORE}.
+Weighted R² before -> after the parent (higher is better): {GRANDPARENT_SCORE} -> {PARENT_SCORE}.
+Baseline (current rule) {BASELINE_SCORE}; never updating {NOADAPT_SCORE}.
 
 {PARENT_FEEDBACK}
-'''
-
-IDEAS = '''
-## Ideas worth trying (you are not limited to these)
-- learning from channels 1-4 too, or weighting channels or rows, for example by yesterday's error
-- keeping the optimizer across days, taking 2-4 steps, or scaling the step by yesterday's loss
-- replaying recent days with `tools.history`, weighting recent ones more
-- updating only some groups, or refitting the combiner in closed form from `day.pred[..., 1:]`
-  (costs no pass)
-- pulling the weights back toward `tools.initial_params` so they don't drift
 '''
 
 RETURN = '''
@@ -205,18 +98,24 @@ def r2_text(value):
     return 'n/a' if value is None else f'{float(value):.5f}'
 
 
-def render_prompt(code, feedback, parent_r2, grandparent_r2, calibration, *, ideas=True):
+def base_prompt():
     w = S.window(WINDOW)
-    fields = dict(PASS_CAP=f'{S.PASS_CAP:g}', N_DAYS=str(w['last'] - w['first'] + 1), WALL_LIMIT_S=str(w['wall_limit_s']),
-                  CODE_CAP=f'{CODE_CHAR_CAP:,}', GRANDPARENT_SCORE=r2_text(grandparent_r2),
-                  PARENT_SCORE=r2_text(parent_r2), BASELINE_SCORE=r2_text(calibration.get('r2_base')),
-                  NOADAPT_SCORE=r2_text(calibration.get('r2_noadapt')))
-    text = TEMPLATE
-    for key, value in fields.items():
+    text = S.PROMPT.read_text()
+    for key, value in dict(N_DAYS=str(w['last'] - w['first'] + 1), WALL_LIMIT_S=str(w['wall_limit_s']),
+                           SOURCE_CAP=f'{CODE_CHAR_CAP:,}').items():
         text = text.replace('{' + key + '}', value)
+    return text.rstrip('\n') + '\n'
+
+
+def render_prompt(code, feedback, parent_r2, grandparent_r2, calibration):
+    parent = PARENT
+    for key, value in dict(GRANDPARENT_SCORE=r2_text(grandparent_r2), PARENT_SCORE=r2_text(parent_r2),
+                           BASELINE_SCORE=r2_text(calibration.get('r2_base')),
+                           NOADAPT_SCORE=r2_text(calibration.get('r2_noadapt'))).items():
+        parent = parent.replace('{' + key + '}', value)
     # Code and feedback last, so their own braces are never treated as placeholders.
-    text = text.replace('{PARENT_FEEDBACK}', feedback.strip('\n')).replace('{PARENT_CODE}', code.strip('\n'))
-    return text + (IDEAS if ideas else '') + RETURN
+    parent = parent.replace('{PARENT_FEEDBACK}', feedback.strip('\n')).replace('{PARENT_CODE}', code.strip('\n'))
+    return base_prompt() + parent + RETURN
 
 
 # ---- feedback -----------------------------------------------------------------------------------
@@ -369,10 +268,7 @@ class JaneStreetEnv(Environment):
         grandparent = float(state.parent_values[0]) if getattr(state, 'parent_values', None) else seed['value']
         code = state.code or seed['code']
         feedback = state.observation or seed['observation']
-        prompt = render_prompt(code, feedback, parent, grandparent, seed['calibration'])
-        if self._count_tokens(prompt) > PROMPT_TOKEN_TARGET:
-            prompt = render_prompt(code, feedback, parent, grandparent, seed['calibration'], ideas=False)
-        return prompt
+        return render_prompt(code, feedback, parent, grandparent, seed['calibration'])
 
     def _build_metrics(self, outs, correct_format, message, parsed_code):
         metrics = super()._build_metrics(outs, correct_format, message, parsed_code)

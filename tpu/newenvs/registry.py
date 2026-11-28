@@ -101,7 +101,7 @@ PROBLEMS = {
     "janestreet": Problem(
         name="janestreet", title="Jane Street daily online-update rule for a frozen GRU ensemble",
         ttd_env="janestreet_online_update", ttd_problem_type="", grader_family="janestreet", language="python",
-        prompt_source="tpu/science/janestreet/env.py (TEMPLATE / render_prompt; parent = farm-graded Evgenia rule)",
+        prompt_source="tpu/science/janestreet/evaluator/prompts/janestreet_online_update.md (envsjs) + env.render_prompt parent/feedback",
         extraction="ttt_discover answer_only_code (last ```python block after the family's answer boundary)",
         answer_cue=DEFAULT_ANSWER_CUE, code_char_cap=8000, budget_s=1200, grade_time_cap_s=1800,
         num_cpus_per_task=1,

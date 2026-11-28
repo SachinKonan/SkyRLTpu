@@ -38,6 +38,7 @@ def calibration_of(name):
     data = json.loads(path.read_text())
     return dict(r2_base=data['r2_base'], r2_noadapt=data['r2_noadapt'],
                 paired_se_vs_base=data.get('paired_se_vs_base'), first=data['first'], last=data['last'],
+                device_kind=data.get('device_kind'), jax_version=data.get('jax_version'),
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
@@ -140,9 +141,14 @@ def check_reference(result, tolerance=S.READINESS_TOLERANCE):
     """None if the seed rule's grade reproduces the calibration's r2_base on this chip, else the problem."""
     if not isinstance(result, dict) or result.get('status') != 'ok':
         return f"seed rule did not grade ok: {str(result)[:300]}"
-    r2, base = result.get('weighted_r2'), (result.get('calibration') or {}).get('r2_base')
+    calibration = result.get('calibration') or {}
+    r2, base = result.get('weighted_r2'), calibration.get('r2_base')
     if r2 is None or base is None:
         return 'seed rule grade or calibration lacks a weighted R^2'
+    device = (result.get('metrics') or {}).get('device_kind')
+    if device != S.DEVICE_KIND or calibration.get('device_kind') != device:
+        # R^2 differs ~8e-7 across chip types: the calibration must be made on the grading chip type (v6e only).
+        return f"chip {device!r} / calibration made on {calibration.get('device_kind')!r}; both must be {S.DEVICE_KIND!r}"
     if abs(float(r2) - float(base)) > tolerance:
         return f'seed rule weighted R^2 {r2:.6f} differs from calibration r2_base {base:.6f} by more than {tolerance:g}'
     return None
