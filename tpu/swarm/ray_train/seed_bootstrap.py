@@ -22,6 +22,7 @@ TASKS = {
     'science_routing': ('tpu.science.training_env', 'RoutingTrainingEnv'),
     'science_placement': ('tpu.science.training_env', 'PlacementTrainingEnv'),
     'science_ahc': ('tpu.science.training_env', 'AHCTrainingEnv'),
+    'kakeya_thin_triangles': ('tpu.science.kakeya_env', 'KakeyaEnv'),
     'recurrent_gemma': ('pallas_arena.rl.env', 'RecurrentGemmaEnv'),
 }
 

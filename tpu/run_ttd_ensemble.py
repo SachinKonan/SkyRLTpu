@@ -89,6 +89,8 @@ def main() -> None:
         "science_routing": ("tpu.science.training_env", "RoutingTrainingEnv"),
         "science_placement": ("tpu.science.training_env", "PlacementTrainingEnv"),
         "science_ahc": ("tpu.science.training_env", "AHCTrainingEnv"),
+        # HorizonMath thin-triangle Kakeya-128 on the kakeya grading family.
+        "kakeya_thin_triangles": ("tpu.science.kakeya_env", "KakeyaEnv"),
     }
     _ENVS.update({name: ("pallas_arena.rl.env", "RecurrentGemmaEnv")
                   for name in ("recurrent_gemma", "recurrentgemma", "pallas_rglru", "rg_lru")})

@@ -43,9 +43,10 @@ def workload_resources(config, rank):
     if config.inference_only_ranks is not None and rank not in config.inference_only_ranks:
         # An omitted TPU key enables Ray's automatic hardware detection.
         return {"TPU": 0}
-    if "math" in families:
-        # Trainer hosts bound local AC2 grading by the same slot token.
-        return {"TPU": config.chips_per_host, "grading_math": families["math"]["slots_per_host"]}
+    tokens = {f"grading_{name}": families[name]["slots_per_host"] for name in ("math", "kakeya") if name in families}
+    if tokens:
+        # Trainer hosts bound local sandbox grading (AC2/Erdős math, Kakeya) by the same slot tokens.
+        return {"TPU": config.chips_per_host, **tokens}
     return {"TPU": config.chips_per_host}
 
 
