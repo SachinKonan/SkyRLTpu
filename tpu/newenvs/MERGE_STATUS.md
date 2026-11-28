@@ -198,7 +198,11 @@ vLLM sampling backend, and the reviewed native-contract fingerprints (helpers no
     the given CPUs into whole cores and exits loudly when too few. `test_ahc.py`'s CPU helper had the same slice: it
     now uses `readiness_cpus()` (cached) and `physical=True`.
   - `overlay.AHC_FILES` ships `ahc_readiness.py`. It is NOT in `build.GRADING_BUNDLE_FILES`, and no slim-package file
-    changed, so the slim Kakeya hash is unchanged; the full tpu/science hash changes (new module).
+    changed, so the slim Kakeya hash is unchanged (`9bcc360b...`); the full tpu/science hash changes (new module):
+    `9593b13b...` -> `019230d7650e247afab47358b3205033d431ef9f11d85c6e076e3dacba308813`.
+  - Built as the AHC campaign bundle `tpuswarm-skyrl-newenvs-phase1-005d67ba.tar.gz` (sha256 `94c75f22...`), frozen
+    tree SkyRL-newenvs-phase1-005d67ba; only the AHC profiles use it, Kakeya stays on 4700267c
+    (rq4-local/newproblems/launch/BUNDLE.md).
   - Tests: `tpu/science/tests/test_ahc_readiness.py` (v6e 90 cores / sibling n + 90 / 1 node, v5p 104 / n + 104 /
     2 nodes, no SMT, no sysfs, a node without enough whole cores, evaluate's core split old vs new, calibration
     boxes) + test_ahc + test_core_pool_physical: 41 passed, 6 skipped (toolchain). Not run on hardware (user: the
