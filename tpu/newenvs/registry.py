@@ -220,6 +220,10 @@ PHASES = {
     # Inkling) at seed 1 only; seeds 2-3 are held until the user says so (move them into seeds then).
     "phase1js": dict(models=("inkling", "gemma", "qwen", "muse"), seeds=(1,), held_seeds=(2, 3),
                      problems=("janestreet",), stop_step=12),
+    # User 2026-11-29 (Kakeya step-12 call: Muse over Qwen): Kakeya seeds 4-5 for the kept models, fresh from step 0,
+    # same recipe as phase1 (run names phase1-kakeya-<model>-s4/s5 so they sit beside seeds 1-3), to step 25.
+    "phase1k45": dict(models=("inkling", "gemma", "muse"), seeds=(4, 5), problems=("kakeya",), stop_step=25,
+                      run_prefix="phase1"),
 }
 
 
@@ -233,9 +237,10 @@ def run_list(phase: str = "phase1") -> list:
     """Every run of a phase, in a stable order: problem, model, seed, its run name ('<phase>-<problem>-<model>-s<seed>')
     and its exact client env (client_env + seed_env + SKYRL_RUN_ID)."""
     spec = PHASES[phase]
-    return [dict(run=f"{phase}-{problem}-{model}-s{seed}", phase=phase, problem=problem, model=model, seed=seed,
+    prefix = spec.get("run_prefix", phase)
+    return [dict(run=f"{prefix}-{problem}-{model}-s{seed}", phase=phase, problem=problem, model=model, seed=seed,
                  kind=MODELS[model].kind, stop_step=spec["stop_step"],
-                 client_env=run_client_env(problem, model, seed, f"{phase}-{problem}-{model}-s{seed}"))
+                 client_env=run_client_env(problem, model, seed, f"{prefix}-{problem}-{model}-s{seed}"))
             for problem in spec["problems"] for model in spec["models"] for seed in spec["seeds"]]
 
 
