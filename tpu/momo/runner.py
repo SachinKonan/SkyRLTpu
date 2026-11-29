@@ -119,6 +119,7 @@ class _Hooks:
 
     async def after_publish(self):
         self.runner.published[self.model] = True
+        self.runner.unpublished_since.pop(self.model, None)
         self.runner.open[self.model].set()
         self.runner._note_pause()          # v5: the last unpublished update has published -> dispatch resumes
         self.runner.changed.set()
@@ -213,6 +214,7 @@ class MomoRunner:
         self.block_lapses = 0                    # picks given to another model after max_block_seconds
         self.stopping = False
         self.paused_since: float | None = None   # v5: monotonic start of the current pause
+        self.unpublished_since: dict[str, float] = {}   # model -> start of its update not yet published (deadline)
         self.pause_seconds = 0.0
         self.pauses = 0
         self.zero_valid = {m: 0 for m in expanders}
@@ -298,8 +300,8 @@ class MomoRunner:
 
     def _block_wait(self) -> float | None:
         """Seconds until a waiting pick expires (None if none waits or strict fairness)."""
-        if self.blocked is None or not self.cfg.max_block_seconds:
-            return None
+        if self.blocked is None or not self.cfg.max_block_seconds or self.paused_since is not None:
+            return None                     # (during a pause the pick does not age: see _note_pause)
         return max(0.01, self.cfg.max_block_seconds - (time.monotonic() - self.blocked_since))
 
     def _room(self) -> bool:
@@ -339,15 +341,19 @@ class MomoRunner:
             logger.info('dispatch resumed after a %.0f s pause', dt)
 
     def _pause_wait(self) -> float | None:
-        """v5: seconds until the current pause hits its deadline (sets fatal when it has)."""
+        """v5: seconds until an update holding the pause hits pause_deadline (sets fatal when one has). The deadline
+        is per update (overlapping updates of several models do not add up); a replay at resume is exempt."""
         if self.paused_since is None:
             return None
-        if not self.cfg.pause_deadline:
+        now = time.monotonic()
+        held = {m: t for m, t in self.unpublished_since.items() if m in self.updating and not self.published.get(m)}
+        if not self.cfg.pause_deadline or not held:
             return 60.0
-        left = self.cfg.pause_deadline - (time.monotonic() - self.paused_since)
+        m, t = min(held.items(), key=lambda kv: kv[1])
+        left = self.cfg.pause_deadline - (now - t)
         if left <= 0 and not self.fatal:
-            self.fatal = RuntimeError(f'dispatch paused for {self.cfg.pause_deadline:.0f} s (pause_deadline) while '
-                                      f'{sorted(self.updating)} updated: stopping the run')
+            self.fatal = RuntimeError(f'the update of {m} held dispatch for {self.cfg.pause_deadline:.0f} s '
+                                      f'(pause_deadline) without publishing: stopping the run')
         return max(0.01, left)
 
     async def _dispatcher(self):
@@ -385,6 +391,7 @@ class MomoRunner:
             self.open[model].clear()   # v5: its queued jobs wait and start on the new weights
         task = asyncio.create_task(self._update_task(model))
         self.updating[model] = task
+        self.unpublished_since[model] = time.monotonic()
         self._note_pause()
 
     async def _update_task(self, model: str):
@@ -405,6 +412,7 @@ class MomoRunner:
                 self.fatal = RuntimeError(f'update failed for {model}: {error_signature(exc)}')
         finally:
             self.updating.pop(model, None)
+            self.unpublished_since.pop(model, None)
             self.open[model].set()         # whatever happened, held workers are released (fatal stops them)
             self._note_pause()
             self.changed.set()

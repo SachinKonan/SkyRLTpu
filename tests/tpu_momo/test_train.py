@@ -476,3 +476,22 @@ def test_health_check_passes_healthy_models(sources, tmp_path):
     r.cfg.health_min_valid = {'gemma': 0.5, 'qwen': 0.5}
     out = asyncio.run(asyncio.wait_for(r.run(), 30))
     assert out['jobs_done'] == 16
+
+
+def test_pause_deadline_is_per_update_not_the_union_of_overlapping_updates(sources, tmp_path):
+    """Two models each train 0.3 s, staggered, so the pause lasts longer than one update: a 0.45 s deadline holds."""
+    r, events = make(sources, tmp_path, script=['gemma', 'qwen'] * 12, jobs=16, every=2, slots=1)
+    r.cfg.pause_on_update = True
+    r.cfg.pause_deadline = 0.45
+    for e in r.exp.values():
+        e.train_delay = 0.3
+    out = asyncio.run(asyncio.wait_for(r.run(), 60))
+    assert out['jobs_done'] == 16 and out['updates']['gemma'] and out['updates']['qwen']
+
+
+def test_no_busy_loop_while_paused_with_an_expired_pick(sources, tmp_path):
+    r, events = make(sources, tmp_path, script=['gemma', 'qwen'] * 12, jobs=8, every=2, slots=1, waiting=1)
+    r.cfg.pause_on_update = True
+    r.cfg.max_block_seconds = 0.01
+    r.blocked, r.blocked_since, r.paused_since = 'gemma', 0.0, 1.0
+    assert r._block_wait() is None

@@ -182,6 +182,8 @@ def _check_train(spec: dict) -> None:
         raise SpecError('train.pause_on_update must be true or false')
     if 'pause_deadline_seconds' in t:
         _number(t['pause_deadline_seconds'], 'train.pause_deadline_seconds')
+        if not t.get('pause_on_update'):
+            raise SpecError('train.pause_deadline_seconds needs train.pause_on_update: true')
     for m in trainable:
         n = sum(1 for a in spec['adapters'] if a['model'] == m)
         if n != 1:
@@ -239,9 +241,9 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
         if not isinstance(h, dict):
             raise SpecError('health: expected an object')
         _check_keys(h, HEALTH_KEYS, set(), 'health')
-        for k in ('zero_valid_jobs', 'window_jobs'):
-            if k in h and (not isinstance(h[k], int) or isinstance(h[k], bool) or h[k] < 0):
-                raise SpecError(f'health.{k} must be a non-negative integer')
+        for k, lo in (('zero_valid_jobs', 0), ('window_jobs', 1)):
+            if k in h and (not isinstance(h[k], int) or isinstance(h[k], bool) or h[k] < lo):
+                raise SpecError(f'health.{k} must be an integer >= {lo}')
         mv = h.get('min_valid_rate', {})
         if not isinstance(mv, dict) or not all(m in spec['models'] and isinstance(v, (int, float))
                                                and not isinstance(v, bool) and 0 <= v <= 1 for m, v in mv.items()):
