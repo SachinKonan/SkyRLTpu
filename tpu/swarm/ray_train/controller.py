@@ -404,7 +404,7 @@ class Controller:
                 verify_full_slice_order(subset)
                 self.report('remote_only_topology_verified', rank_to_z=rank_to_z, train_ranks=train_ranks)
         science_grading_rank = None
-        if self.config.science_task and not self.config.bootstrap_only:
+        if self.config.science_host_setup and not self.config.bootstrap_only:
             from tpu.science.training_setup import split_roles
             train_ranks, inference_ranks, science_grading_rank = split_roles(
                 self.config.science_task, train_ranks, inference_ranks,
@@ -437,7 +437,7 @@ class Controller:
         # and require its readiness before starting any serving deployment.
         if arena_start is not None:
             preparation_refs.append(arena_start)
-        if self.config.science_task:
+        if self.config.science_host_setup:
             from tpu.science.training_setup import prepare, check_references
             if science_grading_rank is not None:
                 self.checked_get([self.hosts[science_grading_rank].reclaim_grader_caches.remote()], 300)
@@ -446,7 +446,7 @@ class Controller:
             self.report('science_reference_started', task=self.config.science_task, grader_rank=science_grading_rank)
         preparation_results = self.checked_get(preparation_refs + self.science_refs, self.config.setup_timeout)
         prepared = preparation_results[:len(prepared_ranks)]
-        if self.config.science_task:
+        if self.config.science_host_setup:
             references = preparation_results[len(preparation_refs):]
             for index, verdict in enumerate(references):
                 self.report('science_reference_result', task=self.config.science_task,

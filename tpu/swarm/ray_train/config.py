@@ -594,6 +594,13 @@ class Config:
                 "science_ahc": "ahc"}.get(self.client_env.get("TTD_ENV"))
 
     @property
+    def science_host_setup(self):
+        """The science task whose trainer-side setup runs (role split + reference grades on the slice's own hosts).
+        None for farm-only AHC trainers: they hold no AHC box, and the AHC farms run the readiness grade."""
+        task = self.science_task
+        return None if task == 'ahc' and self.grading.farm_only else task
+
+    @property
     def borrows_inference(self):
         return self.inference.external_pool_updates or bool(self.inference.external_pool_urls.get(self.model))
 
