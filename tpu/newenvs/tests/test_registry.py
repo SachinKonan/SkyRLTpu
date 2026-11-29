@@ -210,6 +210,9 @@ def test_every_onprem_phase1_trainer_profile_builds_and_validates(problem, model
         assert config.grading_service_cpus == 48 and client["TTD_EVAL_BACKEND"] == "hybrid"
     else:
         assert config.science_task == "ahc" and config.grading.farm_only and config.grading_farm_transport
+        # 11-29: a farm-only AHC trainer must skip the trainer-side science setup (split_roles refused
+        # remote_only + 'ahc' and crashed every AHC trainer at controller setup; the farms run readiness)
+        assert config.science_host_setup is None
         assert config.grading_families["ahc"]["cpus"] == 33 and client["SCIENCE_AHC_SLOTS"] == "32"
         from tpu.science.training_env import ahc_contract_from_env
         assert ahc_contract_from_env(client)["program_cpus"] == 33
