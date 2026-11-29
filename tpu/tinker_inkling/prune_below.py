@@ -12,6 +12,9 @@ dry = '--dry' in sys.argv
 doomed = {}                                    # tinker path -> (run, step)
 for f in glob.glob(f'{R}/*/tinker_log/*/member_*/checkpoints.jsonl'):
     run = f[len(R) + 1:].split('/')[0]
+    # Never prune runs kept as data (user 2026-11-29 "keep the old data"): moved-aside runs and KEEP_ALL_CHECKPOINTS.
+    if '.aborted-' in run or os.path.exists(f'{R}/{run}/KEEP_ALL_CHECKPOINTS'):
+        continue
     rows = []
     for l in open(f):
         try:
