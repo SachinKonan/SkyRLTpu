@@ -224,6 +224,10 @@ PHASES = {
     # same recipe as phase1 (run names phase1-kakeya-<model>-s4/s5 so they sit beside seeds 1-3), to step 25.
     "phase1k45": dict(models=("inkling", "gemma", "muse"), seeds=(4, 5), problems=("kakeya",), stop_step=25,
                       run_prefix="phase1"),
+    # User 2026-11-29 (AHC step-12 call: Muse over Qwen, step-12 bests Muse .4656/.4657/.4629 vs Qwen .2150/.3176/.4371):
+    # AHC024 seeds 4-5 for the kept models, fresh from step 0, to step 25.
+    "phase1a45": dict(models=("inkling", "gemma", "muse"), seeds=(4, 5), problems=("ahc024",), stop_step=25,
+                      run_prefix="phase1"),
 }
 
 
