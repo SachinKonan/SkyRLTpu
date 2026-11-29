@@ -134,6 +134,12 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
             for arch, snapshot in first_morning.items():
                 worker = workers[arch]
                 worker.start_morning()
+                # Replay the first morning AS IT WAS: on that morning only the first day had
+                # been released, so tools.history(k) answered None. Left at the window's last
+                # day, history() would hand the replay real days the original never saw, and
+                # any pure rule that replays the past -- a technique the prompt advertises --
+                # would be falsely failed as nondeterministic.
+                worker.released_through = snapshot['day']
                 reply = ev.serve(child, {
                     'cmd': 'adapt',
                     'params': handles.put('params', worker.initial),
