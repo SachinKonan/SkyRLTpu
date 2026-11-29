@@ -1748,7 +1748,12 @@ class Config:
             context = budget["TTD_M0_CONTEXT_WINDOW"]
             phase1 = budget["TTD_M0_PHASE1_MAX_TOKENS"]
             train_max = budget["TTD_M0_TRAIN_MAX_SEQ"]
-            if not 0 < context <= train_max <= self.trainer.sequence_length:
+            # TTD_M0_TRAIN_MAX_SEQ defaults to the client context. An explicit smaller value samples at the full context but
+            # trains only datums that fit (the discover member DROPS longer ones, metric train/dropped_too_long; they still
+            # count for search). Used by AHC Gemma on v6e pairs (11-29: a [2,28672] tile exceeds v6e HBM by ~70 MB).
+            explicit_short = "TTD_M0_TRAIN_MAX_SEQ" in self.client_env and train_max < context
+            if not (0 < context and 0 < train_max <= min(context, self.trainer.sequence_length)
+                    and (explicit_short or context <= train_max)):
                 raise ValueError("client context must fit the client training limit and trainer sequence length")
             if not 0 < budget["CONTEXT_WINDOW"] <= self.inference.max_model_length:
                 raise ValueError("global client context must fit inference context")

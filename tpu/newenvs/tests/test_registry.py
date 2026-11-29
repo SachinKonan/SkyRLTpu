@@ -297,3 +297,19 @@ def test_kakeya_grading_only_farm_installs_bubblewrap():
     config = Config.from_dict(raw)
     assert science_tasks(config) == ["kakeya"] and config.grading_science_task is None   # generic package, slim hash
     assert "install -y -qq bubblewrap" in science_preparation(config)[1]
+
+
+def test_train_limit_below_context_samples_long_but_trains_short():
+    """11-29: AHC Gemma on v6e samples at 28,672 and trains only datums <= 24,576 (longer ones are dropped)."""
+    pytest.importorskip("jax")
+    import json as _json
+    from tpu.swarm.ray_train.config import Config
+    raw = R.build_profile(_json.loads(TEMPLATE.read_text()), "ahc024", "gemma", 1, "t")
+    raw["trainer"].update(sequence_length=24576, max_target_length=24576, seq_buckets="24576")
+    raw["client_env"].update(TTD_M0_TRAIN_MAX_SEQ="24576", TTD_TRAIN_MAX_SEQ="24576")
+    cfg = Config.from_dict(raw)
+    env = cfg.client_sampling_environment()
+    assert int(env["TTD_M0_CONTEXT_WINDOW"]) == 28672 and int(env["TTD_M0_TRAIN_MAX_SEQ"]) == 24576
+    raw["client_env"]["TTD_M0_TRAIN_MAX_SEQ"] = "28672"   # a training limit above the trainer's sequence length still fails
+    with pytest.raises(ValueError, match="client training limit"):
+        Config.from_dict(raw)
