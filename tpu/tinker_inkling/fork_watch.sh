@@ -51,13 +51,8 @@ while true; do
   # Inkling clients moved off della (user 2026-11-29: eftt h30/h31, then the OD v4-64): host_runs.txt lines
   # "RUN IP [BASE]". host_sync.py pushes each problem's internal-URL registry to its hosts (on a farm-set change) and
   # mirrors each host run dir back to della (read-only copy; the live run dir is on the host).
-  [[ -s "$O/host_runs.txt" ]] && timeout 900 python3 "$O/host_sync.py" 2>&1 | sed "s/^/$(date -u +%FT%TZ) host_sync: /"
-  # MOMO-train shims on OD w-3 (~/inkling-momo, user 2026-11-29): their static internal registries follow train-faster's
-  # tvg lists (rebuilt every 30 s on vis2), pushed only when the farm set changes. The shims re-read them every 10 s.
-  timeout 120 python3 "$O/push_host_registry.py" /scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/farms-pub.json \
-      /home/gcpuser/inkling-momo/run/registry-circuit-internal.json 173.255.121.170 2>&1 | sed "s/^/$(date -u +%FT%TZ) momo_sync: /"
-  timeout 120 python3 "$O/push_host_registry.py" /scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/farms-v6emath.json \
-      /home/gcpuser/inkling-momo/run/registry-erdos-internal.json 173.255.121.170 2>&1 | sed "s/^/$(date -u +%FT%TZ) momo_sync: /"
+  # host_sync + the MOMO shim registry sync moved to della-vis2 (host_sync_loop.sh, unit tinker-host-sync) on
+  # 2026-11-29 after vis1's 4th reboot; one writer only, so they no longer run here.
   # New-env AHC (2026-11-29): the live discovery list farms-newenvs-ahc.json (vis2 registry sync, 30 s) -> Inkling AHC
   # registry (sticky ports 28201..). Only while the AHC tunnel exists; a changed farm set restarts it (new forwards).
   if systemctl --user is-active -q tinker-tunnel-newenvs-ahc; then
