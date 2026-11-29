@@ -186,10 +186,13 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
         record['worst_decile_day_r2'] = float(np.quantile(values, 0.1))
         record['drift'] = {arch: _group_drift(w.params, w.initial)
                            for arch, w in workers.items()}
-        record['passes'] = {
-            arch: {'mean': float(np.mean(w.passes)) if w.passes else 0.,
-                   'max': float(np.max(w.passes)) if w.passes else 0.}
-            for arch, w in workers.items()}
+    # Reported whatever the status: a rule that blew the pass budget is exactly the
+    # one whose consumption a cost audit needs to see.
+    record['passes'] = {
+        arch: {'mean': float(np.mean(w.passes)) if w.passes else 0.,
+               'max': float(np.max(w.passes)) if w.passes else 0.,
+               'mornings': len(w.passes)}
+        for arch, w in workers.items()}
     return record
 
 

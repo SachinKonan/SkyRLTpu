@@ -39,8 +39,12 @@ def _decode(obj, payloads):
         if '__arr__' in obj:
             if obj['dtype'] not in _ALLOWED_DTYPES:
                 raise ValueError('bad dtype in frame')
+            # A frombuffer view is READ-ONLY, so anything a candidate round-trips
+            # through `memory` would come back unwritable and an in-place update
+            # would raise "assignment destination is read-only". Hand back a
+            # writable copy: ~13 MB a day against ~900 ms of compute.
             return np.frombuffer(payloads[obj['__arr__']],
-                                 dtype=obj['dtype']).reshape(obj['shape'])
+                                 dtype=obj['dtype']).reshape(obj['shape']).copy()
         if '__tuple__' in obj:
             return tuple(_decode(v, payloads) for v in obj['__tuple__'])
         return {k: _decode(v, payloads) for k, v in obj.items()}

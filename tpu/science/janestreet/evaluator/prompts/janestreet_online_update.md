@@ -15,7 +15,8 @@ on the main signal only, the same step for every network. Beat it.
 
 ```python
 def init_memory(params, tools):
-    """Called once before the first update. Return a dict of handles made by tools, or {}."""
+    """Called once before the first update. Return a dict of handles and/or small
+    NumPy arrays, or {}."""
 
 def adapt(params, memory, day, tools, key):
     """Called every morning with yesterday's data. Return (new_params, new_memory)."""
@@ -25,6 +26,10 @@ Your code runs in its own process with no accelerator. `params`, `memory`, gradi
 and `key` are **handles** to arrays that stay on the accelerator: you cannot read or
 index them, only pass them to `tools`, which return new handles. `day` and the small
 results tools give back are ordinary NumPy arrays you may compute with freely.
+
+`memory` may hold tool handles *and* small NumPy arrays of your own, which is what
+makes a closed-form refit possible: accumulate your own statistics across days and
+write the result back with `set_out`.
 
 `adapt` is called **once per architecture**, and every handle has a leading axis of
 size 3 — one entry per network of that architecture. So a hyperparameter may be a

@@ -32,6 +32,44 @@ from grade import build_workers
 SOURCE_CHARACTER_CAP = 8000
 
 
+def metrics_line(request, response, state):
+    """One compact row per grade, so the pass mix is visible from step 1.
+
+    The full record is also written when --record-dir is given, but a run's cost is
+    driven by passes per network-morning and that has to be watchable without
+    parsing a JSON document per candidate.
+    """
+    r = response.get('record') or {}
+    passes = r.get('passes') or {}
+    rpc = r.get('rpc_s', 0.) or 0.
+    return {
+        'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'request_id': response.get('request_id'),
+        'label': r.get('label') or request.get('label', ''),
+        'status': response.get('status'),
+        'reward': response.get('reward'),
+        'weighted_r2': response.get('weighted_r2'),
+        'u': r.get('u'),
+        'days': r.get('days'),
+        'grade_wall_s': round(r.get('grade_wall_s', 0.) or 0., 2),
+        'tool_s': round(rpc, 2),
+        'candidate_python_s': round(
+            max((r.get('candidate_python_and_rpc_s', 0.) or 0.) - rpc, 0.), 2),
+        'tool_calls': r.get('rpc_calls'),
+        # The cost driver: passes per network per morning, per architecture.
+        'passes_mean': {a: round(v.get('mean', 0.), 3) for a, v in passes.items()},
+        'passes_max': {a: round(v.get('max', 0.), 3) for a, v in passes.items()},
+        'passes_mean_overall': round(
+            max((v.get('mean', 0.) for v in passes.values()), default=0.), 3),
+        'peak_hbm_gib': (round(r['peak_hbm_gib'], 2)
+                         if r.get('peak_hbm_gib') is not None else None),
+        'determinism_max_param_diff': r.get('determinism_max_param_diff'),
+        'window': [state['first'], state['last']],
+        'chip': state['chip'],
+        'graded': response.get('graded'),
+    }
+
+
 def serve_one(request, state):
     source = request.get('source') or ''
     if len(source) > state['source_cap']:
@@ -81,6 +119,9 @@ def main():
     p.add_argument('--calibration', type=Path)
     p.add_argument('--socket', required=True)
     p.add_argument('--record-dir', type=Path)
+    p.add_argument('--metrics-file', type=Path,
+                   help='append one compact JSON row per grade, for pass-mix and '
+                        'cost monitoring from the first step')
     args = p.parse_args()
 
     started = time.time()
@@ -93,6 +134,8 @@ def main():
     state = {'store': store, 'workers': workers, 'secret': args.secret,
              'pass_cap': args.pass_cap, 'wall_limit_s': args.wall_limit_s,
              'source_cap': args.source_cap,
+             'first': args.first, 'last': args.last,
+             'chip': os.environ.get('TPU_VISIBLE_CHIPS'),
              'calibration': json.loads(args.calibration.read_text())
              if args.calibration else None}
 
@@ -142,6 +185,13 @@ def main():
                 graded += 1
                 response['request_id'] = request.get('request_id')
                 response['graded'] = graded
+                if args.metrics_file:
+                    try:
+                        args.metrics_file.parent.mkdir(parents=True, exist_ok=True)
+                        with open(args.metrics_file, 'a') as fh:
+                            fh.write(json.dumps(metrics_line(request, response, state)) + '\n')
+                    except Exception:
+                        pass        # never fail a grade because metrics could not be written
                 if args.record_dir:
                     args.record_dir.mkdir(parents=True, exist_ok=True)
                     name = str(request.get('request_id') or graded).replace('/', '_')

@@ -20,7 +20,7 @@ from pathlib import Path
 FAMILY = 'janestreet'
 CONTRACT = 'janestreet-v1'
 TTD_ENV = 'janestreet_online_update'
-EVALUATOR_COMMIT = '0ee1e90'          # js-online-eval agent/js-online-eval, vendored byte-identical into evaluator/
+EVALUATOR_COMMIT = '4ef38ad'          # js-online-eval agent/js-online-eval, vendored byte-identical into evaluator/
 HERE = Path(__file__).resolve().parent
 EVALUATOR = HERE / 'evaluator'
 SEED_RULE = EVALUATOR / 'prompts' / 'seed_evgenia_rule.py'
