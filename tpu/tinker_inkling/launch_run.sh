@@ -104,7 +104,7 @@ elif [[ "$GRADE_FARMS" == newenvs-kakeya || "$GRADE_FARMS" == newenvs-ahc || "$G
   # Jane Street (envs 2026-11-28): the JS TPU graders listed in js-farms.json, tunnel ports 28301.. (tunnel-newenvs janestreet).
   if [[ "$GRADE_FARMS" == newenvs-kakeya ]]; then INK_FARMS_JSON=$NL/ink-kakeya-farms.json PORT_BASE=28100
   elif [[ "$GRADE_FARMS" == newenvs-janestreet ]]; then INK_FARMS_JSON=$NL/js-farms.json PORT_BASE=28300
-  else INK_FARMS_JSON=$NL/ahc-farms.json PORT_BASE=28200; fi
+  else INK_FARMS_JSON=$NL/farms-newenvs-ahc.json PORT_BASE=28200; fi
   [ -f "$INK_FARMS_JSON" ] || { echo "refused: $INK_FARMS_JSON missing"; exit 2; }
 fi
 if [[ "$GRADE_FARMS" == newenvs-* ]]; then

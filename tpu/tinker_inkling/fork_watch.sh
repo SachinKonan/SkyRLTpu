@@ -48,6 +48,13 @@ while true; do
     systemctl --user restart tinker-tunnel-v5p && echo "$(date -u +%FT%TZ) restarted tinker-tunnel-v5p: farms-v6emath.json changed"
   fi
   python3 "$O/write_registry.py" "$V6" "$O/registry-v5p.json" 28000
+  # New-env AHC (2026-11-29): the live discovery list farms-newenvs-ahc.json (vis2 registry sync, 30 s) -> Inkling AHC
+  # registry (sticky ports 28201..). Only while the AHC tunnel exists; a changed farm set restarts it (new forwards).
+  if systemctl --user is-active -q tinker-tunnel-newenvs-ahc; then
+    RW=$(python3 "$O/write_registry.py" /scratch/gpfs/ZHUANGL/sk7524/rq4-local/newproblems/launch/discovery/farms-newenvs-ahc.json \
+        "$O/registry-newenvs-ahc.json" 28200)
+    if [[ -n "$RW" ]]; then echo "$RW"; systemctl --user restart tinker-tunnel-newenvs-ahc && echo "$(date -u +%FT%TZ) restarted tinker-tunnel-newenvs-ahc for the new AHC farm list"; fi
+  fi
   while IFS=: read -r NEW N KEY AFTER; do
     [ -n "$NEW" ] || continue
     [ -f "$R/$NEW/env.txt" ] && continue
