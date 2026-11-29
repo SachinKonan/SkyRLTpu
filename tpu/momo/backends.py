@@ -237,6 +237,9 @@ class FarmExpander(Expander):
         await asyncio.gather(*(s.aclose() for s in self.sessions.values()), return_exceptions=True)
 
 
+FB_RETRIEVE_TIMEOUT = float(os.environ.get('MOMO_FB_RETRIEVE_TIMEOUT', 3600))
+
+
 @dataclass(eq=False)
 class _Live:
     """MOMO-train v6: one parent rollout of a trainable TPU model in progress."""
@@ -410,9 +413,14 @@ class TrainableFarmExpander(FarmExpander):
         return await enqueue_forward_backward(self.training, data, self.settings.loss_fn)
 
     async def _consume_fb(self, fut) -> None:
-        """v6: retrieve one enqueued forward_backward (the trainer already runs it)."""
+        """v6: retrieve one enqueued forward_backward (the trainer already runs it). Bounded: a future that never
+        completes (trainer hang, lost request) becomes a stream error (fatal at the next update) instead of a feeder
+        stalled below groups_per_update forever."""
         from ttt_discover.rl.train import consume_forward_backward
-        await consume_forward_backward(fut)
+        try:
+            await asyncio.wait_for(consume_forward_backward(fut), FB_RETRIEVE_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise TimeoutError(f'forward_backward not retrieved within {FB_RETRIEVE_TIMEOUT:.0f} s') from None
 
     async def _optim(self, futs) -> None:
         """optim_step after every queued fb (enqueue first: the server advances its queue on retrieve)."""
@@ -686,8 +694,7 @@ class TrainableFarmExpander(FarmExpander):
             finally:
                 self._live.discard(lv)
             self._versions[ext] = max(self._versions.get(ext, 0), lv.version)
-            if res.trajectory is not None:
-                self._offer(lv.version, f'{ext.replace(":", "_")}_{index:02d}', parent, res)
+            res.v6_version = lv.version          # offered by expand() once the whole job succeeded
             return res
 
     async def _train_v6(self, hooks) -> dict:
@@ -774,7 +781,13 @@ class TrainableFarmExpander(FarmExpander):
         self._versions[ext] = version
         if self.v6:
             async with self.session(adapter, children).job():
-                return await gather_or_cancel([self._rollout_v6(ext, i, p, children) for i, p in enumerate(parents)])
+                results = await gather_or_cancel([self._rollout_v6(ext, i, p, children) for i, p in enumerate(parents)])
+            # Only a job that succeeded as a whole feeds the trainer (a failed / timed-out job is refunded and its
+            # children never reach the pool, so its groups must not reach the gradient either).
+            for i, (p, res) in enumerate(zip(parents, results)):
+                if res.trajectory is not None:
+                    self._offer(getattr(res, 'v6_version', -1), f'{ext.replace(":", "_")}_{i:02d}', p, res)
+            return results
 
         async def one(i, p):
             res = await _rollout_parent(self.spec, self._env_type, client, p, children,
