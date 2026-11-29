@@ -224,3 +224,48 @@ Expected latency per update, if the trainer keeps up with streaming: Gemma/Qwen 
   model (replay / publish) is skipped and a pick waiting on it lapses. A hung model is bounded by job_timeout.
 - Known: a job in flight at the cut may already have streamed some groups into the gradient and then commit as
   stale or be cancelled (on-policy data; user: fine). Inkling still trains faster on Tinker: report update counts.
+
+## MOMO-train v6 (user-approved design 2026-11-29; spec `train.mode: "v6"`; v3/v5 stay as the legacy mode)
+Async: training never blocks generation; no global pause, no hold, no refund at a publish.
+- Dispatch = the v2 rule (c6729534): the selector picks among the HEALTHY models (not slot-aware), the job goes on
+  that model's queue, and nothing is dispatched while ANY healthy model's queue holds >= max_waiting_per_model jobs.
+  Job shares follow the selector, never model speed. No blocked pick / max_block_seconds / pause_on_update (the spec
+  refuses those keys, and every_jobs / frozen, in v6). Selector, PUCT, pending_cap unchanged.
+- One update loop per trainable model (`runner._maybe_update`, triggered by commits, by the expander's notify and at
+  each update's end): an update starts when the model is READY, none runs for it and budget is left
+  (remaining >= children); models update concurrently; dispatch never waits.
+- On-prem TPU model (`TrainableFarmExpander`, `streams_groups`):
+  - each graded parent group of the CURRENT version with reward spread enters a max-heap keyed
+    (best valid child value - parent value, reward spread); a group with no valid child (or no parent value) has the
+    lowest gain; constant groups are skipped; groups of an older version, or graded after the cut, are stale;
+  - a feeder keeps <= `inflight_fb` (default 2) fbs in flight, always popping the best group: prepare_minibatch ->
+    pickle to `train/<m>/stream/v<version>/<ext>_<index>.pkl` -> enqueue fb -> retrieve it in a background task;
+    feeding stops at trained + in flight = G (`groups_per_update`, default 16); READY once G fbs have completed;
+  - train(): cut -> wait for in-flight fbs -> optim_step (constant LR) -> KILL: every parent of the model with a
+    sample_async call in flight is cancelled; a parent that calls sample_async later on the old version (e.g. between
+    phase 1 and phase 2) is killed at that call (a thin client proxy, `_GenTracker`, counts calls and refuses
+    old-version ones) -> wait for the killed rollouts to unwind (<= 120 s) -> save state + sampler (commits v+1) -> swap, version
+    + 1, the queue's old-version groups dropped (`stale_dropped`) -> killed parents restart from scratch inside their
+    jobs on the new client -> the trainer-ingress session rechecks its phase at once (the save ended it) ->
+    after_publish -> writeback wait. Parents already grading are untouched: they finish, their children reach the pool,
+    their groups are stale. A killed restart is an internal retry: an external cancellation (job timeout, SIGTERM,
+    sibling failure) still propagates. A job is never refunded or superseded at a publish (`_supersede` never runs).
+  - an fb failure (enqueue / retrieve) makes the model READY with an error; its train() raises: the run stops.
+- Inkling (`HttpTinkerExpander`, the shim trains): READY when the committed current-version Inkling jobs hold >= G
+  parent groups with reward spread (MOMO side: children values not all equal, None counting as one value); train()
+  sends those jobs' ids to /train as before. No kill / cancel: Inkling jobs in flight at its publish finish on the
+  old sampler and are search-only (stale jobs; the shim marks their groups stale).
+- Ledger (updates.jsonl + checkpoint) per update: model, update, n_groups, n_datums, groups (TPU: trained group ids)
+  or jobs (Inkling: job ids), seconds, optim / kill / save / publish seconds (TPU), killed_generations,
+  killed_generation_seconds, stale_dropped (TPU: queue leftovers; Inkling: jobs committed stale during the update),
+  stale_groups, queue_max, ended_unix. summary.json `train_stats[m]`: graded / trained groups, trained fraction,
+  stale groups (TPU) or stale jobs (Inkling), killed generations + seconds, queue max, update intervals, job share.
+- Checkpoint / resume: `train_mode` is checkpointed (a v3 checkpoint does not resume as v6 and vice versa). TPU: no
+  train intent; --resume restores the last published state (restore_train_state + _open: reload with optimizer,
+  save for the sampler once) and re-streams the version's persisted groups, which count toward G. A crash inside an
+  update therefore re-makes it from the same base state on the same groups (equivalent to the legacy replay);
+  groups queued but never fed are lost. Inkling keeps the legacy train intent + replay, without the hold.
+- Not available in v6: the frozen control (`train.frozen`, `--frozen-control`): the v6 control is a run with no
+  train block (same v2 dispatch).
+- Tests: tests/tpu_momo/test_train_v6.py (fakes with separate generation and grading phases), test_cli.py (v6 keys,
+  dry run), test_ingress.py (phase recheck).

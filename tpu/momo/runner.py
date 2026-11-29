@@ -38,6 +38,24 @@ MOMO-train (train_every_jobs = K > 0; off = the behaviour above, unchanged), per
     expander reports as skipped (no trainable datum) drops its jobs and keeps the adapter.
     Job ids: external ids '<block>:<incarnation>:<job>' (incarnation +1 at every start, persisted at once), so a job
     id is never reused after a hard kill (the in-run counter restarts from the last checkpoint).
+    (The rules above are the legacy v3/v5 train mode; train_mode 'v6' below replaces them.)
+
+MOMO-train v6 (train_mode 'v6'; async, training never blocks generation, no pause, no hold, no refund at a publish):
+    dispatch = the v2 rule: the selector picks among the HEALTHY models (not slot-aware), the job goes on that model's
+    queue, and nothing is dispatched while ANY healthy model's queue holds >= max_waiting_per_model jobs (job shares
+    follow the selector, never model speed). No blocked pick, no max_block_seconds, no pause_on_update.
+    Each trainable model has its own update loop: an update starts when the model is READY, none runs for it and
+    budget is left; models update concurrently and dispatch never waits for an update.
+    READY, on-prem TPU model (expander.streams_groups): the expander trains per group (backends.TrainableFarmExpander,
+    v6): exactly groups_per_update (G) forward_backwards of current-version groups have completed. Its update kills
+    the parents still GENERATING on the old weights and restarts them inside their job on the new weights; the job is
+    never cancelled or refunded, its children always reach the pool.
+    READY, Inkling (the shim trains): the committed current-version jobs hold >= G parent groups with reward spread
+    (children values not all equal, None = invalid counts as one value); train() sends those job ids to /train. Inkling
+    jobs in flight at its publish finish on the old sampler and are search-only (stale).
+    The interrupted-update replay: TPU models need none (resume reloads the last published state and re-streams the
+    version's persisted groups, which count toward G, so the update is re-made on the same groups); Inkling keeps the
+    train intent + replay of the legacy mode, without the hold (jobs sampled meanwhile are stale).
 """
 from __future__ import annotations
 
@@ -92,6 +110,23 @@ class Expander:
     def restore_train_state(self, state: dict) -> None:
         pass
 
+    # MOMO-train v6
+    streams_groups = False     # the expander collects and trains per group itself (READY = ready()); otherwise the
+                               # runner collects the committed jobs (Inkling: the shim trains on their job ids)
+
+    def setup_v6(self, groups_per_update: int, inflight_fb: int, notify) -> None:
+        """Called once by a v6 runner. notify(): 'maybe READY now' (a streaming expander calls it when its trained-group
+        count reaches groups_per_update or its stream failed)."""
+
+    def ready(self) -> bool:
+        """Streaming expanders: groups_per_update groups of the current version are trained, or the stream failed
+        (train() then raises, which stops the run)."""
+        return False
+
+    def v6_stats(self) -> dict:
+        """Streaming expanders: counters of the current version (graded, constant, stale, trained, queue_max ...)."""
+        return dict(stale=0, queue_max=0)
+
 
 @dataclass
 class Job:
@@ -114,6 +149,8 @@ class _Hooks:
         self.runner, self.model = runner, model
 
     async def before_publish(self):
+        if self.runner.v6:
+            return 0      # v6: nothing is held or cancelled (a TPU expander restarts its own generating parents)
         self.runner.open[self.model].clear()
         return await self.runner._supersede(self.model)
 
@@ -159,11 +196,21 @@ class RunConfig:
     health_zero_valid_jobs: int = 0      # 0 = off
     health_window: int = 4
     health_min_valid: dict = field(default_factory=dict)
+    # MOMO-train mode: 'v3' (legacy: train_every_jobs, v3 publish cancel, v5 pause) or 'v6' (module docstring)
+    train_mode: str = 'v3'
+    groups_per_update: int = 16          # v6: G trained groups (TPU) / spread groups (Inkling) per update
+    inflight_fb: int = 2                 # v6 TPU: forward_backwards in flight on the trainer
 
 
 def error_signature(exc: BaseException) -> str:
     """Type + message with digits blanked (ports, ids, counts), so 'the same error' survives incidental numbers."""
     return f'{type(exc).__name__}: {re.sub(r"[0-9]+", "#", str(exc))[:200]}'
+
+
+def _has_spread(pr: ParentResult) -> bool:
+    """v6 (runner-collected models): the parent's children differ in value (None = invalid is one value), i.e. the
+    group is not constant-reward and the shim can train on it."""
+    return len({c.value for c in pr.children}) > 1
 
 
 async def _expand_within(coro, timeout: float | None):
@@ -200,9 +247,22 @@ class MomoRunner:
         self.last_fail_at = {m: float('-inf') for m in expanders}
         self.same_error = {m: ('', 0) for m in expanders}
         # MOMO-train
+        if cfg.train_mode not in ('v3', 'v6'):
+            raise ValueError(f'train_mode must be v3 or v6, got {cfg.train_mode!r}')
+        self.v6 = cfg.train_mode == 'v6'
+        self.train_on = bool(cfg.train_every_jobs) or self.v6
+        if self.v6 and (cfg.train_frozen or cfg.pause_on_update or cfg.groups_per_update < 1 or cfg.inflight_fb < 1):
+            raise ValueError('train_mode v6 needs groups_per_update >= 1 and inflight_fb >= 1, and has no frozen '
+                             'control or pause_on_update')
         self.trainable = sorted(m for m, e in expanders.items() if getattr(e, 'trainable', False)) \
-            if cfg.train_every_jobs else []
-        self.train = {m: dict(update=0, pending=[], updates=[], state={}, stale=0) for m in self.trainable}
+            if self.train_on else []
+        # pending: committed current-version jobs not yet trained; spread (v6, runner-collected models): job -> its
+        # parent groups with reward spread; groups: graded parent groups committed (v6 summary)
+        self.train = {m: dict(update=0, pending=[], updates=[], state={}, stale=0, spread={}, groups=0)
+                      for m in self.trainable}
+        if self.v6:
+            for m in self.trainable:
+                self.exp[m].setup_v6(cfg.groups_per_update, cfg.inflight_fb, lambda m=m: self._maybe_update(m))
         self.updating: dict[str, asyncio.Task] = {}   # model -> its running update
         self.open = {m: asyncio.Event() for m in self.trainable}   # cleared while the model updates: starts held
         for e in self.open.values():
@@ -247,6 +307,8 @@ class MomoRunner:
         k = min(self.cfg.parents_per_job, rem // self.cfg.children)
         if k <= 0:
             return False
+        if self.v6:
+            return self._dispatch_v2(k)
         healthy = self._available()
         if not healthy:
             return False
@@ -277,7 +339,28 @@ class MomoRunner:
                 self.blocked = model                # fair: dispatch waits until this model has queue room
                 self.blocked_since = time.monotonic()
                 return False
-        adapter = self.sel.next_adapter(model)
+        self._enqueue(self.sel.next_adapter(model), parents, writers)
+        return True
+
+    def _dispatch_v2(self, k: int) -> bool:
+        """v6 (= the v2 rule): the selector picks among the healthy models, whatever their free slots; _room_v2 stops
+        dispatch while any healthy model's queue is full."""
+        healthy = self._healthy()
+        if not healthy:
+            return False
+        parents = self.pool.select(k)
+        if not parents:
+            return False
+        writers = [self.pool.writer.get(p['id'], '?') for p in parents]
+        self._enqueue(self.sel.choose(writers, allowed_models=healthy), parents, writers)
+        return True
+
+    def _room_v2(self) -> bool:
+        lim = self.cfg.max_waiting_per_model
+        healthy = self._healthy()
+        return not lim or all(q.qsize() < lim for m, q in self.queues.items() if m in healthy)
+
+    def _enqueue(self, adapter: Adapter, parents: list[dict], writers: list[str]):
         self.pool.reserve([p['id'] for p in parents])
         self.max_pending_seen = max(self.max_pending_seen, max(self.pool.pending.values()))
         programs = len(parents) * self.cfg.children
@@ -288,7 +371,6 @@ class MomoRunner:
         self.outstanding += 1
         self.inflight[job.job_id] = job
         self.queues[adapter.model].put_nowait(job)
-        return True
 
     def _queue_cap(self, model: str) -> int:
         """Jobs a model may hold waiting for a free slot: max_waiting_per_model (0 = no limit)."""
@@ -307,7 +389,10 @@ class MomoRunner:
     def _room(self) -> bool:
         """Fair dispatch: the selector picks among all healthy models; a job for a busy model waits in its queue (up
         to max_waiting_per_model). When the picked model's queue is full, dispatch WAITS for it instead of giving the
-        job to another model, so each model's share of jobs (and updates) follows the selector, not model speed."""
+        job to another model, so each model's share of jobs (and updates) follows the selector, not model speed.
+        v6: the v2 rule (_room_v2)."""
+        if self.v6:
+            return self._room_v2()
         if self.blocked is not None:
             return self.queues[self.blocked].qsize() < self._queue_cap(self.blocked) \
                 or self.blocked not in self._available() or self._block_expired()
@@ -383,8 +468,9 @@ class MomoRunner:
     def _maybe_update(self, model: str):
         """Start the model's update when it has K pending jobs, none runs, and budget is left to sample the result."""
         st = self.train[model]
-        if (self.stopping or model in self.updating or len(st['pending']) < self.cfg.train_every_jobs or self.fatal
-                or self._remaining() < self.cfg.children):
+        if self.stopping or model in self.updating or self.fatal or self._remaining() < self.cfg.children:
+            return
+        if not (self._ready_v6(model) if self.v6 else len(st['pending']) >= self.cfg.train_every_jobs):
             return
         self.published[model] = False  # v3: the model keeps sampling its old weights while it trains
         if self.cfg.pause_on_update and not self.cfg.train_frozen:
@@ -393,6 +479,14 @@ class MomoRunner:
         self.updating[model] = task
         self.unpublished_since[model] = time.monotonic()
         self._note_pause()
+
+    def _ready_v6(self, model: str) -> bool:
+        """v6 READY: the streaming expander says so (G trained groups), or the model's committed current-version jobs
+        hold >= G groups with reward spread (Inkling)."""
+        if self.exp[model].streams_groups:
+            return self.exp[model].ready()
+        st = self.train[model]
+        return sum(st['spread'].get(j, 0) for j in st['pending']) >= self.cfg.groups_per_update
 
     async def _update_task(self, model: str):
         try:
@@ -429,20 +523,23 @@ class MomoRunner:
         logger.warning('replaying interrupted updates of %s (held until they publish; others dispatch)', todo)
         for m in todo:
             self.published[m] = False
-            if not self.cfg.train_frozen:
+            if not self.cfg.train_frozen and not self.v6:     # v6: no hold (its jobs meanwhile are stale)
                 self.open[m].clear()       # held until the replay publishes: its jobs would only wait in the
             self.updating[m] = asyncio.create_task(self._update_task(m))   # trainer re-stream, then be cancelled
         self._note_pause()
 
     async def _update(self, model: str):
         st = self.train[model]
-        jobs = list(st['intent']['jobs']) if st.get('intent') else list(st['pending'])
+        streams = self.v6 and self.exp[model].streams_groups      # v6 TPU: the expander holds the update's groups
+        jobs = [] if streams else list(st['intent']['jobs']) if st.get('intent') else list(st['pending'])
         t0 = time.time()
+        stale0 = st.get('stale', 0)
         if self.cfg.train_frozen:
             info = dict(frozen=True)
         else:
-            st['intent'] = dict(jobs=jobs, expected_update=st['update'] + 1, base=dict(st['state']))
-            self.checkpoint()          # before train(): a lost reply or a kill replays these job ids on --resume
+            if not streams:   # (v6 TPU: no intent; a resume re-streams the version's persisted groups instead)
+                st['intent'] = dict(jobs=jobs, expected_update=st['update'] + 1, base=dict(st['state']))
+                self.checkpoint()      # before train(): a lost reply or a kill replays these job ids on --resume
             try:
                 info = await asyncio.wait_for(self.exp[model].train(jobs, _Hooks(self, model)),
                                               self.cfg.update_timeout) or {}
@@ -458,9 +555,16 @@ class MomoRunner:
         row = dict(model=model, update=st['update'], jobs=jobs, seconds=round(time.time() - t0, 1),
                    completed_programs=self.completed_programs, **info)
         row.setdefault('n_groups', None)
+        if self.v6:
+            row['ended_unix'] = round(time.time(), 1)
+            if not streams:     # Inkling: jobs committed stale while it trained; nothing is killed
+                row.update(stale_dropped=st.get('stale', 0) - stale0, killed_generations=0,
+                           killed_generation_seconds=0.0,
+                           spread_groups=sum(st['spread'].get(j, 0) for j in jobs))
         st['updates'].append(row)
         done = set(jobs)
         st['pending'] = [j for j in st['pending'] if j not in done]
+        st['spread'] = {j: n for j, n in st.get('spread', {}).items() if j not in done}
         st.pop('intent', None)
         self.checkpoint()              # each update is durable as soon as it finishes
         if self.cfg.updates_path:
@@ -583,15 +687,22 @@ class MomoRunner:
         self.model_jobs[model] = self.model_jobs.get(model, 0) + 1
         self._health(model, sum(valid_per_parent), sum(children_per_parent))
         version = None
+        streams = False
         if model in self.train:
             st = self.train[model]
             version = self.exp[model].job_version(job.ext)
+            streams = self.v6 and self.exp[model].streams_groups
+            st['groups'] = st.get('groups', 0) + len(results)
+            if streams:
+                pass               # v6 TPU: its groups were queued for training per parent by the expander
             # current = sampled by the version the expander serves now, and not committed while that version is
             # being replaced (an update that has not published yet: its data is already cut). After the publish,
             # v+1 jobs count for the next update even while the writeback wait still runs.
-            if (version is not None and version == self.exp[model].version
+            elif (version is not None and version == self.exp[model].version
                     and (model not in self.updating or self.published.get(model))):
                 st['pending'].append(job.ext)
+                if self.v6:
+                    st['spread'][job.ext] = sum(1 for pr in results if _has_spread(pr))
             else:                  # sampled by an older version, or committed while the model updates: search only
                 st['stale'] = st.get('stale', 0) + 1
         if self.cfg.log_path:
@@ -602,7 +713,8 @@ class MomoRunner:
                        seconds=round(time.time() - job.dispatched_at, 1), completed_programs=self.completed_programs)
             if model in self.train:
                 row['update'] = version                          # the adapter version that sampled this job
-                row['trained'] = job.ext in self.train[model]['pending']
+                if not streams:            # (v6 TPU: training is per group, decided after the commit)
+                    row['trained'] = job.ext in self.train[model]['pending']
                 row['job_ext'] = job.ext
             with open(self.cfg.log_path, 'a') as f:
                 f.write(json.dumps(row) + '\n')
@@ -637,8 +749,9 @@ class MomoRunner:
                                      jobs_done=self.jobs_done, failed_jobs=self.failures, dispatched_seq=self._seq,
                                      model_jobs=self.model_jobs,
                                      **(dict(train=self.train, train_frozen=self.cfg.train_frozen,
-                                             train_every_jobs=self.cfg.train_every_jobs, incarnation=self.incarnation)
-                                        if self.cfg.train_every_jobs else {}),
+                                             train_every_jobs=self.cfg.train_every_jobs, incarnation=self.incarnation,
+                                             train_mode=self.cfg.train_mode)
+                                        if self.train_on else {}),
                                      budget_programs=self.cfg.budget_programs, saved_unix=time.time(),
                                      selector_rng=[version, list(internal), gauss]))
 
@@ -658,7 +771,7 @@ class MomoRunner:
         # Job ids continue after every id dispatched before the checkpoint (jobs finish out of order, so jobs_done
         # can be below an id already committed to the pool).
         r._seq = max(r._seq, int(d.get('dispatched_seq', 0)))
-        if cfg.train_every_jobs:
+        if r.train_on:
             r._restore_train(d)
         return r
 
@@ -676,12 +789,16 @@ class MomoRunner:
             raise ValueError(f'models {lost} were trained in the checkpoint but are not trainable in this spec')
         if 'barriers' in d:
             raise ValueError('checkpoint is from the barrier MOMO-train (v1): not resumable by the per-model runner')
+        if d.get('train_mode', 'v3') != self.cfg.train_mode:
+            raise ValueError(f"checkpoint train mode {d.get('train_mode', 'v3')} differs from this run's "
+                             f'{self.cfg.train_mode}')
         self.incarnation = int(d.get('incarnation', 0)) + 1
         for m, st in saved.items():
             if m not in self.train:
                 continue
             self.train[m] = dict(update=int(st['update']), pending=list(st['pending']), updates=list(st['updates']),
-                                 state=dict(st.get('state') or {}), stale=int(st.get('stale', 0)))
+                                 state=dict(st.get('state') or {}), stale=int(st.get('stale', 0)),
+                                 spread=dict(st.get('spread') or {}), groups=int(st.get('groups', 0)))
             if st.get('intent'):
                 self.train[m]['intent'] = dict(st['intent'])
                 # Jobs committed after the interrupted publish were sampled by a version the replay re-makes
@@ -696,13 +813,39 @@ class MomoRunner:
             if self.train[m]['state']:
                 self.exp[m].restore_train_state(self.train[m]['state'])
 
+    def _train_stats(self) -> dict:
+        """v6 summary per trainable model: graded / trained groups, stale groups or jobs, killed generations, queue
+        length, update intervals (s between update ends), the model's job share."""
+        out = {}
+        for m, st in self.train.items():
+            rows = [u for u in st['updates'] if not u.get('skipped')]
+            trained = sum(int(u.get('n_groups') or 0) for u in rows)
+            ends = [u['ended_unix'] for u in st['updates'] if u.get('ended_unix') is not None]
+            s = dict(graded_groups=st.get('groups', 0), trained_groups=trained,
+                     trained_fraction=round(trained / st['groups'], 4) if st.get('groups') else None,
+                     killed_generations=sum(int(u.get('killed_generations') or 0) for u in st['updates']),
+                     killed_generation_seconds=round(sum(float(u.get('killed_generation_seconds') or 0)
+                                                         for u in st['updates']), 1),
+                     update_intervals=[round(b - a, 1) for a, b in zip(ends, ends[1:])],
+                     job_share=self.model_jobs.get(m, 0) / self.jobs_done if self.jobs_done else None)
+            if self.exp[m].streams_groups:
+                cur = self.exp[m].v6_stats()          # the current version's groups (since the last update)
+                s.update(stale_groups=sum(int(u.get('stale_groups') or 0) for u in st['updates']) + cur['stale'],
+                         queue_max=max([int(u.get('queue_max') or 0) for u in st['updates']] + [cur['queue_max']]),
+                         current=cur)
+            else:
+                s.update(stale_jobs=st.get('stale', 0),
+                         spread_groups_pending=sum(st['spread'].get(j, 0) for j in st['pending']))
+            out[m] = s
+        return out
+
     # ------------------------------------------------------------------ main
     async def run(self) -> dict:
         """Run to the budget. However it ends (done, fatal error, cancelled on SIGTERM), unfinished jobs are cancelled
         (refunded: they are not in the checkpoint) and a final checkpoint is written."""
         workers = [asyncio.create_task(self._worker(m)) for m, n in self.slots.items() if m in self.exp for _ in range(n)]
         try:
-            if self.cfg.train_every_jobs:
+            if self.train_on:
                 self.checkpoint()                  # persist this incarnation before any job id is handed out
                 self._replay_intents()
                 for m in self.trainable:           # a resumed model may already hold K pending jobs
@@ -749,6 +892,8 @@ class MomoRunner:
                             superseded_jobs=self.superseded,
                             block_lapses=self.block_lapses,
                             pauses=self.pauses, pause_seconds=round(self.pause_seconds, 1),
-                            train_frozen=self.cfg.train_frozen, incarnation=self.incarnation)
-                       if self.cfg.train_every_jobs else {}),
+                            train_frozen=self.cfg.train_frozen, incarnation=self.incarnation,
+                            train_mode=self.cfg.train_mode,
+                            **(dict(train_stats=self._train_stats()) if self.v6 else {}))
+                       if self.train_on else {}),
                     model_share={m: n / self.jobs_done for m, n in sorted(self.model_jobs.items())} if self.jobs_done else {})

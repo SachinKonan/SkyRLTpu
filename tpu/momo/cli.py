@@ -36,6 +36,10 @@ Block spec (JSON; unknown keys are rejected):
   "train": {"every_jobs": 4,                   # MOMO-train (optional; absent = frozen MOMO as above): each trainable
             "frozen": false}                   # model updates after every_jobs of ITS OWN jobs (runner docstring);
                                                # true (or --frozen-control): same schedule, updates skipped
+  or  "train": {"mode": "v6",                  # MOMO-train v6 (runner docstring): v2 dispatch, per-model async updates
+            "groups_per_update": 16,           # G trained groups (TPU) / spread groups (Inkling) per update
+            "inflight_fb": 2,                  # TPU: forward_backwards in flight on the trainer
+            "update_timeout_seconds": 7200}    # every_jobs / frozen / pause_* and top-level max_block_seconds refused
 }
 MOMO-train model kinds (exactly one adapter each: {"name", "model"}, plus "sampler_path" + "key_name" for tinker):
   "gemma": {"kind": "farm_train", "slots": 4, "client_env": ".../client-env.json",   # rollout settings as for farm
@@ -116,7 +120,10 @@ ADAPTER_KEYS = {'farm': {'name', 'model', 'tar', 'ingress_ready', 'ingress_url'}
                 'tinker': {'name', 'model', 'sampler_path', 'key_name'},
                 'farm_train': {'name', 'model'}}
 FARM_KINDS = ('farm', 'farm_train')          # rollouts + grading in this process (client_env, ModelSpec)
-TRAIN_KEYS = {'every_jobs', 'frozen', 'update_timeout_seconds', 'pause_on_update', 'pause_deadline_seconds'}
+TRAIN_KEYS = {'every_jobs', 'frozen', 'update_timeout_seconds', 'pause_on_update', 'pause_deadline_seconds', 'mode',
+              'groups_per_update', 'inflight_fb'}
+V6_ONLY_KEYS = {'groups_per_update', 'inflight_fb'}
+V6_REFUSED_KEYS = {'every_jobs', 'frozen', 'pause_on_update', 'pause_deadline_seconds'}   # legacy-mode settings
 HEALTH_KEYS = {'zero_valid_jobs', 'window_jobs', 'min_valid_rate'}
 PROBLEM_ENV = {'circuit': 'science_placement', 'erdos': 'erdos_min_overlap'}
 
@@ -171,9 +178,22 @@ def _check_train(spec: dict) -> None:
             raise SpecError(f'models {trainable} are trainable (farm_train / train_url) but the spec has no train block')
         return
     t = spec['train']
-    _check_keys(t, TRAIN_KEYS, {'every_jobs'}, 'train')
-    if not _pos_int(t['every_jobs']):
-        raise SpecError('train.every_jobs must be a positive integer')
+    if not isinstance(t, dict):
+        raise SpecError('train: expected an object')
+    mode = t.get('mode', 'v3')
+    if mode not in ('v3', 'v6'):
+        raise SpecError(f"train.mode must be 'v3' (legacy) or 'v6', got {mode!r}")
+    if mode == 'v6':
+        _check_keys(t, TRAIN_KEYS - V6_REFUSED_KEYS, set(), 'train (mode v6)')
+        for k in V6_ONLY_KEYS:
+            if k in t and not _pos_int(t[k]):
+                raise SpecError(f'train.{k} must be a positive integer')
+        if 'max_block_seconds' in spec:
+            raise SpecError('max_block_seconds has no effect in train.mode v6 (v2 dispatch): remove it')
+    else:
+        _check_keys(t, TRAIN_KEYS - V6_ONLY_KEYS, {'every_jobs'}, 'train')
+        if not _pos_int(t['every_jobs']):
+            raise SpecError('train.every_jobs must be a positive integer')
     if 'update_timeout_seconds' in t:
         _number(t['update_timeout_seconds'], 'train.update_timeout_seconds')
     if 'frozen' in t and not isinstance(t['frozen'], bool):
@@ -635,6 +655,8 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                     backoff_base=float(spec.get('failure_backoff_seconds', 30)),
                     max_identical_failures=int(spec.get('max_identical_failures', 8)),
                     train_every_jobs=int(tr.get('every_jobs', 0)),
+                    train_mode=str(tr.get('mode', 'v3')), groups_per_update=int(tr.get('groups_per_update', 16)),
+                    inflight_fb=int(tr.get('inflight_fb', 2)),
                     train_frozen=bool(tr.get('frozen', False)),
                     update_timeout=float(tr.get('update_timeout_seconds', 7200)),
                     pause_on_update=bool(tr.get('pause_on_update', False)),
@@ -717,7 +739,7 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
         moved = _trim_log(Path(cfg.log_path), runner.jobs_done)
         if moved:
             logger.warning('--resume: %d jobs.jsonl rows after the checkpoint moved to jobs.orphaned.jsonl', moved)
-        if cfg.train_every_jobs:
+        if runner.train_on:
             moved = _trim_updates(Path(cfg.updates_path), [u for st in runner.train.values() for u in st['updates']])
             if moved:
                 logger.warning('--resume: %d updates.jsonl rows not in the checkpoint moved to updates.orphaned.jsonl',
@@ -856,6 +878,8 @@ def main(argv=None) -> int:
     if args.frozen_control:
         if 'train' not in spec:
             p.error('--frozen-control needs a spec with a train block')
+        if spec['train'].get('mode') == 'v6':
+            p.error('--frozen-control is not available in train.mode v6 (its control is a run without a train block)')
         spec['train']['frozen'] = True
     if args.validate_only:
         pool = load_pool(spec)
@@ -867,8 +891,10 @@ def main(argv=None) -> int:
         print(f"spec ok{' (static: ingress files not checked)' if args.static else ''}: {len(spec['trees'])} trees "
               f"({len(pool.states)} states, writers {sorted(set(pool.writer.values()))}), {len(spec['adapters'])} "
               f"adapters, models {sorted(spec['models'])}, budget {programs} programs"
-              + (f", train every {spec['train']['every_jobs']} jobs (trainable {trainable_models(spec)}"
-                 f"{', FROZEN control' if spec['train'].get('frozen') else ''})" if 'train' in spec else ''))
+              + ((f", train v6 every {spec['train'].get('groups_per_update', 16)} groups (trainable "
+                  f"{trainable_models(spec)})" if spec['train'].get('mode') == 'v6' else
+                  f", train every {spec['train']['every_jobs']} jobs (trainable {trainable_models(spec)}"
+                  f"{', FROZEN control' if spec['train'].get('frozen') else ''})") if 'train' in spec else ''))
         return 0
     runner, cfg = build(spec, dry_run=args.dry_run, resume=args.resume)
     t0 = time.time()

@@ -495,6 +495,65 @@ def test_train_dry_run_end_to_end_and_frozen_control(block):
         cli.main([write(spec, 'v2b.json'), '--dry-run', '--frozen-control'])       # needs a train block
 
 
+def v6_spec(spec):
+    s = train_spec(spec)
+    s['train'] = {'mode': 'v6', 'groups_per_update': 4, 'inflight_fb': 2, 'update_timeout_seconds': 3600}
+    return s
+
+
+def test_train_v6_spec_validates_and_wires_the_run_config(block):
+    spec, write = block
+    s = v6_spec(spec)
+    assert cli.load_spec(write(s))['train']['mode'] == 'v6'
+    minimal = train_spec(spec)
+    minimal['train'] = {'mode': 'v6'}                                  # defaults: G 16, inflight 2
+    assert cli.load_spec(write(minimal, 'min.json'))['train'] == {'mode': 'v6'}
+    legacy = train_spec(spec)
+    legacy['train']['mode'] = 'v3'
+    assert cli.load_spec(write(legacy, 'v3.json'))['train']['every_jobs'] == 2
+    bad = [
+        (lambda x: x['train'].update(every_jobs=4), 'unknown keys'),               # legacy keys refused in v6
+        (lambda x: x['train'].update(frozen=False), 'unknown keys'),
+        (lambda x: x['train'].update(pause_on_update=True), 'unknown keys'),
+        (lambda x: x['train'].update(pause_deadline_seconds=60), 'unknown keys'),
+        (lambda x: x['train'].update(groups_per_update=0), 'train.groups_per_update'),
+        (lambda x: x['train'].update(inflight_fb=1.5), 'train.inflight_fb'),
+        (lambda x: x['train'].update(inflight_fb=True), 'train.inflight_fb'),
+        (lambda x: x['train'].update(mode='v7'), 'train.mode'),
+        (lambda x: x['train'].update(update_timeout_seconds=0), 'update_timeout_seconds'),
+        (lambda x: x.update(max_block_seconds=600), 'max_block_seconds has no effect'),
+    ]
+    for i, (edit, msg) in enumerate(bad):
+        x = v6_spec(spec)
+        edit(x)
+        with pytest.raises(cli.SpecError, match=msg):
+            cli.load_spec(write(x, f'bad{i}.json'))
+    x = train_spec(spec)
+    x['train']['groups_per_update'] = 4                                # v6-only key in the legacy mode
+    with pytest.raises(cli.SpecError, match='unknown keys'):
+        cli.load_spec(write(x, 'bad-legacy.json'))
+    runner, cfg = cli.build(cli.load_spec(write(s)), dry_run=True)
+    assert (cfg.train_mode, cfg.groups_per_update, cfg.inflight_fb, cfg.update_timeout) == ('v6', 4, 2, 3600.0)
+    assert runner.v6 and runner.trainable == ['gemma'] and cfg.train_every_jobs == 0
+
+
+def test_train_v6_dry_run_end_to_end(block):
+    spec, write = block
+    s = v6_spec(spec)
+    s['budget']['jobs'] = 12
+    out = Path(s['out_dir'])
+    assert cli.main([write(s), '--dry-run']) == 0
+    summary = json.loads((out / 'summary.json').read_text())
+    ck = json.loads((out / 'checkpoint.json').read_text())
+    assert summary['jobs_done'] == 12 and summary['train_mode'] == 'v6' and ck['train_mode'] == 'v6'
+    ups = summary['updates']['gemma']
+    assert ups and all(u['spread_groups'] >= 4 for u in ups) and ck['train']['gemma']['update'] == len(ups)
+    assert summary['train_stats']['gemma']['graded_groups'] == 8 * summary['model_jobs']['gemma']
+    assert summary['superseded_jobs'] == 0 and summary['pauses'] == 0
+    with pytest.raises(SystemExit):
+        cli.main([write(s, 'v6b.json'), '--dry-run', '--frozen-control'])        # no frozen control in v6
+
+
 TRAIN_ENV = {'TTD_ENSEMBLE_MODELS': 'org/gemma:gemma_renderer', 'TTD_ENV': 'science_placement',
              'TTD_EVAL_BACKEND': 'local', 'NUM_CPUS_PER_TASK': '4', 'TTD_REJECT_TRUNCATED': '1',
              'TTD_ADV_ESTIMATOR': 'piecewise_valid_entropic_centered_adaptive', 'TTD_ADV_PIECEWISE_RHO': '0.5',

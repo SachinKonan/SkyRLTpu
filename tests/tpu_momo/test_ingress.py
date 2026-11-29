@@ -249,6 +249,25 @@ def test_lost_phase_is_reopened_while_jobs_run(ingress, tar):
     assert fake.calls('begin') == [s.prefix + '-1', s.prefix + '-2']
 
 
+def test_recheck_reopens_a_phase_ended_by_the_trainer_without_waiting_for_the_heartbeat(ingress, tar):
+    # MOMO-train v6: the trainer's save ends the phase while the adapter's jobs stay in flight
+    name, _ = adapter_identity(tar)
+    fake = ingress(committed={name})
+    s = session(tar, check_seconds=60.0)
+
+    async def main():
+        async with s.job():
+            first = fake.phase
+            fake.phase = None
+            await asyncio.sleep(0.05)
+            assert fake.phase is None                  # the next heartbeat check is a minute away
+            s.recheck()
+            await until(lambda: fake.phase is not None and fake.phase != first, timeout=2.0)
+        await s.aclose()
+    asyncio.run(main())
+    assert fake.calls('begin') == [s.prefix + '-1', s.prefix + '-2']
+
+
 def test_failed_reopen_is_retried_while_jobs_run(ingress, tar):
     # Review of 4a00adb6: a strict reopen that fails must not leave running jobs without a phase.
     name, _ = adapter_identity(tar)

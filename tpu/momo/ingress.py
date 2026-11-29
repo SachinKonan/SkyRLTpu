@@ -74,6 +74,7 @@ class IngressSession:
         self.error: BaseException | None = None
         self._opened: asyncio.Event | None = None
         self._wake: asyncio.Event | None = None
+        self._recheck = False
 
     # ------------------------------------------------------------------ jobs
     @asynccontextmanager
@@ -94,6 +95,13 @@ class IngressSession:
             yield self.lora_name
         finally:
             self.jobs -= 1
+            self._wake.set()
+
+    def recheck(self):
+        """Check the phase at once instead of at the next heartbeat (MOMO-train v6: the trainer's save just ended it
+        while this adapter's jobs stay in flight; their restarted parents need it reopened)."""
+        self._recheck = True
+        if self._wake is not None:
             self._wake.set()
 
     async def aclose(self):
@@ -162,7 +170,8 @@ class IngressSession:
                     return False
             else:
                 idle_since = None
-            if now >= next_check:
+            if now >= next_check or self._recheck:
+                self._recheck = False
                 next_check = now + self.check_seconds
                 if self.jobs and not await self._phase_alive(phase_id):
                     return True

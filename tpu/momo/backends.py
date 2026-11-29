@@ -15,9 +15,12 @@ NOT YET RUN ON HARDWARE. See DESIGN.md for what each piece needs.
 from __future__ import annotations
 
 import asyncio
+import heapq
+import itertools
 import logging
 import os
 import shutil
+import time
 from dataclasses import dataclass, field
 
 from .pool import ChildResult, ParentResult
@@ -234,6 +237,48 @@ class FarmExpander(Expander):
         await asyncio.gather(*(s.aclose() for s in self.sessions.values()), return_exceptions=True)
 
 
+@dataclass(eq=False)
+class _Live:
+    """MOMO-train v6: one parent rollout of a trainable TPU model in progress."""
+    version: int                      # the version whose sampling client it uses
+    task: asyncio.Future | None = None
+    active: int = 0                   # sample_async calls in flight: the parent is generating now
+    started: float | None = None      # its first sample_async call (monotonic)
+    killed: bool = False              # cancelled by a publish (restarts on the new version)
+
+
+class _GenTracker:
+    """MOMO-train v6: the sampling client as one parent rollout sees it. Counts the rollout's sample_async calls in
+    flight; a call made once a publish has begun (or a newer version is live) kills the rollout instead, so no
+    generation runs on replaced weights (the parent restarts on the new ones). Every other attribute is the client's."""
+    def __init__(self, client, live: _Live, exp: 'TrainableFarmExpander'):
+        self._client, self._live, self._exp = client, live, exp
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    async def sample_async(self, *args, **kwargs):
+        lv, exp = self._live, self._exp
+        if lv.killed or exp._publishing or lv.version != exp.version:
+            exp._kill(lv)
+            raise asyncio.CancelledError()
+        lv.active += 1
+        if lv.started is None:
+            lv.started = time.monotonic()
+        try:
+            return await self._client.sample_async(*args, **kwargs)
+        finally:
+            lv.active -= 1
+
+
+@dataclass
+class _Queued:
+    """MOMO-train v6: a graded group with reward spread waiting for its forward_backward."""
+    version: int
+    gid: str                          # '<ext>_<index>' (its pickle name)
+    tg: object                        # TrainGroup
+
+
 @dataclass
 class TrainSettings:
     """A trainable farm model's trainer and optimizer settings (spec models.<m> of kind 'farm_train')."""
@@ -275,8 +320,24 @@ class TrainableFarmExpander(FarmExpander):
     wait for the trainer DB writeback (GCS) -> metrics. First use (or resume): load the state, save for the sampler
     ONCE so a fresh trainer ingress has a committed adapter, then re-stream the persisted groups of the version.
     The tinker ServiceClient (and its session heartbeat) is kept for the whole run: the trainer unloads a model
-    whose session is silent for 1800 s."""
+    whose session is silent for 1800 s.
+
+    MOMO-train v6 (setup_v6; the runner's train_mode 'v6'), instead of streaming every graded group:
+    - every graded group of the CURRENT version with reward spread goes into a priority queue (max-heap on (best
+      child value - parent value, reward spread); no valid child or no parent value = lowest gain);
+    - a feeder keeps at most inflight_fb groups' forward_backward in flight, always the best queued group: prepare ->
+      pickle (stream/v<version>/) -> enqueue fb -> consume it in the background (the trainer runs queued fbs eagerly;
+      consuming only retrieves); feeding stops when trained + in flight = groups_per_update (G);
+    - READY (ready()) once G fbs have completed; train(): wait for in-flight fbs -> optim_step -> KILL every parent
+      of this model generating right now (a sample_async call in flight; one that calls sample_async later on the old
+      version is killed then) -> save state + sampler (commit v+1) -> swap, version + 1, queued old-version groups
+      dropped (stale) -> the killed parents restart from scratch inside their jobs on the new weights -> after_publish
+      -> writeback wait. Parents already grading finish on the old version: their children reach the pool, their
+      groups are stale. A job is never cancelled or refunded at a publish.
+    - resume: the version's persisted groups re-stream on the new training client and count toward G (queued but
+      never fed groups are lost); no train intent is needed (the update is re-made on the same groups)."""
     trainable = True
+    streams_groups = True
 
     def __init__(self, spec: ModelSpec, settings: TrainSettings, adapter_name: str, *, phase_namespace: str = 'momo',
                  linger: float = 120.0):
@@ -293,12 +354,29 @@ class TrainableFarmExpander(FarmExpander):
         self._lock = asyncio.Lock()      # orders fb enqueues against the optim_step
         self._opened = None              # asyncio.Task: open + first sampler save + re-stream (once)
         self._versions: dict[str, int] = {}   # job ext -> version that sampled it
+        # MOMO-train v6 (setup_v6)
+        self.v6 = False
+        self.groups_per_update, self.inflight_fb, self._notify = 16, 2, None
+        self._gate = asyncio.Event()     # cleared during a publish: parent rollouts wait to start on the new weights
+        self._gate.set()
+        self._publishing = False
+        self._live: set[_Live] = set()   # parent rollouts in progress
+        self._heap: list = []            # (-gain, -spread, seq, _Queued)
+        self._seq = itertools.count()
+        self._feeds: set = set()         # feeder / consume tasks (each one fb in flight)
+        self._inflight = 0
+        self._error: BaseException | None = None   # a failed fb: ready() turns True and train() raises it
+        self._closing = False
+        self.kills = dict(n=0, seconds=0.0)        # killed generations (cumulative)
+        self._kills_reported = dict(self.kills)
         self._reset_stream()
 
     def _reset_stream(self):
         self.cut = False                 # True from train() start until the swap: v's groups are no longer streamed
         self._futs: list = []            # fb futures of the current version
-        self.stream_stats = dict(groups=0, datums=0, constant=0, stale=0, too_long=0, errors=0, files=0)
+        self._trained: list[str] = []    # v6: ids of the current version's groups whose fb completed
+        self.stream_stats = dict(groups=0, datums=0, constant=0, stale=0, too_long=0, errors=0, files=0, graded=0,
+                                 queue_max=0)
 
     # ------------------------------------------------------------------ trainer calls (overridden by tests)
     async def _open_training_client(self, state_path: str):
@@ -330,6 +408,11 @@ class TrainableFarmExpander(FarmExpander):
     async def _enqueue_fb(self, data):
         from ttt_discover.rl.train import enqueue_forward_backward
         return await enqueue_forward_backward(self.training, data, self.settings.loss_fn)
+
+    async def _consume_fb(self, fut) -> None:
+        """v6: retrieve one enqueued forward_backward (the trainer already runs it)."""
+        from ttt_discover.rl.train import consume_forward_backward
+        await consume_forward_backward(fut)
 
     async def _optim(self, futs) -> None:
         """optim_step after every queued fb (enqueue first: the server advances its queue on retrieve)."""
@@ -439,8 +522,13 @@ class TrainableFarmExpander(FarmExpander):
         for name in files:
             tg = await asyncio.to_thread(_load_pickle, os.path.join(d, name))
             data, _ = await self._prepare(tg)
-            if data:
-                self._futs.append(await self._enqueue_fb(data))
+            if not data:
+                continue
+            fut = await self._enqueue_fb(data)
+            if self.v6:                  # counts toward G once retrieved, like a fed group
+                self._spawn(self._consume(fut, name[:-len('.pkl')], len(data)))
+            else:
+                self._futs.append(fut)
                 self.stream_stats['groups'] += 1
                 self.stream_stats['datums'] += len(data)
         if files:
@@ -469,7 +557,199 @@ class TrainableFarmExpander(FarmExpander):
                 # some groups may already sit in this client's gradient: drop it, the retry starts from the state
                 self.service = self.training = self.sampling = None
                 self._futs = []
+                for t in list(self._feeds):          # v6: re-streamed fbs being retrieved
+                    t.cancel()
+                self._trained = []
                 raise
+        self._pump()                             # v6: groups queued while the client was not open
+
+    # ------------------------------------------------------------------ v6: priority queue, feeder, kill + restart
+    def setup_v6(self, groups_per_update, inflight_fb, notify):
+        self.v6 = True
+        self.groups_per_update, self.inflight_fb, self._notify = int(groups_per_update), int(inflight_fb), notify
+
+    def ready(self):
+        return self._error is not None or len(self._trained) >= self.groups_per_update
+
+    def v6_stats(self):
+        return dict(self.stream_stats, trained=len(self._trained), queued=len(self._heap), inflight=self._inflight)
+
+    def _offer(self, version: int, gid: str, parent: dict, res: ParentResult) -> None:
+        """A graded group: queue it for training if the current version sampled it and its rewards differ."""
+        st = self.stream_stats
+        st['graded'] += 1
+        if version != self.version or self.cut:
+            st['stale'] += 1          # an older version's (or graded after this version's cut): search only
+            return
+        rewards = list(res.trajectory.group.get_total_rewards())
+        if len(set(rewards)) <= 1:
+            st['constant'] += 1       # zero advantage everywhere: no gradient
+            return
+        valid = [c.value for c in res.children if c.value is not None]
+        pv = parent.get('value')
+        gain = max(valid) - float(pv) if valid and pv is not None else float('-inf')
+        heapq.heappush(self._heap, (-gain, -(max(rewards) - min(rewards)), next(self._seq),
+                                    _Queued(version, gid, res.trajectory)))
+        st['queue_max'] = max(st['queue_max'], len(self._heap))
+        self._pump()
+
+    def _pump(self) -> None:
+        """Feed the best queued groups while fewer than inflight_fb fbs are in flight and trained + in flight < G."""
+        if not self.v6:
+            return
+        while (self._heap and not self.cut and not self._closing and self._error is None
+               and self.training is not None and self._inflight < self.inflight_fb
+               and len(self._trained) + self._inflight < self.groups_per_update):
+            q = heapq.heappop(self._heap)[-1]
+            if q.version != self.version:
+                self.stream_stats['stale'] += 1
+                continue
+            self._spawn(self._feed(q))
+
+    def _spawn(self, coro) -> None:
+        self._inflight += 1
+        t = asyncio.ensure_future(self._tracked(coro))
+        self._feeds.add(t)
+        t.add_done_callback(self._feeds.discard)
+
+    async def _tracked(self, coro) -> None:
+        """One fb in flight. A failure (enqueue / retrieve) stops training: ready() turns True, train() raises it."""
+        try:
+            await coro
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error('%s: training stream failed: %r', self.adapter_name, exc)
+            if self._error is None:
+                self._error = exc
+        finally:
+            self._inflight -= 1
+            if self.ready() and self._notify is not None and not self._closing:
+                self._notify()
+            self._pump()
+
+    async def _feed(self, q: _Queued) -> None:
+        st = self.stream_stats
+        try:
+            data, metrics = await self._prepare(q.tg)
+        except ValueError as exc:                # the estimator refused this group: deterministic, skip it
+            logger.warning('%s: group %s not trainable: %s', self.adapter_name, q.gid, exc)
+            st['errors'] += 1
+            return
+        st['too_long'] += int(metrics.get('train/dropped_too_long', 0) or 0)
+        if not data:
+            return
+        async with self._lock:                   # ordered against the update's cut
+            if q.version != self.version or self.cut:
+                st['stale'] += 1
+                return
+            await asyncio.to_thread(_save_pickle, os.path.join(self._stream_dir(q.version), f'{q.gid}.pkl'), q.tg)
+            fut = await self._enqueue_fb(data)
+            st['files'] += 1
+        await self._consume(fut, q.gid, len(data))
+
+    async def _consume(self, fut, gid: str, n_datums: int) -> None:
+        await self._consume_fb(fut)
+        self._trained.append(gid)
+        self.stream_stats['groups'] += 1
+        self.stream_stats['datums'] += n_datums
+
+    def _kill(self, lv: _Live) -> None:
+        if lv.killed:
+            return
+        lv.killed = True
+        if lv.started is not None:               # it had generated: count the generation thrown away
+            self.kills['n'] += 1
+            self.kills['seconds'] += time.monotonic() - lv.started
+        if lv.task is not None and not lv.task.done():
+            lv.task.cancel()
+
+    async def _rollout_v6(self, ext: str, index: int, parent: dict, children: int) -> ParentResult:
+        """One parent's rollout + grade on the current version. Killed by a publish while generating: wait for the
+        new weights and start again from scratch. Any other cancellation (job timeout, SIGTERM, sibling failure)
+        propagates as before."""
+        while True:
+            await self._gate.wait()
+            lv = _Live(self.version)
+            lv.task = asyncio.ensure_future(_rollout_parent(
+                self.spec, self._env_type, _GenTracker(self.sampling, lv, self), parent, children,
+                self.settings.start_step + lv.version))
+            self._live.add(lv)
+            try:
+                res = await lv.task
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling() or not lv.killed:
+                    raise
+                logger.info('%s: parent %s of %s killed by the publish of version %d: restarting', self.adapter_name,
+                            parent.get('id'), ext, lv.version + 1)
+                continue
+            finally:
+                self._live.discard(lv)
+            self._versions[ext] = max(self._versions.get(ext, 0), lv.version)
+            if res.trajectory is not None:
+                self._offer(lv.version, f'{ext.replace(":", "_")}_{index:02d}', parent, res)
+            return res
+
+    async def _train_v6(self, hooks) -> dict:
+        t0 = time.monotonic()
+        if self._error is not None:
+            raise RuntimeError(f'{self.adapter_name}: training stream failed: {self._error!r}') from self._error
+        async with self._lock:
+            self.cut = True                      # no fb of this version starts any more
+        await asyncio.gather(*list(self._feeds), return_exceptions=True)
+        if self._error is not None:
+            raise RuntimeError(f'{self.adapter_name}: training stream failed: {self._error!r}') from self._error
+        groups = list(self._trained)
+        if not groups:                           # (not READY: nothing to step on) keep the version, feed again
+            self.cut = False
+            self._pump()
+            return dict(skipped='no trained group', **_pre(self.stream_stats))
+        await self._optim([])                    # every fb was retrieved already
+        t_optim = time.monotonic()
+        # kill + restart: from here no parent generates on version v (the tracker kills late callers too)
+        self._publishing = True
+        self._gate.clear()
+        victims = [lv for lv in self._live if lv.active > 0 and not lv.killed]
+        for lv in victims:
+            self._kill(lv)
+        try:
+            if victims:
+                _, pending = await asyncio.wait([lv.task for lv in victims], timeout=120.0)
+                if pending:
+                    logger.warning('%s: %d killed generations still unwinding after 120 s', self.adapter_name,
+                                   len(pending))
+            t_kill = time.monotonic()
+            step = self.settings.start_step + self.version + 1
+            sampling, ckpt = await self._save(step)
+            if not ckpt.get('state_path'):
+                raise RuntimeError(f'{self.adapter_name}: update saved no state (checkpoints.jsonl in '
+                                   f'{self.settings.log_path})')
+            # groups an earlier incarnation persisted for v+1 (it crashed after this publish): not this run's
+            await asyncio.to_thread(shutil.rmtree, self._stream_dir(self.version + 1), True)
+            stats, dropped = dict(self.stream_stats), len(self._heap)
+            self._heap = []                      # old-version groups never fed: search-only
+            self.sampling = sampling
+            self.version += 1
+            self.state_path, self.sampler_path = ckpt['state_path'], ckpt.get('sampler_path')
+            self._reset_stream()
+        finally:
+            self._publishing = False
+            self._gate.set()                     # killed parents restart on the new weights (or, failed, the old)
+        for s in self.sessions.values():
+            s.recheck()                          # the trainer's save ended the phase: reopen it now
+        t_pub = time.monotonic()
+        await hooks.after_publish()
+        kills = dict(n=self.kills['n'] - self._kills_reported['n'],
+                     seconds=self.kills['seconds'] - self._kills_reported['seconds'])
+        self._kills_reported = dict(self.kills)
+        wb = await self._wait_for_writeback()    # before MOMO's checkpoint names this state
+        return _pre(stats) | dict(
+            **wb, n_groups=len(groups), groups=groups, version=self.version, step=step,
+            optim_seconds=round(t_optim - t0, 1), kill_seconds=round(t_kill - t_optim, 1),
+            save_seconds=round(t_pub - t_kill, 1), publish_seconds=round(t_pub - t0, 1),
+            killed_generations=kills['n'], killed_generation_seconds=round(kills['seconds'], 1),
+            stale_dropped=dropped, stale_groups=stats['stale'] + dropped, queue_max=stats['queue_max'],
+            state_path=self.state_path, sampler_path=self.sampler_path)
 
     # ------------------------------------------------------------------ MOMO
     def session(self, adapter, children):
@@ -492,6 +772,9 @@ class TrainableFarmExpander(FarmExpander):
         ext = JOB_ID.get() or ''
         version, client = self.version, self.sampling
         self._versions[ext] = version
+        if self.v6:
+            async with self.session(adapter, children).job():
+                return await gather_or_cancel([self._rollout_v6(ext, i, p, children) for i, p in enumerate(parents)])
 
         async def one(i, p):
             res = await _rollout_parent(self.spec, self._env_type, client, p, children,
@@ -506,6 +789,8 @@ class TrainableFarmExpander(FarmExpander):
         import time as _time
         self.prepare()
         await self._ensure_open()
+        if self.v6:
+            return await self._train_v6(hooks)
         t0 = _time.monotonic()
         async with self._lock:
             self.cut = True
@@ -548,7 +833,16 @@ class TrainableFarmExpander(FarmExpander):
         self.sampler_path = state.get('sampler_path')
         self.service = self.training = self.sampling = None
         self._opened = None
+        self._heap = []
         self._reset_stream()
+
+    async def aclose(self):
+        self._closing = True
+        feeds = list(self._feeds)
+        for t in feeds:
+            t.cancel()
+        await asyncio.gather(*feeds, return_exceptions=True)
+        await super().aclose()
 
 
 def _pre(stats: dict) -> dict:
@@ -608,7 +902,10 @@ class HttpTinkerExpander(Expander):
     reply (transport error, 5xx, 429) is retried IN PLACE with the same job ids for up to train_retry_seconds; any
     other 4xx (409 guards, 404 unknown jobs, 400 bad body) is fatal. skipped: true or 0 groups = a skipped update
     (sampler and version kept). /sample keeps running during /train (old version); when the reply arrives the new
-    sampler is ready: hooks.before_publish() (the runner cancels Inkling's in-flight jobs), swap, hooks.after_publish()."""
+    sampler is ready: hooks.before_publish() (the runner cancels Inkling's in-flight jobs), swap, hooks.after_publish().
+    MOMO-train v6: unchanged here; the runner calls train() once its committed current-version Inkling jobs hold
+    >= groups_per_update groups with reward spread, and its before_publish cancels nothing: jobs in flight at the
+    publish finish on the old sampler and are search-only (the shim marks their groups stale)."""
 
     def __init__(self, url: str, timeout: float = 3 * 3600.0 + 300, *, train_url: str | None = None,
                  train_adapter: str | None = None, train_ref: str | None = None, train_retry_seconds: float = 1800.0,
