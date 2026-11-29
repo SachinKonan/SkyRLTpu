@@ -160,8 +160,13 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
                         f'parameters (largest difference {difference:.3g}); the rule '
                         'must be a function of what it is given',
                         where=f'adapt, {arch}',
-                        hint='remove state kept outside `memory` -- module-level '
-                             'variables, counters and caches persist between calls')
+                        hint='remove state kept outside `memory`: module-level '
+                             'variables, counters and caches persist between calls, '
+                             'and so does the global np.random generator (whether '
+                             'unseeded, seeded once at import, or seeded from the '
+                             'clock). If you need randomness, seed a fresh '
+                             'np.random.default_rng(...) from the day data on '
+                             'every call.')
     except CandidateError as exc:
         status = exc.status
         failure = {'status': exc.status, 'message': exc.message,

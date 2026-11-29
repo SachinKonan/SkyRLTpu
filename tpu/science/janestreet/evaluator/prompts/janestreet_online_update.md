@@ -97,7 +97,9 @@ no dropout. Architecture B is one wider recurrent layer with dense heads and dro
   shapes it had after `init_memory`.
 - Return parameters made by tools, with the same structure, shapes and dtype as the
   ones you were given, all finite.
-- The same inputs and `key` must give the same result.
+- The same inputs and `key` must give the same result. If you need randomness, seed it
+  from your inputs (e.g. `np.random.default_rng(...)` seeded from day data), never the
+  global `np.random`.
 - Learn only from what you are given. There are no dates or day numbers anywhere, and
   handles carry none.
 - At most {SOURCE_CAP} characters of source.
