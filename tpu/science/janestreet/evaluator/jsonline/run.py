@@ -106,7 +106,13 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
                     # Everything else this morning made is unreachable now; drop
                     # it so its HBM is freed before the next morning allocates.
                     del reply
-                    handles.retain(*memory.values())
+                    # The determinism replay re-runs the first morning from its
+                    # ORIGINAL memory, so those handles must survive the window.
+                    # Without this, any rule keeping persistent optimizer state in
+                    # `memory` dies at the end with "unknown or expired handle" --
+                    # invisible with the seed rule, whose memory is empty.
+                    handles.retain(*memory.values(),
+                                   *(s['memory'] for s in first_morning.values()))
                 out = np.asarray(worker.tools.forward(worker.params, x, m), np.float32)
                 worker.predictions[day] = out
                 worker.released_through = day
