@@ -48,6 +48,18 @@ while true; do
     systemctl --user restart tinker-tunnel-v5p && echo "$(date -u +%FT%TZ) restarted tinker-tunnel-v5p: farms-v6emath.json changed"
   fi
   python3 "$O/write_registry.py" "$V6" "$O/registry-v5p.json" 28000
+  # Inkling clients moved to the eftt hosts (user 2026-11-29, vis1 CPU): host_runs.txt lines "RUN IP". Push the
+  # internal-URL AHC registry when the farm set changes, and mirror each host run dir back to della (read-only copy for
+  # analysis/archiving; the live run dir is on the host).
+  if [[ -s "$O/host_runs.txt" ]]; then
+    python3 "$O/push_host_registry.py" /scratch/gpfs/ZHUANGL/sk7524/rq4-local/newproblems/launch/discovery/farms-newenvs-ahc.json \
+        /home/gcpuser/inkling/run/registry-newenvs-ahc.json $(awk '{print $2}' "$O/host_runs.txt" | sort -u) 2>&1 | tail -1
+    while read -r HR HIP; do
+      [[ -n "$HR" ]] || continue
+      timeout 300 rsync -a -e "ssh -i /scratch/gpfs/ZHUANGL/sk7524/tpuswarm-state/sky-home-v6e32/.sky/clients/7bfcb694/ssh/sky-key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=15" \
+        "gcpuser@$HIP:/home/gcpuser/inkling/runs/$HR/" "/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling-runs/$HR/" 2>&1 | tail -1
+    done < "$O/host_runs.txt"
+  fi
   # New-env AHC (2026-11-29): the live discovery list farms-newenvs-ahc.json (vis2 registry sync, 30 s) -> Inkling AHC
   # registry (sticky ports 28201..). Only while the AHC tunnel exists; a changed farm set restarts it (new forwards).
   if systemctl --user is-active -q tinker-tunnel-newenvs-ahc; then
