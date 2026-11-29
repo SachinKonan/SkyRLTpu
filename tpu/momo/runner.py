@@ -42,6 +42,7 @@ MOMO-train (train_every_jobs = K > 0; off = the behaviour above, unchanged), per
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextvars
 import json
 import logging
@@ -119,6 +120,8 @@ class _Hooks:
     async def after_publish(self):
         self.runner.published[self.model] = True
         self.runner.open[self.model].set()
+        self.runner._note_pause()          # v5: the last unpublished update has published -> dispatch resumes
+        self.runner.changed.set()
 
 
 @dataclass
@@ -146,6 +149,15 @@ class RunConfig:
     update_timeout: float | None = 7200.0  # one model's update (train + publish + writeback); then the run stops
     job_prefix: str = ''                 # external job ids '<prefix>:<job>' (JOB_ID, train())
     updates_path: str | None = None      # jsonl, one row per update
+    # v5 pause-on-update: from a model's K-th commit until its new weights are live, NO model starts a new job
+    # (jobs already running finish; the updating model's queued jobs wait and start on the new weights)
+    pause_on_update: bool = False
+    pause_deadline: float | None = None  # one pause longer than this stops the run (fail fast); None = no limit
+    # fail-fast health: a model whose last `health_zero_valid_jobs` committed jobs all had 0 valid children, or
+    # whose valid rate over its last `health_window` jobs is below health_min_valid[model], stops the run
+    health_zero_valid_jobs: int = 0      # 0 = off
+    health_window: int = 4
+    health_min_valid: dict = field(default_factory=dict)
 
 
 def error_signature(exc: BaseException) -> str:
@@ -200,6 +212,11 @@ class MomoRunner:
         self.blocked_since = 0.0
         self.block_lapses = 0                    # picks given to another model after max_block_seconds
         self.stopping = False
+        self.paused_since: float | None = None   # v5: monotonic start of the current pause
+        self.pause_seconds = 0.0
+        self.pauses = 0
+        self.zero_valid = {m: 0 for m in expanders}
+        self.recent_valid = {m: collections.deque(maxlen=max(1, cfg.health_window)) for m in expanders}
         self.inflight: dict[str, Job] = {}
         self.incarnation = 1                     # +1 per resume (MOMO-train checkpoints persist it)
 
@@ -296,19 +313,55 @@ class MomoRunner:
 
     def _available(self) -> set[str]:
         """Models the selector may pick: healthy and not held (a model replaying an interrupted update, or inside
-        its short publish, is skipped until its new version is live; a pick waiting on it lapses)."""
+        its short publish, is skipped until its new version is live; a pick waiting on it lapses). v5: none while
+        any update has not published yet (pause_on_update)."""
+        if self._paused():
+            return set()
         return {m for m in self._healthy() if m not in self.open or self.open[m].is_set()}
+
+    def _paused(self) -> bool:
+        return self.cfg.pause_on_update and any(not self.published.get(m) for m in self.updating)
+
+    def _note_pause(self):
+        """Track pause start / end (pause_seconds, pauses in the summary; the deadline is checked by the dispatcher)."""
+        now = time.monotonic()
+        if self._paused():
+            if self.paused_since is None:
+                self.paused_since = now
+                self.pauses += 1
+                logger.info('pause #%d: dispatch paused while %s update(s)', self.pauses, sorted(self.updating))
+        elif self.paused_since is not None:
+            dt = now - self.paused_since
+            self.pause_seconds += dt
+            self.paused_since = None
+            if self.blocked is not None:
+                self.blocked_since += dt       # a fair-dispatch pick does not age while nothing may dispatch
+            logger.info('dispatch resumed after a %.0f s pause', dt)
+
+    def _pause_wait(self) -> float | None:
+        """v5: seconds until the current pause hits its deadline (sets fatal when it has)."""
+        if self.paused_since is None:
+            return None
+        if not self.cfg.pause_deadline:
+            return 60.0
+        left = self.cfg.pause_deadline - (time.monotonic() - self.paused_since)
+        if left <= 0 and not self.fatal:
+            self.fatal = RuntimeError(f'dispatch paused for {self.cfg.pause_deadline:.0f} s (pause_deadline) while '
+                                      f'{sorted(self.updating)} updated: stopping the run')
+        return max(0.01, left)
 
     async def _dispatcher(self):
         while True:
+            self._note_pause()
+            pw = self._pause_wait()
             if self.fatal:
                 raise self.fatal
             while self.outstanding < self.cfg.max_outstanding and self._room() and self._dispatch_one():
                 pass
             wait = self._backoff_wait()
-            bw = self._block_wait()
-            if bw is not None:
-                wait = bw if wait is None else min(wait, bw)
+            for w in (self._block_wait(), pw):
+                if w is not None:
+                    wait = w if wait is None else min(wait, w)
             if self.outstanding == 0:
                 if self._remaining() < self.cfg.children:
                     return
@@ -327,9 +380,12 @@ class MomoRunner:
         if (self.stopping or model in self.updating or len(st['pending']) < self.cfg.train_every_jobs or self.fatal
                 or self._remaining() < self.cfg.children):
             return
-        self.published[model] = False  # the model keeps sampling its old weights while it trains
+        self.published[model] = False  # v3: the model keeps sampling its old weights while it trains
+        if self.cfg.pause_on_update and not self.cfg.train_frozen:
+            self.open[model].clear()   # v5: its queued jobs wait and start on the new weights
         task = asyncio.create_task(self._update_task(model))
         self.updating[model] = task
+        self._note_pause()
 
     async def _update_task(self, model: str):
         try:
@@ -350,6 +406,7 @@ class MomoRunner:
         finally:
             self.updating.pop(model, None)
             self.open[model].set()         # whatever happened, held workers are released (fatal stops them)
+            self._note_pause()
             self.changed.set()
             self._maybe_update(model)      # v+1 jobs may already be K (committed during the writeback wait)
 
@@ -367,6 +424,7 @@ class MomoRunner:
             if not self.cfg.train_frozen:
                 self.open[m].clear()       # held until the replay publishes: its jobs would only wait in the
             self.updating[m] = asyncio.create_task(self._update_task(m))   # trainer re-stream, then be cancelled
+        self._note_pause()
 
     async def _update(self, model: str):
         st = self.train[model]
@@ -515,6 +573,7 @@ class MomoRunner:
         self.completed_programs += job.programs
         self.jobs_done += 1
         self.model_jobs[model] = self.model_jobs.get(model, 0) + 1
+        self._health(model, sum(valid_per_parent), sum(children_per_parent))
         version = None
         if model in self.train:
             st = self.train[model]
@@ -543,6 +602,21 @@ class MomoRunner:
             self.checkpoint()
         if model in self.train:
             self._maybe_update(model)
+
+    def _health(self, model: str, valid: int, children: int):
+        """Fail fast (v3 ran for hours on garbage Inkling samples): stop the run, never refund-and-continue."""
+        self.zero_valid[model] = self.zero_valid[model] + 1 if valid == 0 else 0
+        n = self.cfg.health_zero_valid_jobs
+        if n and self.zero_valid[model] >= n and not self.fatal:
+            self.fatal = RuntimeError(f'health: {model} had 0 valid children in {n} consecutive jobs: stopping')
+        q = self.recent_valid[model]
+        q.append((valid, children))
+        floor = self.cfg.health_min_valid.get(model)
+        if floor is not None and len(q) == q.maxlen and not self.fatal:
+            rate = sum(v for v, _ in q) / max(1, sum(c for _, c in q))
+            if rate < floor:
+                self.fatal = RuntimeError(f'health: {model} valid rate {rate:.2f} over its last {len(q)} jobs is '
+                                          f'below {floor:.2f}: stopping')
 
     # ------------------------------------------------------------------ persistence
     def checkpoint(self, path: str | None = None):
@@ -666,6 +740,7 @@ class MomoRunner:
                             stale_jobs={m: st.get('stale', 0) for m, st in self.train.items()},
                             superseded_jobs=self.superseded,
                             block_lapses=self.block_lapses,
+                            pauses=self.pauses, pause_seconds=round(self.pause_seconds, 1),
                             train_frozen=self.cfg.train_frozen, incarnation=self.incarnation)
                        if self.cfg.train_every_jobs else {}),
                     model_share={m: n / self.jobs_done for m, n in sorted(self.model_jobs.items())} if self.jobs_done else {})

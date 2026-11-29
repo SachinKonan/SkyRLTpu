@@ -387,3 +387,92 @@ def test_fair_dispatch_with_training_does_not_stall(sources, tmp_path):
     out = asyncio.run(asyncio.wait_for(r.run(), 30))
     assert out['completed_programs'] == 16 * 8 * 4 and out['updates']['gemma'] and out['updates']['qwen']
     assert r.blocked is None and not r.pool.pending
+
+
+def _record_dispatch(r, events):
+    orig = r._dispatch_one
+
+    def wrapped():
+        ok = orig()
+        if ok:
+            events.append(('dispatch', r._paused()))
+        return ok
+    r._dispatch_one = wrapped
+
+
+@pytest.mark.parametrize('waiting', [0, 1])
+def test_pause_on_update_dispatches_nothing_while_a_model_trains(sources, tmp_path, waiting):
+    """v5: from a model's K-th commit until its publish no job is dispatched for ANY model; the updating model's
+    queued jobs wait and start on the new weights; the run completes."""
+    r, events = make(sources, tmp_path, script=['gemma', 'qwen'] * 12, jobs=16, every=2, slots=1, waiting=waiting)
+    r.cfg.pause_on_update = True
+    r.cfg.pause_deadline = 30.0
+    for e in r.exp.values():
+        e.train_delay = 0.05
+    _record_dispatch(r, events)
+    out = asyncio.run(asyncio.wait_for(r.run(), 30))
+    assert out['completed_programs'] == 16 * 8 * 4 and out['failed_jobs'] == 0
+    assert out['updates']['gemma'] and out['updates']['qwen']
+    assert out['pauses'] >= 2 and out['pause_seconds'] > 0
+    assert not [e for e in events if e[0] == 'dispatch' and e[1]]
+    for i, e in enumerate(events):
+        if e[0] != 'train':
+            continue
+        m = e[1]
+        j = next(k for k in range(i, len(events)) if events[k][0] == 'publish' and events[k][1] == m)
+        between = events[i:j]
+        assert not [x for x in between if x[0] == 'dispatch'], (m, between)
+        assert not [x for x in between if x[0] == 'start' and x[1] == m], (m, between)   # held: starts on v+1
+    assert r.paused_since is None and not r.pool.pending
+
+
+def test_pause_longer_than_the_deadline_stops_the_run(sources, tmp_path):
+    r, events = make(sources, tmp_path, script=['gemma', 'qwen'] * 12, jobs=16, every=2, slots=1)
+    r.cfg.pause_on_update = True
+    r.cfg.pause_deadline = 0.2
+    r.exp['gemma'].train_delay = 5.0
+    with pytest.raises(RuntimeError, match='pause_deadline'):
+        asyncio.run(asyncio.wait_for(r.run(), 30))
+    ck = json.load(open(tmp_path / 'ck.json'))
+    assert ck['train']['gemma']['update'] == 0          # the interrupted update is replayable from its intent
+    assert ck['train']['gemma'].get('intent')
+
+
+def test_without_pause_the_v3_behaviour_is_unchanged(sources, tmp_path):
+    r, events = make(sources, tmp_path, script=['gemma', 'qwen'] * 12, jobs=16, every=2, slots=1)
+    r.exp['gemma'].train_delay = 0.05
+    out = asyncio.run(asyncio.wait_for(r.run(), 30))
+    assert out['pauses'] == 0 and out['pause_seconds'] == 0
+
+
+def _invalid(exp):
+    orig = exp.expand
+
+    async def expand(adapter, parents, children):
+        res = await orig(adapter, parents, children)
+        for pr in res:
+            for c in pr.children:
+                c.value = None
+        return res
+    exp.expand = expand
+
+
+@pytest.mark.parametrize('rule', ['zero', 'floor'])
+def test_health_check_stops_the_run_when_a_model_produces_no_valid_programs(sources, tmp_path, rule):
+    r, events = make(sources, tmp_path, script=['gemma', 'qwen'] * 12, jobs=16, every=4, slots=1)
+    if rule == 'zero':
+        r.cfg.health_zero_valid_jobs = 2
+    else:
+        r.cfg.health_min_valid = {'qwen': 0.5}
+    _invalid(r.exp['qwen'])
+    with pytest.raises(RuntimeError, match='health: qwen'):
+        asyncio.run(asyncio.wait_for(r.run(), 30))
+    assert r.model_jobs.get('qwen', 0) <= 4 + 2      # stopped soon (a few jobs in flight may still commit)
+
+
+def test_health_check_passes_healthy_models(sources, tmp_path):
+    r, events = make(sources, tmp_path, script=['gemma', 'qwen'] * 12, jobs=16, every=2, slots=1)
+    r.cfg.health_zero_valid_jobs = 2
+    r.cfg.health_min_valid = {'gemma': 0.5, 'qwen': 0.5}
+    out = asyncio.run(asyncio.wait_for(r.run(), 30))
+    assert out['jobs_done'] == 16

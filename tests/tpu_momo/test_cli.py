@@ -435,6 +435,10 @@ def test_train_spec_validates_and_v2_specs_stay_valid(block):
     assert cli.load_spec(write(s))['train']['every_jobs'] == 2
     assert cli.trainable_models(s) == ['gemma']
     assert 'train' not in cli.load_spec(write(spec, 'v2.json'))        # no train block: unchanged
+    v5 = train_spec(spec)
+    v5['train'].update(pause_on_update=True, pause_deadline_seconds=900)
+    v5.update(max_block_seconds=600, health={'zero_valid_jobs': 2, 'window_jobs': 4, 'min_valid_rate': {'gemma': 0.2}})
+    assert cli.load_spec(write(v5, 'v5.json'))['train']['pause_on_update'] is True
     bad = [
         (lambda x: x.pop('train'), 'no train block'),
         (lambda x: x['train'].update(every_jobs=0), 'train.every_jobs'),
@@ -447,6 +451,13 @@ def test_train_spec_validates_and_v2_specs_stay_valid(block):
         (lambda x: x['models']['gemma'].update(state_path='TBD'), 'not filled in'),
         (lambda x: x['adapters'].append({'name': 'gemma-s2-train', 'model': 'gemma'}), 'exactly one adapter'),
         (lambda x: x['adapters'][-1].update(tar='/x.tar'), 'unknown keys'),
+        (lambda x: x['train'].update(pause_on_update='yes'), 'train.pause_on_update'),
+        (lambda x: x['train'].update(pause_deadline_seconds=-1), 'train.pause_deadline_seconds'),
+        (lambda x: x.update(max_block_seconds=-1), 'max_block_seconds'),
+        (lambda x: x.update(health={'nope': 1}), 'unknown keys'),
+        (lambda x: x.update(health={'zero_valid_jobs': -1}), 'health.zero_valid_jobs'),
+        (lambda x: x.update(health={'min_valid_rate': {'nobody': 0.5}}), 'health.min_valid_rate'),
+        (lambda x: x.update(health={'min_valid_rate': {'gemma': 1.5}}), 'health.min_valid_rate'),
     ]
     for i, (edit, msg) in enumerate(bad):
         x = train_spec(spec)

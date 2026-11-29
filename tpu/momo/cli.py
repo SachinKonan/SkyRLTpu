@@ -100,7 +100,7 @@ from .select import Adapter, TableSelector
 logger = logging.getLogger('tpu.momo.cli')
 
 TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'selection', 'seed', 'eps', 'max_outstanding',
-            'max_waiting_per_model',
+            'max_waiting_per_model', 'max_block_seconds', 'health',
             'checkpoint_every', 'max_failures', 'job_timeout_seconds', 'failure_backoff_seconds',
             'max_identical_failures', 'grading_model', 'trees', 'models', 'adapters', 'train'}
 REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters', 'selection', 'eps'}
@@ -116,7 +116,8 @@ ADAPTER_KEYS = {'farm': {'name', 'model', 'tar', 'ingress_ready', 'ingress_url'}
                 'tinker': {'name', 'model', 'sampler_path', 'key_name'},
                 'farm_train': {'name', 'model'}}
 FARM_KINDS = ('farm', 'farm_train')          # rollouts + grading in this process (client_env, ModelSpec)
-TRAIN_KEYS = {'every_jobs', 'frozen', 'update_timeout_seconds'}
+TRAIN_KEYS = {'every_jobs', 'frozen', 'update_timeout_seconds', 'pause_on_update', 'pause_deadline_seconds'}
+HEALTH_KEYS = {'zero_valid_jobs', 'window_jobs', 'min_valid_rate'}
 PROBLEM_ENV = {'circuit': 'science_placement', 'erdos': 'erdos_min_overlap'}
 
 # TTD_ENV -> (module, class): the same map as tpu/run_ttd_ensemble.py for the problems MOMO runs.
@@ -177,6 +178,10 @@ def _check_train(spec: dict) -> None:
         _number(t['update_timeout_seconds'], 'train.update_timeout_seconds')
     if 'frozen' in t and not isinstance(t['frozen'], bool):
         raise SpecError('train.frozen must be true or false')
+    if 'pause_on_update' in t and not isinstance(t['pause_on_update'], bool):
+        raise SpecError('train.pause_on_update must be true or false')
+    if 'pause_deadline_seconds' in t:
+        _number(t['pause_deadline_seconds'], 'train.pause_deadline_seconds')
     for m in trainable:
         n = sum(1 for a in spec['adapters'] if a['model'] == m)
         if n != 1:
@@ -227,6 +232,20 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
                                             or isinstance(spec['max_waiting_per_model'], bool)
                                             or spec['max_waiting_per_model'] < 0):
         raise SpecError('max_waiting_per_model must be a non-negative integer (0 = no limit)')
+    if 'max_block_seconds' in spec:
+        _number(spec['max_block_seconds'], 'max_block_seconds', positive=False)
+    if 'health' in spec:
+        h = spec['health']
+        if not isinstance(h, dict):
+            raise SpecError('health: expected an object')
+        _check_keys(h, HEALTH_KEYS, set(), 'health')
+        for k in ('zero_valid_jobs', 'window_jobs'):
+            if k in h and (not isinstance(h[k], int) or isinstance(h[k], bool) or h[k] < 0):
+                raise SpecError(f'health.{k} must be a non-negative integer')
+        mv = h.get('min_valid_rate', {})
+        if not isinstance(mv, dict) or not all(m in spec['models'] and isinstance(v, (int, float))
+                                               and not isinstance(v, bool) and 0 <= v <= 1 for m, v in mv.items()):
+            raise SpecError('health.min_valid_rate: expected {model: rate in [0, 1]} for models of the spec')
     if isinstance(spec['eps'], bool) or not isinstance(spec['eps'], (int, float)) or not math.isfinite(spec['eps']) \
             or spec['eps'] <= 0:
         raise SpecError('eps must be > 0: the re-grade noise floor on the value scale (circuit ~1e-3, Erdos 1e-9)')
@@ -616,6 +635,12 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                     train_every_jobs=int(tr.get('every_jobs', 0)),
                     train_frozen=bool(tr.get('frozen', False)),
                     update_timeout=float(tr.get('update_timeout_seconds', 7200)),
+                    pause_on_update=bool(tr.get('pause_on_update', False)),
+                    pause_deadline=float(tr['pause_deadline_seconds']) if tr.get('pause_deadline_seconds') else None,
+                    max_block_seconds=float(spec.get('max_block_seconds', 600)),
+                    health_zero_valid_jobs=int((spec.get('health') or {}).get('zero_valid_jobs', 0)),
+                    health_window=int((spec.get('health') or {}).get('window_jobs', 4)),
+                    health_min_valid=dict((spec.get('health') or {}).get('min_valid_rate') or {}),
                     job_prefix=spec.get('block') or '', updates_path=str(out / 'updates.jsonl'))
     adapters = []
     for a in spec['adapters']:
