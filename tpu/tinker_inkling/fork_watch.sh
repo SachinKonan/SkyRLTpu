@@ -96,11 +96,12 @@ PY
     bash "$O/run_service.sh" run "$FORK" $((25 - FORK_AT)) "$N" TTD_MODEL=mini $RECIPE LEARNING_RATE=0 KL_PENALTY_COEF=0 \
         TTD_FROZEN_POLICY=1 TTD_FROZEN_SAMPLER_PATH="$SP" TINKER_KEY="$KEY"
   done <<< "$SPECS"
-  # Every ~30 min: delete live runs' checkpoints for steps < 5, keeping each run's two newest steps (prune_early.py).
+  # Every ~30 min: delete every ledgered run's checkpoints for steps < 10, keeping 'final' and each run's two newest
+  # steps (prune_below.py; user 2026-11-29 "keep all past step 10", was prune_early.py's < 5 on a fixed run list).
   LOOPS=$(( ${LOOPS:-0} + 1 ))
   if (( LOOPS % 15 == 1 )); then
-    timeout 1200 /scratch/gpfs/ZHUANGL/sk7524/tinker-inkling/venv/bin/python "$O/prune_early.py" 2>&1 \
-      | grep -E "^key|FAILED" | sed "s/^/$(date -u +%FT%TZ) prune: /"
+    timeout 1500 /scratch/gpfs/ZHUANGL/sk7524/tinker-inkling/venv/bin/python -W ignore "$O/prune_below.py" --keep-from 10 2>&1 \
+      | grep -E "^key .*: [1-9]|FAILED|freed" | sed "s/^/$(date -u +%FT%TZ) prune: /"
   fi
   # Hourly: per-key checkpoint-storage alert at $10/month of our checkpoints (storage_check.py; user 2026-11-26).
   if (( LOOPS % 30 == 2 )); then
