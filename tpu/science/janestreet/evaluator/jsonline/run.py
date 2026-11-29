@@ -64,7 +64,7 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
         if source is not None:
             child = CandidateProcess(source, python=python or __import__('sys').executable,
                                      address_space_gib=address_space_gib)
-            message = wire.recv(child.stream)
+            message = ev.recv(child, 'module import')
             if message.get('kind') == 'error':
                 raise CandidateError('invalid_output',
                                      f"{message.get('type')}: {message.get('message')}",

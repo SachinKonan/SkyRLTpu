@@ -9,6 +9,7 @@ clipped to [-5, 5] and averaged, and the weighted R^2 accumulates.
 from __future__ import annotations
 import os
 import secrets
+import select
 import socket
 import subprocess
 import sys
@@ -232,25 +233,33 @@ class Evaluator:
         t = self.handles; tools = worker.tools
         def tree(ref):
             return t.get(ref, self._TREE_KINDS).value
+        def put(value, *refs):
+            # A tree built from params is params: tree.lerp(params, initial_params, t)
+            # or tree.sub(params, tree.scale(g, lr)) is a legitimate update the prompt
+            # advertises, and the adapt return still checks structure, shapes, dtype and
+            # finiteness. Tagged 'grads', it could not be returned or passed to forward.
+            kind = 'params' if any(t.get(r, self._TREE_KINDS).kind == 'params'
+                                   for r in refs) else 'grads'
+            return t.put(kind, value)
         if name in ('add', 'sub', 'mul'):
-            return t.put('grads', getattr(tools, name)(tree(args[0]), tree(args[1])))
+            return put(getattr(tools, name)(tree(args[0]), tree(args[1])), args[0], args[1])
         if name == 'scale':
-            return t.put('grads', tools.scale(tree(args[0]), _scalar3(args[1], 'scale')))
+            return put(tools.scale(tree(args[0]), _scalar3(args[1], 'scale')), args[0])
         if name == 'lerp':
-            return t.put('grads', tools.lerp(tree(args[0]), tree(args[1]),
-                                             _scalar3(args[2], 't')))
+            return put(tools.lerp(tree(args[0]), tree(args[1]), _scalar3(args[2], 't')),
+                       args[0], args[1])
         if name in ('zeros_like', 'sign', 'square', 'sqrt'):
-            return t.put('grads', getattr(tools, name)(tree(args[0])))
+            return put(getattr(tools, name)(tree(args[0])), args[0])
         if name == 'clip_by_global_norm':
-            return t.put('grads', tools.clip_by_global_norm(
-                tree(args[0]), _scalar3(args[1], 'max', 0.)))
+            return put(tools.clip_by_global_norm(tree(args[0]), _scalar3(args[1], 'max', 0.)),
+                       args[0])
         if name == 'where':
             cond = np.asarray(args[0]).reshape(-1)
             if cond.shape != (MEMBERS,):
                 raise CandidateError('invalid_output',
                                      f'where needs a [{MEMBERS}] condition')
-            return t.put('grads', tools.where(jnp.asarray(cond.astype(bool)),
-                                              tree(args[1]), tree(args[2])))
+            return put(tools.where(jnp.asarray(cond.astype(bool)), tree(args[1]), tree(args[2])),
+                       args[1], args[2])
         if name == 'dot':
             return np.asarray(tools.dot(tree(args[0]), tree(args[1])), np.float32)
         if name == 'global_norm':
@@ -258,14 +267,27 @@ class Evaluator:
         raise CandidateError('invalid_output', f'unknown tree op {name}')
 
     # ---- serving ----------------------------------------------------------
+    def recv(self, child, where=None):
+        """The child's next message, waiting no longer than the window's remaining time.
+
+        Checking the clock only between messages is not enough: a rule that spins in
+        pure Python never sends one, and an unbounded read would hold this worker
+        (and its chip) forever. The child is killed when the run closes it."""
+        if self.wall_limit_s:
+            remaining = self.wall_limit_s - (time.monotonic() - self.started)
+            if remaining <= 0 or not select.select([child.socket], [], [], remaining)[0]:
+                raise CandidateError('timeout',
+                                     f'window exceeded {self.wall_limit_s:.0f} s',
+                                     where=where,
+                                     hint='your Python ran without returning; bound loops '
+                                          'and keep per-morning work small')
+        return wire.recv(child.stream)
+
     def serve(self, child, command, worker):
         """Issue one command and answer the child's tool calls until it replies."""
         wire.send(child.stream, command)
         while True:
-            if self.wall_limit_s and time.monotonic() - self.started > self.wall_limit_s:
-                raise CandidateError('timeout',
-                                     f'window exceeded {self.wall_limit_s:.0f} s')
-            message = wire.recv(child.stream)
+            message = self.recv(child, f'{command.get("cmd")}, {worker.arch}')
             kind = message.get('kind')
             if kind == 'tool':
                 t0 = time.perf_counter()
