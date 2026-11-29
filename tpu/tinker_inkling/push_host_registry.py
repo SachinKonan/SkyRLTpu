@@ -12,7 +12,9 @@ farms = [dict(name=f['name'], url=(f.get('internal_url') or f['url']).rstrip('/'
          for f in sorted(fs, key=lambda f: f['name']) if (f.get('internal_url') or f.get('url'))]
 if not farms:
     sys.exit(0)
-state = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.push_' + os.path.basename(dest) + '.last')
+import hashlib
+_who = hashlib.sha1(json.dumps([dest, sorted(ips)]).encode()).hexdigest()[:10]   # one state per destination + host set
+state = os.path.join(os.path.dirname(os.path.abspath(__file__)), f'.push_{os.path.basename(dest)}.{_who}.last')
 sig = json.dumps(farms, sort_keys=True)
 if os.path.exists(state) and open(state).read() == sig:
     sys.exit(0)
