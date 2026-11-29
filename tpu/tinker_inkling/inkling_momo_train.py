@@ -80,6 +80,8 @@ class Trainer:
         self.problem, self.owner_key, self.publish, self.tag = problem, owner_key, publish, tag
         overrides = dict(overrides or {})
         self.env = S.load_recipe(problem, env_txt, overrides)   # the run's recipe + launch overrides (e.g. grading)
+        _m = os.environ['TTD_ENSEMBLE_MODELS']
+        _log(f'tokenizer self-check ok: {S.check_tokenizer(_m.split("|" if "|" in _m else ":")[0])}')
         self.base_state, self.base_sampler = base_state, base_sampler
         self.store = STORE_ROOT / tag
         (self.store / 'jobs').mkdir(parents=True, exist_ok=True)

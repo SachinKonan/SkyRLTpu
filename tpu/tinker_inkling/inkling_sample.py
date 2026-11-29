@@ -64,6 +64,25 @@ def load_recipe(problem: str, env_txt: str | None = None, overrides: dict | None
 
 KEYS_DIR = os.environ.get('INKLING_TINKER_KEYS_DIR', os.path.expanduser('~/.tinker_keys'))
 
+# Tokenizer self-check (2026-11-29): a venv built from requirements.lock.txt lacks della's hand-patched tinker_cookbook
+# tokenizer_utils (Inkling-2-Mini -> its tml family), so Mini silently used the wrong tokenizer and sampled noise on the
+# eftt hosts. Every server/client start encodes a fixed sentence and refuses to run unless it matches della's encoding.
+TOKENIZER_PROBE = ('You are an expert in harmonic analysis, numerical optimization, and mathematical discovery. '
+                   'Erdős C₅ ≤ 0.38')
+TOKENIZER_SHA = {'thinkingmachines/Inkling-2-Mini': os.environ.get('INKLING_MINI_TOKENIZER_SHA', 'd4eb37665660')}
+
+
+def check_tokenizer(model: str) -> str:
+    """sha1(json(ids))[:12] of the probe sentence; SystemExit if it differs from the known-good value for `model`."""
+    import hashlib
+    from ttt_discover.tinker_utils.misc_utils import get_tokenizer
+    sha = hashlib.sha1(json.dumps(get_tokenizer(model).encode(TOKENIZER_PROBE)).encode()).hexdigest()[:12]
+    want = TOKENIZER_SHA.get(model.split(':', 1)[0])
+    if want and sha != want:
+        raise SystemExit(f'REFUSING TO RUN: {model} tokenizer encodes the probe to {sha}, expected {want} (della). '
+                         f'Is tinker_cookbook/tokenizer_utils.py the patched one?')
+    return sha
+
 
 def _resolve_key(api_key: str) -> str:
     if api_key in ('1', '2', '3', 'TAI', 'HARISH'):
