@@ -18,7 +18,7 @@ api_key may be the raw key or a key NAME ('1', '2', '3', 'TAI', 'HARISH') resolv
 """
 from __future__ import annotations
 
-import asyncio, json, os, subprocess, sys, tempfile
+import asyncio, json, os, re, subprocess, sys, tempfile
 from types import SimpleNamespace
 
 RUNS = '/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling-runs'
@@ -85,12 +85,12 @@ def check_tokenizer(model: str) -> str:
 
 
 def _resolve_key(api_key: str) -> str:
+    # Off-della hosts (MOMO shims on the TPU hosts, 2026-11-28): one file per key NAME, mode 600, never in env/logs.
+    # Any name with a key file resolves (2026-11-30: JON was added; the old fixed name list sent 'JON' as the key).
+    if re.fullmatch(r'[A-Za-z0-9_]+', api_key) and os.path.isfile(os.path.join(KEYS_DIR, api_key)):
+        with open(os.path.join(KEYS_DIR, api_key)) as fh:
+            return fh.read().strip()
     if api_key in ('1', '2', '3', 'TAI', 'HARISH'):
-        # Off-della hosts (MOMO shims on the TPU hosts, 2026-11-28): one file per key NAME, mode 600, never in env/logs.
-        f = os.path.join(KEYS_DIR, api_key)
-        if os.path.isfile(f):
-            with open(f) as fh:
-                return fh.read().strip()
         var = 'TINKER_API_KEY' if api_key == '1' else f'TINKER_API_KEY_{api_key}'
         return subprocess.run(['bash', '-ic', f'printf %s "${var}"'], capture_output=True, text=True).stdout
     return api_key
@@ -134,8 +134,10 @@ def _pick_key(sampler_path: str, requested: str) -> str:
     """Spread published adapters over all keys: the key with the fewest samples in flight (ties -> the requested key).
     Unpublished adapters stay on the requested (owner) key -- other keys get 404 for them."""
     published, keys = _rotation()
-    if sampler_path not in published or requested not in keys:
+    if sampler_path not in published or not keys:
         return requested
+    # Only keys in the rotation (2026-11-30: a throttled owner key can be left out; it used to be returned whenever it
+    # was not listed). The requested key only breaks ties.
     return min(keys, key=lambda k: (_inflight.get(k, 0), k != requested))
 
 
