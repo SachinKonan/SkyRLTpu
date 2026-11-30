@@ -1,4 +1,4 @@
-"""Prune our Tinker checkpoints below a step (user 2026-11-29: "keep all past step 10"; 2026-11-30: only finished runs, keep 1/12/25, only after GCS archive). For every run in
+"""Prune our Tinker checkpoints below a step (user 2026-11-29: "keep all past step 10"; 2026-11-30: only finished runs, keep 1/12/25 + final, any other step only after its GCS archive row; --keep-from no longer applies to finished runs). For every run in
 tinker-inkling-runs with a checkpoint ledger, delete the weights + sampler_weights saved for numbered steps < KEEP_FROM,
 but ALWAYS keep 'final' and the run's two newest numbered steps (resume safety for live runs). Only checkpoints listed
 in one of our ledgers are touched (shared keys hold other people's checkpoints; MOMO update checkpoints are not in any
@@ -38,10 +38,10 @@ for f in glob.glob(f'{R}/*/tinker_log/*/member_*/checkpoints.jsonl'):
     if not any(r.get('name') == 'final' for r in rows):
         continue                               # still training (or never finished): touch nothing
     steps = sorted({int(r['name']) for r in rows if str(r.get('name', '')).isdigit()})
-    protect = set(steps[-2:]) | KEEP_STEPS
+    protect = set(steps[-1:]) | KEEP_STEPS        # finished run: keep 1, 12, 25 (+ last numbered) and 'final'
     for r in rows:
         name = str(r.get('name', ''))
-        if not name.isdigit() or int(name) >= KEEP_FROM or int(name) in protect:
+        if not name.isdigit() or int(name) in protect:
             continue
         if r.get('state_path') not in archived:
             continue                               # not archived to GCS yet
@@ -58,7 +58,7 @@ def key_env(k):
 import tinker
 rec = open(f'{R}/deleted_checkpoints_below.jsonl', 'a')
 grand = 0
-for k in ('1', '2', '3', 'TAI', 'HARISH'):
+for k in ('1', '2', '3', 'TAI', 'HARISH', 'JON', 'TONY', 'KARTHU', 'LINRONG'):
     os.environ['TINKER_API_KEY'] = key_env(k)
     rc = tinker.ServiceClient().create_rest_client()
     todo, off = [], 0
