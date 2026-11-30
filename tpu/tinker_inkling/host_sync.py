@@ -8,7 +8,7 @@ K = '/scratch/gpfs/ZHUANGL/sk7524/tpuswarm-state/sky-home-v6e32/.sky/clients/7bf
 E = (f'ssh -i {K} -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null '
      '-o LogLevel=ERROR -o ConnectTimeout=15')
 D = '/scratch/gpfs/ZHUANGL/sk7524/rq4-local/newproblems/launch/discovery'
-LISTS = {'kakeya': f'{D}/ink-kakeya-farms.json', 'ahc': f'{D}/farms-newenvs-ahc.json', 'janestreet': f'{D}/js-farms.json'}
+LISTS = {'kakeya': f'{D}/ink-kakeya-farms.json', 'ahc': f'{D}/farms-newenvs-ahc.json', 'janestreet': f'{D}/js-farms-inkling.json'}  # 2026-11-30 train-faster: 6 jsfarms reserved for Inkling
 RUNS = '/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling-runs'
 f = f'{O}/host_runs.txt'
 if not os.path.exists(f):
