@@ -121,8 +121,8 @@ ADAPTER_KEYS = {'farm': {'name', 'model', 'tar', 'ingress_ready', 'ingress_url'}
                 'farm_train': {'name', 'model'}}
 FARM_KINDS = ('farm', 'farm_train')          # rollouts + grading in this process (client_env, ModelSpec)
 TRAIN_KEYS = {'every_jobs', 'frozen', 'update_timeout_seconds', 'pause_on_update', 'pause_deadline_seconds', 'mode',
-              'groups_per_update', 'inflight_fb'}
-V6_ONLY_KEYS = {'groups_per_update', 'inflight_fb'}
+              'groups_per_update', 'inflight_fb', 'dispatch_fallback_seconds'}
+V6_ONLY_KEYS = {'groups_per_update', 'inflight_fb', 'dispatch_fallback_seconds'}
 V6_REFUSED_KEYS = {'every_jobs', 'frozen', 'pause_on_update', 'pause_deadline_seconds'}   # legacy-mode settings
 HEALTH_KEYS = {'zero_valid_jobs', 'window_jobs', 'min_valid_rate'}
 PROBLEM_ENV = {'circuit': 'science_placement', 'erdos': 'erdos_min_overlap'}
@@ -657,6 +657,7 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                     train_every_jobs=int(tr.get('every_jobs', 0)),
                     train_mode=str(tr.get('mode', 'v3')), groups_per_update=int(tr.get('groups_per_update', 16)),
                     inflight_fb=int(tr.get('inflight_fb', 2)),
+                    dispatch_fallback_seconds=float(tr.get('dispatch_fallback_seconds', 0)),
                     train_frozen=bool(tr.get('frozen', False)),
                     update_timeout=float(tr.get('update_timeout_seconds', 7200)),
                     pause_on_update=bool(tr.get('pause_on_update', False)),

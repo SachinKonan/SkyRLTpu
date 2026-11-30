@@ -649,3 +649,23 @@ def test_v6_sigterm_during_an_update_writes_a_checkpoint_and_spawns_no_update(so
     ck = json.load(open(tmp_path / 'ck.json'))
     assert ck['jobs_done'] == r.jobs_done and ck['train_mode'] == 'v6'
     assert all(not e._feeds for e in exps.values())
+
+
+@pytest.mark.parametrize('fallback', [0.0, 0.05])
+def test_v6_dispatch_fallback_lets_free_slot_models_work_while_one_model_is_stuck(sources, tmp_path, fallback):
+    """The selector always wants qwen, whose jobs are slow (an external sampler queue). Strict v2: nothing else is
+    dispatched while qwen's queue is full. With dispatch_fallback_seconds, after that long gemma (free slots) gets jobs;
+    the strict rule is back once no queue is full."""
+    r = make(sources, tmp_path, {'gemma': Plain(0.001), 'qwen': Plain(0.4)}, jobs=6, waiting=1)
+    r.cfg.dispatch_fallback_seconds = fallback
+
+    def choose_model(writers, allowed_models=None):
+        return 'qwen' if 'qwen' in allowed_models else sorted(allowed_models)[0]
+    r.sel.choose_model = choose_model
+    out = asyncio.run(asyncio.wait_for(r.run(), 30))
+    assert out['jobs_done'] == 6
+    if fallback:
+        assert out['model_jobs'].get('gemma', 0) >= 1 and out['fallback_dispatches'].get('gemma', 0) >= 1
+        assert 'qwen' not in out['fallback_dispatches']
+    else:
+        assert out['model_jobs'] == {'qwen': 6} and out['fallback_dispatches'] == {}

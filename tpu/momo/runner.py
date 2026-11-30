@@ -199,6 +199,7 @@ class RunConfig:
     # MOMO-train mode: 'v3' (legacy: train_every_jobs, v3 publish cancel, v5 pause) or 'v6' (module docstring)
     train_mode: str = 'v3'
     groups_per_update: int = 16          # v6: G trained groups (TPU) / spread groups (Inkling) per update
+    dispatch_fallback_seconds: float = 0.0   # v6: after the strict v2 rule blocked this long, free-slot models dispatch
     inflight_fb: int = 2                 # v6 TPU: forward_backwards in flight on the trainer
 
 
@@ -272,6 +273,8 @@ class MomoRunner:
         self.blocked: str | None = None          # the selector picked this model while its queue was full
         self.blocked_since = 0.0
         self.block_lapses = 0                    # picks given to another model after max_block_seconds
+        self.v2_blocked_since: float | None = None   # v6: the strict v2 rule has blocked dispatch since (monotonic)
+        self.fallback_dispatches: dict[str, int] = {}  # v6: jobs dispatched by the fallback, per model
         self.stopping = False
         self.paused_since: float | None = None   # v5: monotonic start of the current pause
         self.unpublished_since: dict[str, float] = {}   # model -> start of its update not yet published (deadline)
@@ -344,21 +347,54 @@ class MomoRunner:
 
     def _dispatch_v2(self, k: int) -> bool:
         """v6 (= the v2 rule): the selector picks among the healthy models, whatever their free slots; _room_v2 stops
-        dispatch while any healthy model's queue is full."""
+        dispatch while any healthy model's queue is full. Fallback (dispatch_fallback_seconds > 0): once dispatch has
+        been blocked that long by a full queue (a model stuck, e.g. an external sampler queue), the selector picks
+        among the healthy models whose queue has room; the strict rule is back as soon as no queue is full."""
         healthy = self._healthy()
         if not healthy:
+            return False
+        fallback = self._fallback_active()
+        allowed = self._with_room(healthy) if fallback else healthy
+        if not allowed:
             return False
         parents = self.pool.select(k)
         if not parents:
             return False
         writers = [self.pool.writer.get(p['id'], '?') for p in parents]
-        self._enqueue(self.sel.choose(writers, allowed_models=healthy), parents, writers)
+        adapter = self.sel.choose(writers, allowed_models=allowed)
+        if fallback:
+            self.fallback_dispatches[adapter.model] = self.fallback_dispatches.get(adapter.model, 0) + 1
+            logger.info('fallback dispatch to %s (strict v2 rule blocked %.0f s by a full queue of %s)', adapter.model,
+                        time.monotonic() - self.v2_blocked_since, sorted(healthy - allowed))
+        self._enqueue(adapter, parents, writers)
         return True
 
-    def _room_v2(self) -> bool:
+    def _with_room(self, models: set[str]) -> set[str]:
         lim = self.cfg.max_waiting_per_model
+        return {m for m in models if not lim or self.queues[m].qsize() < lim}
+
+    def _strict_room(self) -> bool:
         healthy = self._healthy()
-        return not lim or all(q.qsize() < lim for m, q in self.queues.items() if m in healthy)
+        return self._with_room(healthy) == healthy
+
+    def _fallback_active(self) -> bool:
+        lim = self.cfg.dispatch_fallback_seconds
+        return bool(lim) and self.v2_blocked_since is not None and time.monotonic() - self.v2_blocked_since >= lim
+
+    def _fallback_wait(self) -> float | None:
+        """Seconds until the fallback opens (None: not blocked, fallback off, or already open)."""
+        lim = self.cfg.dispatch_fallback_seconds
+        if not lim or self.v2_blocked_since is None or self._fallback_active():
+            return None
+        return max(0.01, lim - (time.monotonic() - self.v2_blocked_since))
+
+    def _room_v2(self) -> bool:
+        if self._strict_room():
+            self.v2_blocked_since = None
+            return True
+        if self.v2_blocked_since is None:
+            self.v2_blocked_since = time.monotonic()
+        return self._fallback_active() and bool(self._with_room(self._healthy()))
 
     def _enqueue(self, adapter: Adapter, parents: list[dict], writers: list[str]):
         self.pool.reserve([p['id'] for p in parents])
@@ -367,6 +403,8 @@ class MomoRunner:
         self.charged += programs
         self._seq += 1
         job = Job(f'j{self._seq:05d}', adapter, parents, writers, programs)
+        logger.info('dispatch %s -> %s (%d parents, writers %s)', job.job_id, adapter.model, len(parents),
+                    ','.join(sorted(set(writers))))
         job.ext = self.ext_id(job.job_id)
         self.outstanding += 1
         self.inflight[job.job_id] = job
@@ -450,7 +488,7 @@ class MomoRunner:
             while self.outstanding < self.cfg.max_outstanding and self._room() and self._dispatch_one():
                 pass
             wait = self._backoff_wait()
-            for w in (self._block_wait(), pw):
+            for w in (self._block_wait(), pw, self._fallback_wait() if self.v6 else None):
                 if w is not None:
                     wait = w if wait is None else min(wait, w)
             if self.outstanding == 0:
@@ -890,7 +928,7 @@ class MomoRunner:
                     **(dict(updates={m: st['updates'] for m, st in self.train.items()},
                             stale_jobs={m: st.get('stale', 0) for m, st in self.train.items()},
                             superseded_jobs=self.superseded,
-                            block_lapses=self.block_lapses,
+                            block_lapses=self.block_lapses, fallback_dispatches=dict(self.fallback_dispatches),
                             pauses=self.pauses, pause_seconds=round(self.pause_seconds, 1),
                             train_frozen=self.cfg.train_frozen, incarnation=self.incarnation,
                             train_mode=self.cfg.train_mode,
