@@ -1,4 +1,4 @@
-"""Prune our Tinker checkpoints below a step (user 2026-11-29: "keep all past step 10"). For every run in
+"""Prune our Tinker checkpoints below a step (user 2026-11-29: "keep all past step 10"; 2026-11-30: only finished runs, keep 1/12/25, only after GCS archive). For every run in
 tinker-inkling-runs with a checkpoint ledger, delete the weights + sampler_weights saved for numbered steps < KEEP_FROM,
 but ALWAYS keep 'final' and the run's two newest numbered steps (resume safety for live runs). Only checkpoints listed
 in one of our ledgers are touched (shared keys hold other people's checkpoints; MOMO update checkpoints are not in any
@@ -8,6 +8,20 @@ import glob, json, os, subprocess, sys, time
 R = '/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling-runs'
 KEEP_FROM = int(sys.argv[sys.argv.index('--keep-from') + 1]) if '--keep-from' in sys.argv else 10
 dry = '--dry' in sys.argv
+
+# User 2026-11-30: never delete anything of a run that is still training; once it is done, keep steps 1, 12, 25 + final
+# on Tinker, and delete other steps only after their adapter is archived to GCS (ARCHIVE ledger row with ok=true).
+KEEP_STEPS = {1, 12, 25}
+ARCHIVE = f'{R}/adapter_archive.jsonl'
+archived = set()
+if os.path.exists(ARCHIVE):
+    for l in open(ARCHIVE):
+        try:
+            a = json.loads(l)
+        except json.JSONDecodeError:
+            continue
+        if a.get('ok'):
+            archived.add(a['state'])
 
 doomed = {}                                    # tinker path -> (run, step)
 for f in glob.glob(f'{R}/*/tinker_log/*/member_*/checkpoints.jsonl'):
@@ -21,12 +35,16 @@ for f in glob.glob(f'{R}/*/tinker_log/*/member_*/checkpoints.jsonl'):
             rows.append(json.loads(l))
         except json.JSONDecodeError:
             pass
+    if not any(r.get('name') == 'final' for r in rows):
+        continue                               # still training (or never finished): touch nothing
     steps = sorted({int(r['name']) for r in rows if str(r.get('name', '')).isdigit()})
-    protect = set(steps[-2:])
+    protect = set(steps[-2:]) | KEEP_STEPS
     for r in rows:
         name = str(r.get('name', ''))
         if not name.isdigit() or int(name) >= KEEP_FROM or int(name) in protect:
             continue
+        if r.get('state_path') not in archived:
+            continue                               # not archived to GCS yet
         for kind in ('state_path', 'sampler_path'):
             if r.get(kind):
                 doomed[r[kind]] = (run, int(name))
