@@ -470,6 +470,10 @@ class Trainer:
                     ok = await self._publish(sp.path)
                     row['published'] = ok
                     self._append(dict(event='published', sampler_path=sp.path, ok=ok, at=_now()))
+                    # 2026-11-30: also publish the training STATE (not a sampling target, so not added to the
+                    # rotation file) so the trainer can be moved to another key's org without a manual publish.
+                    st_ok = await self._publish(st.path, rotation=False)
+                    self._append(dict(event='published_state', state_path=st.path, ok=st_ok, at=_now()))
                 _log(f'/train update {nxt}: {c["streamed"]} streamed groups, {c["datums"]} datums '
                      f'(stale {c["stale"]}, late {c["late"]}, constant {c["constant"]}), {row["seconds"]}s -> '
                      f'{sp.path} (published={row["published"]})')
@@ -480,17 +484,19 @@ class Trainer:
                     self.late_pending = False
                 self.stream_open = True
 
-    async def _publish(self, path):
+    async def _publish(self, path, rotation=True):
         import tinker
         for attempt in range(3):
             try:
                 rc = tinker.ServiceClient(api_key=S._resolve_key(self.owner_key)).create_rest_client()
                 await rc.publish_checkpoint_from_tinker_path_async(path)
-                _add_published(path)
+                if rotation:
+                    _add_published(path)
                 return True
             except Exception as e:  # noqa: BLE001
                 if '409' in str(e) or 'already' in str(e).lower():   # already public
-                    _add_published(path)
+                    if rotation:
+                        _add_published(path)
                     return True
                 _log(f'publish attempt {attempt + 1} failed for {path}: {type(e).__name__}: {str(e)[:200]}')
                 await asyncio.sleep(10 * (attempt + 1))
