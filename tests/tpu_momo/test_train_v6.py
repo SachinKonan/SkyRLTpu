@@ -669,3 +669,67 @@ def test_v6_dispatch_fallback_lets_free_slot_models_work_while_one_model_is_stuc
         assert 'qwen' not in out['fallback_dispatches']
     else:
         assert out['model_jobs'] == {'qwen': 6} and out['fallback_dispatches'] == {}
+
+
+
+def test_v6_drain_lets_in_flight_generations_finish_before_the_publish(tmp_path, monkeypatch):
+    """drain_timeout > 0: a parent still generating at the update is NOT killed; the publish waits for it, its group
+    is search-only (old version), and a job started during the drain waits and samples the new weights."""
+    world = World()
+    monkeypatch.setattr(backends, '_rollout_parent', world.rollout)
+    exp = tpu(world, 'gemma', tmp_path)
+    finish_b1 = asyncio.Event()
+
+    async def gen_hook(sampler, parent):
+        if parent['id'] == 'b1' and sampler.version == 0:
+            await finish_b1.wait()                # still generating when the update starts
+        await asyncio.sleep(0.001)
+    world.gen_hook = gen_hook
+
+    async def main():
+        exp.setup_v6(2, 2, lambda: None, drain_timeout=30.0)
+        await start(exp, 'b1:1:j1', [{'id': 'a1', 'value': 0.5}, {'id': 'a2', 'value': 0.5}])
+        await until(lambda: exp.ready())
+        b = start(exp, 'b1:1:j2', [{'id': 'b1', 'value': 0.5}])
+        await until(lambda: any(lv.active for lv in exp._live))
+        tr = asyncio.ensure_future(exp.train([], Hooks([])))
+        await asyncio.sleep(0.3)
+        c = start(exp, 'b1:1:j3', [{'id': 'c1', 'value': 0.5}])     # dispatched during the drain
+        await asyncio.sleep(0.3)
+        assert not tr.done() and exp.version == 0                   # the publish waits for b1's generation
+        finish_b1.set()
+        info = await tr
+        res_b, res_c = await b, await c
+        await exp.aclose()
+        return info, res_b, res_c
+    info, res_b, res_c = asyncio.run(main())
+    assert world.cancelled == [] and info['killed_generations'] == 0 and info['drained_generations'] == 1
+    assert {ch.code.split(':')[2] for ch in res_b[0].children} == {'12'}   # finished on the old weights
+    assert {ch.code.split(':')[2] for ch in res_c[0].children} == {'13'}   # waited, then sampled the new ones
+    assert exp.stream_stats['stale'] + info['stale_groups'] >= 1 and info['version'] == 1   # b1: search-only
+
+
+def test_v6_drain_timeout_falls_back_to_the_kill(tmp_path, monkeypatch):
+    world = World()
+    monkeypatch.setattr(backends, '_rollout_parent', world.rollout)
+    exp = tpu(world, 'gemma', tmp_path)
+
+    async def gen_hook(sampler, parent):
+        if parent['id'] == 'b1' and sampler.version == 0:
+            await asyncio.Event().wait()          # never finishes on v0
+        await asyncio.sleep(0.001)
+    world.gen_hook = gen_hook
+
+    async def main():
+        exp.setup_v6(2, 2, lambda: None, drain_timeout=0.6)
+        await start(exp, 'b1:1:j1', [{'id': 'a1', 'value': 0.5}, {'id': 'a2', 'value': 0.5}])
+        await until(lambda: exp.ready())
+        b = start(exp, 'b1:1:j2', [{'id': 'b1', 'value': 0.5}])
+        await until(lambda: any(lv.active for lv in exp._live))
+        info = await exp.train([], Hooks([]))
+        res = await b
+        await exp.aclose()
+        return info, res
+    info, res = asyncio.run(main())
+    assert info['killed_generations'] == 1 and info['drain_seconds'] >= 0.5
+    assert {ch.code.split(':')[2] for ch in res[0].children} == {'13'}     # killed after the timeout, restarted

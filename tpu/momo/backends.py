@@ -572,9 +572,12 @@ class TrainableFarmExpander(FarmExpander):
         self._pump()                             # v6: groups queued while the client was not open
 
     # ------------------------------------------------------------------ v6: priority queue, feeder, kill + restart
-    def setup_v6(self, groups_per_update, inflight_fb, notify):
+    def setup_v6(self, groups_per_update, inflight_fb, notify, drain_timeout: float = 0.0):
         self.v6 = True
         self.groups_per_update, self.inflight_fb, self._notify = int(groups_per_update), int(inflight_fb), notify
+        # > 0: at an update, no new parent starts and the generations in flight FINISH (on v, search-only) before the
+        # publish; only those still generating after drain_timeout are killed. 0: kill them at once (restart on v+1).
+        self.drain_timeout = float(drain_timeout or 0.0)
 
     def ready(self):
         return self._error is not None or len(self._trained) >= self.groups_per_update
@@ -713,6 +716,21 @@ class TrainableFarmExpander(FarmExpander):
             return dict(skipped='no trained group', **_pre(self.stream_stats))
         await self._optim([])                    # every fb was retrieved already
         t_optim = time.monotonic()
+        drained, t_drain = 0, time.monotonic()
+        if getattr(self, 'drain_timeout', 0.0):
+            # drain: no new parent starts; generations in flight finish on v (their groups are search-only, the farm
+            # swap at the save would otherwise cancel them); two quiet checks in a row (a parent between its two
+            # sample_async phases is briefly idle) or the timeout end it
+            self._gate.clear()
+            drained = sum(1 for lv in self._live if lv.active > 0 and not lv.killed)
+            quiet = 0
+            while quiet < 2 and time.monotonic() - t_drain < self.drain_timeout:
+                quiet = quiet + 1 if not any(lv.active > 0 and not lv.killed for lv in self._live) else 0
+                await asyncio.sleep(0.5 if quiet < 2 else 0)
+            if drained:
+                logger.info('%s: drained %d in-flight generations in %.0f s before the publish', self.adapter_name,
+                            drained, time.monotonic() - t_drain)
+        t_drained = time.monotonic()
         # kill + restart: from here no parent generates on version v (the tracker kills late callers too)
         self._publishing = True
         self._gate.clear()
@@ -755,6 +773,7 @@ class TrainableFarmExpander(FarmExpander):
             optim_seconds=round(t_optim - t0, 1), kill_seconds=round(t_kill - t_optim, 1),
             save_seconds=round(t_pub - t_kill, 1), publish_seconds=round(t_pub - t0, 1),
             killed_generations=kills['n'], killed_generation_seconds=round(kills['seconds'], 1),
+            drained_generations=drained, drain_seconds=round(t_drained - t_drain, 1),
             stale_dropped=dropped, stale_groups=stats['stale'] + dropped, queue_max=stats['queue_max'],
             state_path=self.state_path, sampler_path=self.sampler_path)
 

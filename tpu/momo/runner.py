@@ -114,7 +114,7 @@ class Expander:
     streams_groups = False     # the expander collects and trains per group itself (READY = ready()); otherwise the
                                # runner collects the committed jobs (Inkling: the shim trains on their job ids)
 
-    def setup_v6(self, groups_per_update: int, inflight_fb: int, notify) -> None:
+    def setup_v6(self, groups_per_update: int, inflight_fb: int, notify, drain_timeout: float = 0.0) -> None:
         """Called once by a v6 runner. notify(): 'maybe READY now' (a streaming expander calls it when its trained-group
         count reaches groups_per_update or its stream failed)."""
 
@@ -200,6 +200,7 @@ class RunConfig:
     train_mode: str = 'v3'
     groups_per_update: int = 16          # v6: G trained groups (TPU) / spread groups (Inkling) per update
     dispatch_fallback_seconds: float = 0.0   # v6: after the strict v2 rule blocked this long, free-slot models dispatch
+    drain_timeout: float = 0.0           # v6 TPU: > 0 = drain in-flight generations before a publish (then kill leftovers)
     inflight_fb: int = 2                 # v6 TPU: forward_backwards in flight on the trainer
 
 
@@ -263,7 +264,8 @@ class MomoRunner:
                       for m in self.trainable}
         if self.v6:
             for m in self.trainable:
-                self.exp[m].setup_v6(cfg.groups_per_update, cfg.inflight_fb, lambda m=m: self._maybe_update(m))
+                self.exp[m].setup_v6(cfg.groups_per_update, cfg.inflight_fb, lambda m=m: self._maybe_update(m),
+                                     drain_timeout=cfg.drain_timeout)
         self.updating: dict[str, asyncio.Task] = {}   # model -> its running update
         self.open = {m: asyncio.Event() for m in self.trainable}   # cleared while the model updates: starts held
         for e in self.open.values():
