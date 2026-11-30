@@ -532,6 +532,8 @@ class TrainableFarmExpander(FarmExpander):
             data, _ = await self._prepare(tg)
             if not data:
                 continue
+            while self.v6 and self._inflight >= self.inflight_fb and self._error is None:
+                await asyncio.sleep(0.2)     # v6: the re-stream keeps the feeder's in-flight bound
             fut = await self._enqueue_fb(data)
             if self.v6:                  # counts toward G once retrieved, like a fed group
                 self._spawn(self._consume(fut, name[:-len('.pkl')], len(data)))
