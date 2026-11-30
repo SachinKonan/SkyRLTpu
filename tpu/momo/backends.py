@@ -554,9 +554,38 @@ class TrainableFarmExpander(FarmExpander):
             self._opened = None              # a failed open is retried by the next caller
             raise
 
+    def _model_id_file(self) -> str:
+        return os.path.join(self.settings.log_path, 'momo_trainer_model_id')
+
+    async def _unload_model(self, model_id: str) -> None:
+        """Free a training model this run created earlier on the trainer (a previous incarnation's, left loaded when
+        the runner stopped): two models of a 27B LoRA do not fit next to each other (Erdős Qwen OOM 2026-11-30)."""
+        import httpx
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as http:
+                r = await http.post(self.settings.trainer_url.rstrip('/') + '/api/v1/unload_model',
+                                    json={'model_id': model_id})
+            logger.info('%s: unload of stale trainer model %s -> %s', self.adapter_name, model_id, r.status_code)
+        except Exception as exc:  # noqa: BLE001  (best effort: a missing / already unloaded model is fine)
+            logger.warning('%s: unload of stale trainer model %s failed: %r', self.adapter_name, model_id, exc)
+
+    def _record_model_id(self) -> None:
+        mid = getattr(self.training, 'model_id', None)
+        if isinstance(mid, str) and mid:
+            os.makedirs(self.settings.log_path, exist_ok=True)
+            with open(self._model_id_file(), 'w') as f:
+                f.write(mid)
+
     async def _open(self):
         if self.training is None:            # a failed first sampler save reuses this client on the next try
+            try:
+                stale = open(self._model_id_file()).read().strip()
+            except OSError:
+                stale = ''
+            if stale:                        # this run's model from before a restart: free it first
+                await self._unload_model(stale)
             self.service, self.training = await self._open_training_client(self.state_path)
+            self._record_model_id()
         self.sampling = await self._sampler_for_current_weights()
         logger.info('%s: training client from %s (version %d), sampler saved', self.adapter_name, self.state_path,
                     self.version)

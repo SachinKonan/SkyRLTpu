@@ -733,3 +733,35 @@ def test_v6_drain_timeout_falls_back_to_the_kill(tmp_path, monkeypatch):
     info, res = asyncio.run(main())
     assert info['killed_generations'] == 1 and info['drain_seconds'] >= 0.5
     assert {ch.code.split(':')[2] for ch in res[0].children} == {'13'}     # killed after the timeout, restarted
+
+
+
+def test_v6_resume_unloads_the_previous_incarnations_trainer_model(tmp_path, monkeypatch):
+    """A restart leaves the old training model loaded on the trainer; the next open frees it before creating the new
+    one (two 27B LoRA models do not fit), and records the new model id for the next restart."""
+    world = World()
+    monkeypatch.setattr(backends, '_rollout_parent', world.rollout)
+    exp = tpu(world, 'gemma', tmp_path)
+    unloaded = []
+
+    class Training:
+        def __init__(self, mid):
+            self.model_id = mid
+    ids = iter(['m-old', 'm-new'])
+
+    async def open_client(state_path):
+        return 'service', Training(next(ids))
+
+    async def unload(mid):
+        unloaded.append(mid)
+    exp._open_training_client, exp._unload_model = open_client, unload
+
+    async def main():
+        exp.setup_v6(2, 2, lambda: None)
+        await exp._ensure_open()                       # first incarnation: nothing to unload
+        assert unloaded == [] and open(exp._model_id_file()).read() == 'm-old'
+        exp.restore_train_state(exp.train_state())     # a resume
+        await exp._ensure_open()
+        assert unloaded == ['m-old'] and open(exp._model_id_file()).read() == 'm-new'
+        await exp.aclose()
+    asyncio.run(main())

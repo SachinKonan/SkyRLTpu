@@ -895,6 +895,10 @@ class MomoRunner:
                 await asyncio.gather(*self.updating.values(), return_exceptions=True)
                 if self.fatal:
                     raise self.fatal
+            for m in self.trainable:   # v6: a training stream that failed after the last update still fails the run
+                err = getattr(self.exp[m], '_error', None) if self.v6 else None
+                if err is not None:
+                    raise RuntimeError(f'{m}: training stream failed: {err!r}') from err
             for m, n in self.slots.items():
                 if m in self.exp:
                     for _ in range(n):
