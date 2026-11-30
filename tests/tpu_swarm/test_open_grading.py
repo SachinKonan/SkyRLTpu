@@ -211,3 +211,89 @@ def test_runner_passes_open_grading_to_its_client(tmp_path, monkeypatch):
     env = local_notrain.child_environment(config, tmp_path, args, 'gcs')
     assert env['SKYRL_OPEN_GRADING'] == '1' and env['SKYRL_GRADING_REGISTRY'] == str(tmp_path / 'farms.json')
     assert env['SKYRL_OPEN_GRADING_K'] == '4' and env['SKYRL_RUN_ID'] == 'rq4-x'
+
+
+
+def _held_poll_farms(grader, state):
+    """Open farms whose per-id long-poll holds its connection until state['release'] is set."""
+    async def handler(request):
+        await asyncio.sleep(0)
+        path = request.url.path
+        if path == '/skyrl/v1/grading/capacity':
+            state['probes'] += 1
+            return httpx.Response(200, json={'ready': True, 'open': True, 'grader_sha256': grader, 'families': {
+                'routing': {'total': 64, 'running': 0, 'queued': 0}}})
+        if path == '/skyrl/v1/grading/submit':
+            return httpx.Response(202, json={'request_id': json.loads(request.content)['request_id'], 'state': 'queued'})
+        if path == '/skyrl/v1/grading/results':
+            return httpx.Response(404, json={'detail': 'Not Found'})   # one held long-poll per grade
+        if path.startswith('/skyrl/v1/grading/result/'):
+            state['inflight'] += 1
+            state['peak'] = max(state['peak'], state['inflight'])
+            try:
+                await state['release'].wait()
+            finally:
+                state['inflight'] -= 1
+            return httpx.Response(200, json={'request_id': path.rsplit('/', 1)[1], 'state': 'done', 'error': None,
+                                             'result': {'reward': 1.0, 'metrics': {}}})
+        if path.startswith('/skyrl/v1/grading/cancel/'):
+            return httpx.Response(200, json={})
+        raise AssertionError(path)
+    return handler
+
+
+async def _saturate(tmp_path, hosts, n, state, grader, held):
+    state.update(inflight=0, peak=0, probes=0, release=asyncio.Event())
+    http = httpx.AsyncClient(transport=httpx.MockTransport(_held_poll_farms(grader, state)))
+    transport = gt.GradingTransport(families={}, local_capacity=0, http=http, loop=asyncio.get_running_loop(),
+                                    open_registry=str(registry(tmp_path, hosts)), open_k=4)
+    grades = [asyncio.ensure_future(transport.grade(gt.GradingRequest(task='routing', spec={'source': f'x{i}'})))
+              for i in range(n)]
+    for _ in range(1000):                   # grades start as the directory fills (up to ~1 s apart)
+        if state['inflight'] >= held:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(1.5)                # time for any more to start if nothing capped them
+    return transport, grades
+
+
+def test_capacity_probes_do_not_wait_behind_a_farm_full_of_long_polls(tmp_path, monkeypatch):
+    """2026-11-30 circuit MOMO stall: long-polls held every request slot of the farms, the open directory's capacity
+    probes queued behind them and timed out, every open farm went unusable and grading stopped (grading_no_pool).
+    Probes (control traffic) must still answer while a farm's slots are all held."""
+    monkeypatch.setenv('SKYRL_RUN_ID', 'run-x')
+    monkeypatch.setattr(gt, 'OPEN_FARM_HTTP_CONCURRENCY', 2)
+    grader = gt.local_grader_sha256()
+    state = {}
+
+    async def run():
+        transport, grades = await _saturate(tmp_path, ['a'], 4, state, grader, held=2)
+        assert state['inflight'] == 2                 # the farm's 2 slots are held by polls, 2 grades wait behind
+        probes = state['probes']
+        await asyncio.wait_for(transport.open_directory.refresh(), 2)
+        pool = transport.open_directory.pools['a']
+        assert state['probes'] > probes and pool.supported and pool.ready and pool.eligible
+        state['release'].set()
+        results = await asyncio.wait_for(asyncio.gather(*grades), 30)
+        assert len(results) == 4 and all(r['reward'] == 1.0 for r in results)
+        await transport.close()
+    asyncio.run(run())
+
+
+def test_data_requests_share_one_process_wide_window(tmp_path, monkeypatch):
+    """Long-polls over all farms stay below the HTTP pool: the process-wide window caps them, not the per-farm gates."""
+    monkeypatch.setenv('SKYRL_RUN_ID', 'run-x')
+    monkeypatch.setattr(gt, 'OPEN_FARM_HTTP_CONCURRENCY', 8)
+    monkeypatch.setattr(gt, 'FARM_DATA_CONCURRENCY', 3)
+    grader = gt.local_grader_sha256()
+    state = {}
+
+    async def run():
+        transport, grades = await _saturate(tmp_path, ['a', 'b'], 8, state, grader, held=3)
+        assert state['inflight'] == 3
+        await asyncio.wait_for(transport.open_directory.refresh(), 2)    # control traffic is outside the window
+        state['release'].set()
+        results = await asyncio.wait_for(asyncio.gather(*grades), 30)
+        assert len(results) == 8 and state['peak'] == 3
+        await transport.close()
+    asyncio.run(run())

@@ -31,6 +31,7 @@ widens that window by one (slow start). Grades waiting for room therefore wait
 in the client instead of all resubmitting the moment the farm may be asked again.
 """
 import asyncio
+import contextlib
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -55,6 +56,13 @@ INFRA_MARKERS = ('infrastructure', 'admission timed out', 'before the candidate 
 # have ~1000 in flight, so a full connection pool must queue a request rather
 # than fail it as infrastructure (httpx's default 5 s pool timeout did).
 FARM_CONNECTIONS = 256
+# Data-plane requests (submit / poll / cancel) over ALL farms share one process-wide window below the pool size,
+# so long-polls can never take every connection; the rest is headroom (2026-11-30: circuit MOMO's runner held
+# ~830 farm sockets, its open-farm capacity probes and directory refreshes timed out and every open farm went
+# unusable -> grading_no_pool for an hour).
+FARM_DATA_CONCURRENCY = int(os.environ.get('SKYRL_GRADING_FARM_DATA_CONCURRENCY') or (FARM_CONNECTIONS - 32))
+# Control traffic (directory refresh, capacity probes) has its own small client: it never queues behind polls.
+CONTROL_CONNECTIONS = 16
 # Concurrent HTTP requests per leased farm. A local run reaches each farm through
 # one SSH tunnel, and circuit's thousands of in-flight grades (one long-poll each)
 # made it refuse connections (ConnectTimeout loops). Grades take minutes, so
@@ -293,11 +301,16 @@ class FarmPool(Pool):
 
     open = False
 
-    def __init__(self, farm, http, *, long_poll_seconds=20, poll_seconds=2.0, capacity=None):
+    def __init__(self, farm, http, *, long_poll_seconds=20, poll_seconds=2.0, capacity=None, control_http=None,
+                 data_gate=None):
         super().__init__(farm['farm_id'], capacity or farm.get('grading_capacity') or 16)
         self.url = farm['url'].rstrip('/')
         self.token = farm['token']
         self.http = http
+        # Capacity probes go over the control client, outside the per-farm gate and the data window.
+        self.control_http = control_http or http
+        # Process-wide data-plane window shared by every farm pool (None: per-farm gate only).
+        self.data_gate = data_gate
         self.long_poll_seconds = long_poll_seconds
         self.poll_seconds = poll_seconds
         self.eligible = bool(farm.get('eligible', True))
@@ -323,6 +336,16 @@ class FarmPool(Pool):
     def headers(self):
         return {'X-Lease-ID': self.token}
 
+    @contextlib.asynccontextmanager
+    async def slot(self):
+        """One data-plane request: this farm's gate, then the process-wide window."""
+        async with self.gate:
+            if self.data_gate is None:
+                yield
+            else:
+                async with self.data_gate:
+                    yield
+
     def predicted_wait(self, task=None, penalty=None):
         return super().predicted_wait(task, self.rtt_penalty if penalty is None else penalty)
 
@@ -338,9 +361,9 @@ class FarmPool(Pool):
     async def probe_capacity(self):
         """Learn per-family slot totals and readiness from the farm itself."""
         try:
-            async with self.gate:
-                response = await self.http.get(self.url + '/skyrl/v1/grading/capacity', headers=self.headers,
-                                               timeout=wait_for_connection(10))
+            # Not through the gate: a farm whose gate is full of long-polls must still answer its probe.
+            response = await self.control_http.get(self.url + '/skyrl/v1/grading/capacity', headers=self.headers,
+                                                   timeout=wait_for_connection(10))
             response.raise_for_status()
             capacity = response.json()
         except Exception:
@@ -359,7 +382,7 @@ class FarmPool(Pool):
         while self.poll_waiters:
             batch, self.poll_waiters = self.poll_waiters, {}
             try:
-                async with self.gate:
+                async with self.slot():
                     response = await self.http.post(self.url + '/skyrl/v1/grading/results',
                                                     json=dict(ids=list(batch), wait=self.long_poll_seconds),
                                                     headers=self.headers,
@@ -392,7 +415,7 @@ class FarmPool(Pool):
                 return await future
             except _BatchUnsupported:
                 pass
-        async with self.gate:
+        async with self.slot():
             response = await self.http.get(f'{self.url}/skyrl/v1/grading/result/{wire_id}',
                                            params={'wait': self.long_poll_seconds}, headers=self.headers,
                                            timeout=wait_for_connection(self.long_poll_seconds + 30))
@@ -421,7 +444,7 @@ class FarmPool(Pool):
 
         async def submit():
             try:
-                async with self.gate:
+                async with self.slot():
                     response = await self.http.post(self.url + '/skyrl/v1/grading/submit', json=body,
                                                     headers=self.headers, timeout=wait_for_connection(30))
             except httpx.TransportError as exc:
@@ -461,7 +484,7 @@ class FarmPool(Pool):
     async def cancel(self, request_id):
         request_id = self.wire_ids.pop(request_id, request_id)
         try:
-            async with self.gate:
+            async with self.slot():
                 await self.http.post(f'{self.url}/skyrl/v1/grading/cancel/{request_id}', headers=self.headers,
                                      timeout=wait_for_connection(10))
         except Exception:
@@ -472,9 +495,11 @@ class OpenFarmPool(FarmPool):
     """A farm of any model graded on without a lease (open grading)."""
     open = True
 
-    def __init__(self, farm, http, *, run, token, grader, long_poll_seconds=20, poll_seconds=2.0):
+    def __init__(self, farm, http, *, run, token, grader, long_poll_seconds=20, poll_seconds=2.0, control_http=None,
+                 data_gate=None):
         super().__init__(dict(farm_id=farm['name'], url=farm['url'], token=token, eligible=True), http,
-                         long_poll_seconds=long_poll_seconds, poll_seconds=poll_seconds)
+                         long_poll_seconds=long_poll_seconds, poll_seconds=poll_seconds, control_http=control_http,
+                         data_gate=data_gate)
         self.run_id = run
         self.grader_sha256 = grader
         self.gate = asyncio.Semaphore(OPEN_FARM_HTTP_CONCURRENCY)
@@ -516,9 +541,11 @@ class OpenFarmDirectory:
     """Up to K open farms from the farm registry, re-ranked by advertised load on every refresh."""
 
     def __init__(self, registry, http, *, k=4, exclude=lambda: set(), refresh_seconds=10, long_poll_seconds=20,
-                 poll_seconds=2.0, report=None):
+                 poll_seconds=2.0, report=None, control_http=None, data_gate=None):
         self.registry = registry
         self.http = http
+        self.control_http = control_http
+        self.data_gate = data_gate
         self.k = max(1, int(k))
         self.exclude = exclude
         self.refresh_seconds = refresh_seconds
@@ -570,7 +597,8 @@ class OpenFarmDirectory:
         for name, farm in listed.items():
             if name not in self.pools:
                 self.pools[name] = OpenFarmPool(farm, self.http, run=self.run_id, token=self.token, grader=self.grader,
-                                                long_poll_seconds=self.long_poll_seconds, poll_seconds=self.poll_seconds)
+                                                long_poll_seconds=self.long_poll_seconds, poll_seconds=self.poll_seconds,
+                                                control_http=self.control_http, data_gate=self.data_gate)
                 self.pools[name].directory_healthy = (
                     lambda name=name: bool(self.listable(self.entries.get(name) or {})))
         live = [p for p in self.pools.values() if not p.retired]
@@ -595,9 +623,12 @@ class OpenFarmDirectory:
 class FarmDirectory:
     """Tracks the trainer ingress's eligible farm leases as pools."""
 
-    def __init__(self, url, http, *, refresh_seconds=10, long_poll_seconds=20, poll_seconds=2.0, report=None):
+    def __init__(self, url, http, *, refresh_seconds=10, long_poll_seconds=20, poll_seconds=2.0, report=None,
+                 control_http=None, data_gate=None):
         self.url = url.rstrip('/') if url else None
         self.http = http
+        self.control_http = control_http or http
+        self.data_gate = data_gate
         self.refresh_seconds = refresh_seconds
         self.long_poll_seconds = long_poll_seconds
         self.poll_seconds = poll_seconds
@@ -614,7 +645,7 @@ class FarmDirectory:
         # once (1024 bootstrap waiters kept the ingress from ever answering).
         self.last_refresh = time.monotonic()
         try:
-            response = await self.http.get(self.url + '/skyrl/v1/grading/farms', timeout=wait_for_connection(10))
+            response = await self.control_http.get(self.url + '/skyrl/v1/grading/farms', timeout=wait_for_connection(10))
             response.raise_for_status()
             farms = response.json().get('farms', [])
         except Exception as exc:
@@ -631,7 +662,8 @@ class FarmDirectory:
                     pool.eligible = False
                     pool.retired = True
                 pool = self.pools[farm_id] = FarmPool(farm, self.http, long_poll_seconds=self.long_poll_seconds,
-                                                      poll_seconds=self.poll_seconds)
+                                                      poll_seconds=self.poll_seconds, control_http=self.control_http,
+                                                      data_gate=self.data_gate)
                 pool.directory_healthy = lambda pool=pool: bool(pool.eligible and not pool.retired)
                 await pool.probe_capacity()
                 added.append(farm_id)
@@ -742,7 +774,7 @@ class GradingTransport:
 
     def __init__(self, *, families, local_capacity, farm_url=None, root=None, local_systemd=True, max_infra_retries=None,
                  events=None, refresh_seconds=10, long_poll_seconds=20, poll_seconds=2.0, http=None, loop=None,
-                 open_registry=None, open_k=4, journal=None, retry_jitter_s=None):
+                 open_registry=None, open_k=4, journal=None, retry_jitter_s=None, control_http=None):
         self.families = families
         self.max_infra_retries = CONFIG.max_infra_retries if max_infra_retries is None else max_infra_retries
         self.retry_jitter_s = CONFIG.retry_jitter_s if retry_jitter_s is None else retry_jitter_s
@@ -766,6 +798,9 @@ class GradingTransport:
             self.thread = threading.Thread(target=self.loop.run_forever, name='grading-transport', daemon=True)
             self.thread.start()
         self.http = http
+        self.control_http = control_http
+        self._own_control = False
+        self.data_gate = None
         self.directory = None
         self.farm_url = farm_url
         self.refresh_seconds = refresh_seconds
@@ -818,9 +853,15 @@ class GradingTransport:
         if self.http is None:
             self.http = httpx.AsyncClient(limits=httpx.Limits(max_connections=FARM_CONNECTIONS,
                                                               max_keepalive_connections=FARM_CONNECTIONS))
+            if self.control_http is None:
+                self.control_http = httpx.AsyncClient(limits=httpx.Limits(max_connections=CONTROL_CONNECTIONS,
+                                                                          max_keepalive_connections=CONTROL_CONNECTIONS))
+                self._own_control = True
+        # Created on the transport loop: every farm pool's data-plane requests share it.
+        self.data_gate = asyncio.Semaphore(FARM_DATA_CONCURRENCY)
         self.directory = FarmDirectory(self.farm_url, self.http, refresh_seconds=self.refresh_seconds,
                                        long_poll_seconds=self.long_poll_seconds, poll_seconds=self.poll_seconds,
-                                       report=self.report)
+                                       report=self.report, control_http=self.control_http, data_gate=self.data_gate)
         if self.farm_url:
             await self.directory.refresh()
             self.directory.task = asyncio.create_task(self.directory.loop())
@@ -829,7 +870,8 @@ class GradingTransport:
             self.open_directory = OpenFarmDirectory(self.open_registry, self.http, k=self.open_k, exclude=leased,
                                                     refresh_seconds=self.refresh_seconds,
                                                     long_poll_seconds=self.long_poll_seconds,
-                                                    poll_seconds=self.poll_seconds, report=self.report)
+                                                    poll_seconds=self.poll_seconds, report=self.report,
+                                                    control_http=self.control_http, data_gate=self.data_gate)
             await self.open_directory.refresh()
             self.open_directory.task = asyncio.create_task(self.open_directory.loop())
 
@@ -1031,3 +1073,5 @@ class GradingTransport:
                 await asyncio.gather(directory.task, return_exceptions=True)
         if self.http is not None:
             await self.http.aclose()
+        if self._own_control and self.control_http is not None:
+            await self.control_http.aclose()
