@@ -258,6 +258,18 @@ def serve(problem: str, port: int, env_txt: str | None = None, overrides: dict |
                 self.send_response(500)
             self.send_header('Content-Type', 'application/json'); self.end_headers(); self.wfile.write(out)
 
+        def do_GET(self):
+            # Liveness for tunnel watchers (2026-11-30): GET /health or /status -> rotation keys + samples in flight.
+            if self.path.split('?')[0] in ('/health', '/status'):
+                _, keys = _rotation()
+                out, code = {'ok': True, 'problem': problem, 'port': port, 'keys': keys,
+                             'inflight': dict(_inflight)}, 200
+            else:
+                out, code = {'error': 'unknown path'}, 404
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json'); self.end_headers()
+            self.wfile.write(json.dumps(out).encode())
+
         def log_message(self, *a):
             pass
     ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()
