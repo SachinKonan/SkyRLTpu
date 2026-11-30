@@ -22,7 +22,17 @@ import asyncio, json, os, re, subprocess, sys, tempfile
 from types import SimpleNamespace
 
 RUNS = '/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling-runs'
-RECIPE_RUN = {'erdos': 'mn9-s1', 'circuit': 'mc-s1'}
+RECIPE_RUN = {'erdos': 'mn9-s1', 'circuit': 'mc-s1',
+              # new problems (2026-11-30, MOMO-train prep): the phase-1 Inkling runs' env.txt carries TTD_ENV, the
+              # grading family/registry and the pinned newenvs code tree; the recipe is identical across seeds.
+              'kakeya': 'phase1-kakeya-inkling-s5', 'ahc': 'phase1-ahc024-inkling-s5'}
+# TTD_ENV -> env class, the same map as tpu/run_ttd_ensemble.py (the runs' own client)
+ENV_CLASSES = {'erdos_min_overlap': ('env', 'ErdosMinOverlapEnv'),
+               'science_placement': ('tpu.science.training_env', 'PlacementTrainingEnv'),
+               'science_ahc': ('tpu.science.training_env', 'AHCTrainingEnv'),
+               'kakeya_thin_triangles': ('tpu.science.kakeya_env', 'KakeyaEnv')}
+PROBLEM_ENV = {'erdos': 'erdos_min_overlap', 'circuit': 'science_placement', 'kakeya': 'kakeya_thin_triangles',
+               'ahc': 'science_ahc'}
 # per-run keys in env.txt that must not leak into a sampler process
 RUN_ONLY = ('SKYRL_RUN_ID', 'TTD_RUN_DIR', 'EXPERIMENT_NAME', 'SKYRL_GRADING_JOURNAL', 'SKYRL_GRADING_EVENTS', 'TTD_M0_LORA_SEED',
             'TTD_INIT_STATE_SEED', 'NUM_EPOCHS', 'LEARNING_RATE', 'KL_PENALTY_COEF', 'CODE_SKYRL', 'CODE_DISCOVER',
@@ -109,11 +119,15 @@ class _Capture:
 
 
 def _env_class():
-    if _problem == 'erdos':
-        from env import ErdosMinOverlapEnv
-        return ErdosMinOverlapEnv
-    from tpu.science.training_env import PlacementTrainingEnv
-    return PlacementTrainingEnv
+    """The problem's env class. erdos/circuit keep their fixed classes; kakeya/ahc follow the recipe's TTD_ENV (must
+    match the problem, so a wrong env.txt fails loudly instead of grading the wrong task)."""
+    import importlib
+    want = PROBLEM_ENV.get(_problem)
+    have = os.environ.get('TTD_ENV') or want
+    if _problem in ('kakeya', 'ahc') and have != want:
+        raise RuntimeError(f'recipe TTD_ENV={have!r} does not match problem {_problem!r} (expected {want!r})')
+    mod, cls = ENV_CLASSES[want if _problem in ('erdos', 'circuit') else have]
+    return getattr(importlib.import_module(mod), cls)
 
 
 PUBLISHED_FILE = os.environ.get('INKLING_PUBLISHED_ADAPTERS',
@@ -152,7 +166,7 @@ async def _sampling_client(sampler_path: str, api_key: str):
 
 async def inkling_sample(parent_states: list[dict], sampler_path: str, api_key: str, n: int) -> list[list[tuple]]:
     if _problem is None:
-        raise RuntimeError('call load_recipe("erdos" | "circuit") first')
+        raise RuntimeError('call load_recipe("erdos" | "circuit" | "kakeya" | "ahc") first')
     from ttt_discover.tinker_utils.misc_utils import get_tokenizer
     from ttt_discover.tinker_utils.renderers import get_renderer
     from ttt_discover.tinker_utils.completers import InklingTwoPhaseTokenCompleter
