@@ -6,7 +6,7 @@ deps there); see DESIGN.md "Launch layout" for the Ray session a circuit block m
 Block spec (JSON; unknown keys are rejected):
 {
   "block": "circuit-b1",                       # name, used in logs
-  "problem": "circuit" | "erdos",
+  "problem": "circuit" | "erdos" | "ahc",
   "out_dir": "/path/out",                      # checkpoint.json, jobs.jsonl, pool_final.json, summary.json
   "budget": {"jobs": 78, "parents_per_job": 8, "children": 32},   # programs = jobs x parents x children
   "pending_cap": 1,                            # max jobs in flight per state
@@ -125,7 +125,7 @@ TRAIN_KEYS = {'every_jobs', 'frozen', 'update_timeout_seconds', 'pause_on_update
 V6_ONLY_KEYS = {'groups_per_update', 'inflight_fb', 'dispatch_fallback_seconds', 'drain_timeout_seconds'}
 V6_REFUSED_KEYS = {'every_jobs', 'frozen', 'pause_on_update', 'pause_deadline_seconds'}   # legacy-mode settings
 HEALTH_KEYS = {'zero_valid_jobs', 'window_jobs', 'min_valid_rate'}
-PROBLEM_ENV = {'circuit': 'science_placement', 'erdos': 'erdos_min_overlap'}
+PROBLEM_ENV = {'circuit': 'science_placement', 'erdos': 'erdos_min_overlap', 'ahc': 'science_ahc'}
 
 # TTD_ENV -> (module, class): the same map as tpu/run_ttd_ensemble.py for the problems MOMO runs.
 ENV_CLASSES = {
@@ -133,6 +133,7 @@ ENV_CLASSES = {
     'ac_inequalities': ('examples.ac_inequalities.env', 'AutoCorrInequalityEnv'),
     'science_placement': ('tpu.science.training_env', 'PlacementTrainingEnv'),
     'science_routing': ('tpu.science.training_env', 'RoutingTrainingEnv'),
+    'science_ahc': ('tpu.science.training_env', 'AHCTrainingEnv'),
 }
 
 

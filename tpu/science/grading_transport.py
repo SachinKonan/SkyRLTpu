@@ -44,6 +44,7 @@ import uuid
 import httpx
 
 from tpu.swarm.ray_train.request_protocol import Config, Contract, Lost, Refused, State, Ticket, drive
+from tpu.science.core_pool import RAY_CPUS_PER_CORE  # physical-core grades book both threads
 
 INFRA_MARKERS = ('infrastructure', 'admission timed out', 'before the candidate started', 'without a result file',
                  'WorkerCrashedError', 'RayActorError', 'NodeDiedError', 'OwnerDiedError', 'ObjectLostError',
@@ -88,7 +89,7 @@ class _BatchUnsupported(Exception):
 # Every protocol threshold (poll misses, queue limit, retry cap, jitter, registry staleness): one config.
 CONFIG = Config.from_env()
 # Each family's own wall-clock cap for one grade: routing outer envelope, placement case envelope.
-DEFAULT_TIME_CAPS = {'routing': 2100, 'placement': 510, 'math': 600}
+DEFAULT_TIME_CAPS = {'routing': 2100, 'placement': 510, 'math': 600, 'ahc': 240, 'kakeya': 390}
 
 
 def time_cap(request):
@@ -96,6 +97,9 @@ def time_cap(request):
         return float(request.time_cap_s)
     if request.task == 'math' and request.spec.get('eval_timeout_seconds'):
         return float(request.spec['eval_timeout_seconds'])
+    if request.task == 'kakeya' and request.spec.get('eval_timeout_seconds'):
+        # The candidate budget plus the trusted verification after it (kakeya_grade.unit_seconds).
+        return float(request.spec['eval_timeout_seconds'] + request.spec.get('verify_timeout_seconds', 60) + 15)
     return float(DEFAULT_TIME_CAPS.get(request.task, 600))
 
 
@@ -213,6 +217,21 @@ class LocalRayPool(Pool):
             return grade_math.options(num_cpus=family['cpus'], memory=family['memory_gib'] * 1024 ** 3,
                                      resources={'grading_math': 1}, scheduling_strategy='SPREAD'
                                      ).remote(spec, self.families, self.root)
+        if request.task == 'ahc':
+            from tpu.science.ahc_ray import grade_ahc
+            from tpu.science.ahc_resources import ray_options
+            spec = request.spec
+            return grade_ahc.options(**ray_options(spec['resource_contract']), scheduling_strategy='SPREAD').remote(
+                spec['source'], self.root, resource_contract=spec['resource_contract'],
+                suite=spec.get('suite', 'search'), replica=spec.get('replica'),
+                admission_timeout_s=request.admission_timeout_s)
+        if request.task == 'kakeya':
+            from tpu.science.kakeya_grade import grade_kakeya
+            family = self.families['kakeya']
+            spec = dict(request.spec, systemd=self.systemd, admission_timeout_s=request.admission_timeout_s)
+            return grade_kakeya.options(num_cpus=family['cpus'] * RAY_CPUS_PER_CORE, memory=family['memory_gib'] * 1024 ** 3,
+                                        resources={'grading_kakeya': 1}, scheduling_strategy='SPREAD'
+                                        ).remote(spec, self.families, self.root)
         if request.task == 'routing':
             from tpu.science.ray_cpu import grade
             spec = request.spec

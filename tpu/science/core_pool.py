@@ -174,6 +174,66 @@ def _held(root, document):
     return False
 
 
+CPU_ROOT = '/sys/devices/system/cpu'
+# Ray CPUs booked per physical core of a physical-admission grade: the grading pool publishes its hyperthreads as
+# Ray CPUs and such a grade holds both threads of each core (v5p and v6e have 2). Without SMT this over-books, which
+# only lowers concurrency.
+RAY_CPUS_PER_CORE = 2
+_SIBLINGS = {}
+
+
+def thread_siblings(cpus, cpu_root=None):
+    """{cpu: frozenset of its hyperthread siblings (itself included)}; {cpu} when the topology is absent."""
+    cpu_root = cpu_root or CPU_ROOT
+    result = {}
+    for cpu in cpus:
+        key = (cpu_root, cpu)
+        if key not in _SIBLINGS:
+            try:
+                text = (Path(cpu_root) / f'cpu{cpu}' / 'topology' / 'thread_siblings_list').read_text()
+                _SIBLINGS[key] = frozenset(_parse_cpus(text)) | {cpu}
+            except OSError:
+                _SIBLINGS[key] = frozenset({cpu})
+        result[cpu] = _SIBLINGS[key]
+    return result
+
+
+def physical_cores(grading, cpu_root=None):
+    """[(run_cpu, siblings)] of the pool's whole physical cores: every hyperthread of the core is a grading CPU, so
+    no service thread shares it. run_cpu is the core's lowest thread (the one a grade is pinned to)."""
+    grading = set(grading)
+    cores, seen = [], set()
+    for cpu, siblings in sorted(thread_siblings(sorted(grading), cpu_root).items()):
+        if cpu in seen:
+            continue
+        seen |= siblings
+        if siblings <= grading:
+            cores.append((min(siblings), siblings))
+    return cores
+
+
+def threads_per_core(cpus=None, cpu_root=None):
+    """Hyperthreads per physical core over ``cpus`` (this process's affinity by default): 2 on v5p/v6e, 1 without SMT."""
+    cpus = sorted(os.sched_getaffinity(0) if cpus is None else cpus)
+    return max((len(s) for s in thread_siblings(cpus, cpu_root).values()), default=1)
+
+
+def physical_cores_per_node(document=None, cpu_root=None, root=None):
+    """{NUMA node: whole physical pool cores on it}: the largest box a single-node grade can get."""
+    document = document or read(root)
+    nodes = {int(c): n for c, n in document['nodes'].items()}
+    counts = {}
+    for run_cpu, _ in physical_cores(document['grading'], cpu_root):
+        counts[nodes[run_cpu]] = counts.get(nodes[run_cpu], 0) + 1
+    return counts
+
+
+def physical_capacity(document=None, cpu_root=None, root=None):
+    """How many one-physical-core grades (sibling idle) this host's pool holds at once."""
+    document = document or read(root)
+    return len(physical_cores(document['grading'], cpu_root))
+
+
 def _choose(free, count, nodes):
     """Prefer one NUMA node (the fullest one that fits); else span nodes."""
     by_node = {}
@@ -190,10 +250,18 @@ def _choose(free, count, nodes):
     return None
 
 
-def try_acquire(cpus, memory_gib, *, root=None):
-    """One attempt: ([cores], ExitStack holding them) or None if busy."""
+def try_acquire(cpus, memory_gib, *, root=None, physical=False, cpu_root=None, single_node=False):
+    """One attempt: ([cores], ExitStack holding them) or None if busy.
+
+    ``physical``: ``cpus`` whole physical cores with their hyperthread siblings left idle. Every thread of each
+    chosen core is locked (so no other grade can run on a sibling), and the returned CPUs are one thread per core,
+    the ones the grade is pinned to. Only cores wholly inside the pool count, so a core shared with a service CPU
+    is never used; the cores come from one NUMA node when possible (``single_node``: always, and a box larger than
+    every node's whole cores is a ValueError rather than a wait). Without SMT this equals the default."""
     root = lock_root(root)
     document = read(root)
+    if physical:
+        return _try_acquire_physical(document, cpus, memory_gib, root, cpu_root, single_node)
     if type(cpus) is not int or not 1 <= cpus <= len(document['grading']):
         raise ValueError(f'a grade cannot hold {cpus} of {len(document["grading"])} pool CPUs')
     if type(memory_gib) is not int or not 1 <= memory_gib <= document['memory_gib']:
@@ -212,6 +280,9 @@ def try_acquire(cpus, memory_gib, *, root=None):
                 chosen = _choose(list(probes), cpus, nodes)
                 if chosen is None:
                     return None
+                # Host load at the moment of admission (logged with the grade, to check later what it ran beside).
+                stack.admission = dict(mode='threads', pool_cpus=len(document['grading']),
+                                       busy_cpus=len(document['grading']) - len(probes), granted=len(chosen))
                 for cpu in chosen:
                     stack.enter_context(probes.pop(cpu))
             finally:
@@ -235,11 +306,72 @@ def try_acquire(cpus, memory_gib, *, root=None):
         raise
 
 
-def acquire(cpus, memory_gib, *, deadline_seconds=1100, root=None):
+def _hold_memory(stack, root, document, memory_gib):
+    held = 0
+    for token in range(document['memory_gib']):
+        if held == memory_gib:
+            break
+        try:
+            stack.enter_context(_lock(root / f'{VERSION}-gib-{token}.lock', fcntl.LOCK_EX))
+            held += 1
+        except BlockingIOError:
+            continue
+    return held == memory_gib
+
+
+def _try_acquire_physical(document, cpus, memory_gib, root, cpu_root, single_node=False):
+    cores = physical_cores(document['grading'], cpu_root)
+    if type(cpus) is not int or not 1 <= cpus <= len(cores):
+        raise ValueError(f'a grade cannot hold {cpus} of {len(cores)} whole physical pool cores')
+    if single_node and cpus > max(physical_cores_per_node(document, cpu_root).values()):
+        raise ValueError(f'a single-NUMA-node grade cannot hold {cpus} whole cores: the nodes have '
+                         f'{sorted(physical_cores_per_node(document, cpu_root).values())}')
+    if type(memory_gib) is not int or not 1 <= memory_gib <= document['memory_gib']:
+        raise ValueError(f'a grade cannot hold {memory_gib} of {document["memory_gib"]} GiB')
+    nodes = {int(c): n for c, n in document['nodes'].items()}
+    stack = ExitStack()
+    try:
+        with _blocking(root / (VERSION + '.lock')):
+            free = {}
+            try:
+                for run_cpu, siblings in cores:
+                    handles = []
+                    try:
+                        for cpu in sorted(siblings):
+                            handles.append(_lock(root / f'{VERSION}-cpu-{cpu}.lock', fcntl.LOCK_EX))
+                    except BlockingIOError:
+                        for handle in handles:
+                            handle.close()
+                        continue
+                    free[run_cpu] = handles
+                chosen = _choose(list(free), cpus, nodes)
+                if chosen is None or (single_node and len({nodes[c] for c in chosen}) > 1):
+                    return None
+                # Host load at the moment of admission: whole cores held by other grades (any family), out of the
+                # pool's whole cores, before this grade's own.
+                stack.admission = dict(mode='physical', pool_cores=len(cores), busy_cores=len(cores) - len(free),
+                                       granted=len(chosen))
+                for run_cpu in chosen:
+                    for handle in free.pop(run_cpu):
+                        stack.enter_context(handle)
+            finally:
+                for handles in free.values():
+                    for handle in handles:
+                        handle.close()
+            if not _hold_memory(stack, root, document, memory_gib):
+                stack.close()
+                return None
+        return chosen, stack
+    except BaseException:
+        stack.close()
+        raise
+
+
+def acquire(cpus, memory_gib, *, deadline_seconds=1100, root=None, physical=False, cpu_root=None, single_node=False):
     """Block until ``cpus`` cores and ``memory_gib`` GiB are free; raise TimeoutError."""
     deadline = time.monotonic() + deadline_seconds
     while True:
-        held = try_acquire(cpus, memory_gib, root=root)
+        held = try_acquire(cpus, memory_gib, root=root, physical=physical, cpu_root=cpu_root, single_node=single_node)
         if held is not None:
             return held
         if time.monotonic() >= deadline:

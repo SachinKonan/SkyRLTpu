@@ -191,6 +191,13 @@ def circuit_v2(environment=None):
 
 
 def candidate_prompt(task, code='', feedback='', *, repair=False, value=None):
+    if task == 'ahc':
+        from types import SimpleNamespace
+        from .feedback import ahc_prompt, ahc_seed
+        if not code:
+            code, value, feedback = ahc_seed(os.environ.get('SCIENCE_AHC_SEED', 'rowcol'))
+            return ahc_prompt(SimpleNamespace(code=code, value=value, parent_values=[], observation=feedback))
+        return ahc_prompt(SimpleNamespace(code=code, value=None, parent_values=[], observation=feedback), repair=repair)
     from .feedback import feedback_limit
     prompt = task_prompt(task, include_starter=not bool(code))
     if code:
@@ -237,12 +244,22 @@ def transport_requests(task, source, timeout):
             requests.append(GradingRequest(task='placement', spec=dict(
                 source=source, case=case, resource_contract=resources, slots_per_host=slots,
                 helper=os.environ.get('SCIENCE_PLACEMENT_HELPER', 'none')), admission_timeout_s=int(timeout)))
+    elif task == 'ahc':
+        resources = ahc_contract_from_env()
+        requests.append(GradingRequest(task='ahc', spec=dict(source=source, resource_contract=resources,
+                                                             suite='search', replica=None),
+                                       admission_timeout_s=int(timeout - resources['outer_seconds'] - 30)))
     else:
         raise ValueError('unsupported science task')
     if os.environ.get('SKYRL_GRADING_JOURNAL'):
         # Stable ids, so a restarted client finds its in-flight and finished grades in the journal.
         from .grading_transport import stable_request_id
         digest = hashlib.sha256(source.encode()).hexdigest()
+        if task == 'ahc':
+            # The id is the grade's cache key: a new contract, toolchain or suite never reuses an old grade.
+            import json
+            digest = hashlib.sha256(json.dumps(requests[0].spec['resource_contract'], sort_keys=True).encode()
+                                    + b'\0' + source.encode()).hexdigest()
         for request in requests:
             request.request_id = stable_request_id(os.environ.get('SKYRL_RUN_ID', ''), request.task,
                                                    request.spec.get('case', ''), digest)
@@ -256,7 +273,7 @@ async def evaluate_via_transport(task, source, timeout):
     futures = [transport.submit(request) for request in transport_requests(task, source, timeout)]
     try:
         results = await asyncio.wait_for(asyncio.gather(*(asyncio.wrap_future(f) for f in futures)), timeout=timeout)
-        if task == 'routing':
+        if task in ('routing', 'ahc'):
             result = results[0]
         else:
             from .challenge_contract import aggregate
@@ -282,7 +299,7 @@ async def evaluate_via_transport(task, source, timeout):
 
 
 async def evaluate(task, source, timeout):
-    if os.environ.get('SKYRL_GRADING_URL') and (task == 'routing' or (
+    if os.environ.get('SKYRL_GRADING_URL') and (task in ('routing', 'ahc') or (
             task == 'placement' and os.environ.get('SCIENCE_PLACEMENT_BACKEND', 'tpu') == 'cpu')):
         return await evaluate_via_transport(task, source, timeout)
     connect()
@@ -300,6 +317,13 @@ async def evaluate(task, source, timeout):
                 slots_per_host=int(os.environ.get('SCIENCE_ROUTING_SLOTS_PER_HOST', '2')),
                 routing_suite=os.environ.get('SCIENCE_ROUTING_SUITE','full'),
                 **({'resource_contract':resources} if resources else {})))
+        elif task == 'ahc':
+            from .ahc_ray import grade_ahc
+            from .ahc_resources import ray_options
+            resources = ahc_contract_from_env()
+            refs.append(grade_ahc.options(scheduling_strategy='SPREAD', **ray_options(resources)).remote(
+                source, root, resource_contract=resources, suite='search',
+                admission_timeout_s=int(timeout - resources['outer_seconds'] - 30)))
         elif task == 'placement' and os.environ.get('SCIENCE_PLACEMENT_BACKEND', 'tpu') == 'cpu':
             from .placement_ray import grade_cpu_case
             from .challenge_contract import suite_cases
@@ -327,7 +351,7 @@ async def evaluate(task, source, timeout):
             raise ValueError('unsupported science task')
         results = await asyncio.wait_for(asyncio.gather(
             *(asyncio.wrap_future(ref.future()) for ref in refs)), timeout=timeout)
-        if task == 'routing':
+        if task in ('routing', 'ahc'):
             result = results[0]
         else:
             from .challenge_contract import aggregate
@@ -346,7 +370,7 @@ async def evaluate(task, source, timeout):
 
 class ScienceTrainingReward(BaseRewardEvaluator):
     def __init__(self, problem_type, log_dir, eval_timeout, num_cpus_per_task, eval_backend='local'):
-        if problem_type not in ('routing', 'placement') or num_cpus_per_task != 4 or eval_backend != 'local':
+        if problem_type not in ('routing', 'placement', 'ahc') or num_cpus_per_task != 4 or eval_backend != 'local':
             raise ValueError('Science training uses four-CPU Ray tasks inside the local outer evaluator')
         self.task, self.timeout = problem_type, eval_timeout
 
@@ -399,6 +423,70 @@ class ScienceTrainingEnv(Environment):
 
 class RoutingTrainingEnv(ScienceTrainingEnv):
     pass
+
+
+def ahc_contract_from_env(environment=None):
+    """The AHC box clients request: SCIENCE_AHC_PROBLEM (ahc024), SCIENCE_AHC_SLOTS (32, the campaign width; farms'
+    AHC family is 33 CPUs / 36 GiB), SCIENCE_AHC_TLE_POLICY (cpu)."""
+    from .ahc_resources import contract
+    environment = os.environ if environment is None else environment
+    return contract(environment.get('SCIENCE_AHC_PROBLEM', 'ahc024'), slots=int(environment.get('SCIENCE_AHC_SLOTS', '32')),
+                    tle_policy=environment.get('SCIENCE_AHC_TLE_POLICY', 'cpu'))
+
+
+class AHCTrainingEnv(ScienceTrainingEnv):
+    """ALE-Bench AHC024: one C++20 program per child, graded on 150 fixed generator seeds."""
+
+    def _get_code_languages(self):
+        return ['cpp', 'c++']
+
+    @classmethod
+    def create_initial_state(cls, problem_type, **_):
+        """The seed program (SCIENCE_AHC_SEED) with its pinned search-suite grade."""
+        from .feedback import ahc_seed
+        code, value, observation = ahc_seed(os.environ.get('SCIENCE_AHC_SEED', 'rowcol'))
+        return State(timestep=-1, construction=None, code=code, value=value, observation=observation)
+
+    def get_question(self):
+        from .feedback import ahc_prompt
+        return ahc_prompt(self.initial_state)
+
+    def parse_code(self, content):
+        """C++ extraction (feedback.ahc_extract_code); ttt_discover's answer-only path matches Python fences only."""
+        from .feedback import ahc_answer_family, ahc_extract_code
+        return ahc_extract_code(content, ahc_answer_family())
+
+    async def step(self, action, step_idx):
+        """ttt_discover Environment.step with the C++ extraction of ``parse_code``; everything else unchanged."""
+        import tinker
+        from ttt_discover.rl.types import StepResult
+        from ttt_discover.tinker_utils import logtree
+        from ttt_discover.tinker_utils.dataset_builder import logger
+        message, parse_success = self.renderer.parse_response(action)
+        parsed_code = self.parse_code(message['content'])
+        correct_format = float(parse_success) and float(self.check_format(parsed_code))
+        outs = await self.check_answer(parsed_code, step_idx)
+        logtree.log_text(f"Problem: {self.get_question()[:200]}...")
+        logtree.log_text(f"Response: {message['content']}")
+        logtree.log_text(f"Format Valid: {'✓' if correct_format else '✗'}, Reward: {outs.reward:.4f}, "
+                         f"Correctness: {outs.correctness:.4f}, Raw Score: {outs.raw_score:.4f}, Msg: {outs.msg}")
+        metrics = self._build_metrics(outs, correct_format, message, parsed_code)
+        result = StepResult(reward=outs.reward, episode_done=True, next_observation=tinker.ModelInput.empty(),
+                            next_stop_condition=self.stop_condition, metrics=metrics)
+        if outs.correctness > 0:
+            try:
+                next_state = self._create_next_state(step_idx, parsed_code, outs)
+                member_tag = getattr(self.config, 'member_tag', None)
+                if member_tag is not None and getattr(next_state, 'origin', None) is None:
+                    next_state.origin = member_tag
+                self.sampler.update_states([next_state], [self.initial_state], save=False)
+            except Exception as e:
+                logger.warning(f"Failed to create next state: {e}")
+                if hasattr(self.sampler, 'record_failed_rollout'):
+                    self.sampler.record_failed_rollout(self.initial_state)
+        elif hasattr(self.sampler, 'record_failed_rollout'):
+            self.sampler.record_failed_rollout(self.initial_state)
+        return result
 
 
 class PlacementTrainingEnv(ScienceTrainingEnv):

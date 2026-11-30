@@ -146,6 +146,7 @@ class MultiRunBorrower:
         self.phase_archive = None
         self.phase_expected_n = 1
         self.closed = False
+        self.ending = 0  # end() calls in progress (reopen_phase never races one)
         self.lock = asyncio.Lock()
         self.wake = asyncio.Event()
         self.reconcile_task = None
@@ -504,15 +505,58 @@ class MultiRunBorrower:
             self.wake.set()
             return self.snapshot()
 
+    async def cancel_remote_work(self, reason):
+        """cancel_inflight_on_commit: every held farm cancels the work admitted under our lease. Returns
+        {farm url: cancelled count, or None when that farm could not be told}."""
+        members = self.held()
+        counts = await asyncio.gather(*(m.cancel_remote_work(reason) for m in members), return_exceptions=True)
+        return {m.url: (None if isinstance(c, BaseException) else c) for m, c in zip(members, counts)}
+
+    def phase_state(self):
+        """What reopen_phase needs to undo a cut-off end()."""
+        return self.phase, {url: (m.phase, m.model, m.phase_archive, m.phase_expected_n)
+                            for url, m in self.members.items()}
+
+    def reopen_phase(self, saved):
+        """Undo an end() that was cancelled part-way (cancel_inflight_on_commit: a commit drain timed out).
+
+        RunBorrower.end closes each member's remote admission (phase = None) before it waits for the member's
+        groups, so a cancelled end() leaves this phase open with closed members: every group would get None until
+        the next successful commit. Reopen the members that end() closed, for the phase that is still open; a phase
+        whose end() completed stays ended (the client's next begin reopens it). Nothing is reopened while another
+        end() is in progress (it is closing the phase anyway), and closed or yielding members stay closed."""
+        phase, members = saved
+        if phase is None or self.phase != phase or self.ending or self.closed:
+            return False
+        for url, (member_phase, model, archive, expected_n) in members.items():
+            member = self.members.get(url)
+            if (member is not None and member_phase == phase and member.phase is None and not member.closed
+                    and url not in self.yielding):
+                member.phase, member.model = member_phase, model
+                member.phase_archive, member.phase_expected_n = archive, expected_n
+                member.touch(member_phase)
+        self.wake.set()  # reconcile retries any publication end() cancelled
+        self._event('phase_reopened', phase=phase)
+        return True
+
     async def end(self, phase=None):
         if phase is not None and phase != self.phase:
             return False
-        await asyncio.gather(*(m.end(phase) for m in list(self.members.values())), return_exceptions=True)
-        async with self.lock:
-            if phase is not None and phase != self.phase:
-                return False
-            self.phase = self.model = None
-            self.phase_archive = None
+        self.ending += 1
+        try:
+            await asyncio.gather(*(m.end(phase) for m in list(self.members.values())), return_exceptions=True)
+            async with self.lock:
+                if phase is not None and phase != self.phase:
+                    return False
+                ended, self.phase, self.model = self.phase, None, None
+                self.phase_archive = None
+                # A member reopened meanwhile (reopen_phase) must not keep the ended phase: the next begin would
+                # find it 'another sampling phase'.
+                for member in self.members.values():
+                    if ended is not None and member.phase == ended:
+                        member.phase = member.model = member.phase_archive = None
+        finally:
+            self.ending -= 1
         await asyncio.gather(*(m.release_idle('sampling phase ended') for m in list(self.members.values())),
                              return_exceptions=True)
         if self.journal is not None and self.reclaim_task is None:

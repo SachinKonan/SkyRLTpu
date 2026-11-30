@@ -346,7 +346,14 @@ def test_extracted_two_phase_algorithm_is_unchanged_from_discover_base():
                           ('self.context_window - prompt_length - len(t) - len(prefill) - self.context_buffer',
                            'self._output_limit(prompt_length) - len(t) - len(prefill)'),
                           ('self.context_window - prompt_length - len(tokens) - self.context_buffer',
-                           'self._output_limit(prompt_length) - len(tokens)')):
+                           'self._output_limit(prompt_length) - len(tokens)'),
+                          # ...and the injected close / close + answer cue go through _close_tokens /
+                          # _close_and_cue_tokens (same tokens unless TTD_ANSWER_CUE is set; Inkling overrides).
+                          ('self.tokenizer.encode(\n                    self.THINK_CLOSE + self.ANSWER_CUE,\n'
+                           '                    add_special_tokens=False,\n                )',
+                           'self._close_and_cue_tokens()'),
+                          ('self.tokenizer.encode(self.THINK_CLOSE, add_special_tokens=False)',
+                           'self._close_tokens()')):
         assert before in old
         old = old.replace(before, after)
     current = (ROOT/'third_party/discover'/path).read_text()

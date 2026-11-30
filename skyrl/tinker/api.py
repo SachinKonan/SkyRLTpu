@@ -866,6 +866,7 @@ class SaveWeightsForSamplerRequest(BaseModel):
 
 class SamplingParams(BaseModel):
     thinking_token_budget: int | None = None
+    forced_thinking_transition: str | None = None
     max_tokens: int | None = None
     seed: int | None = None
     stop: list[int] | list[str] | None = None
@@ -905,6 +906,7 @@ class SamplingParams(BaseModel):
             top_k=self.top_k,
             top_p=self.top_p,
             thinking_token_budget=self.thinking_token_budget,
+            forced_thinking_transition=self.forced_thinking_transition,
         )
 
 

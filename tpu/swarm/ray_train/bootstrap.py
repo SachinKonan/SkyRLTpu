@@ -43,9 +43,10 @@ def workload_resources(config, rank):
     if config.inference_only_ranks is not None and rank not in config.inference_only_ranks:
         # An omitted TPU key enables Ray's automatic hardware detection.
         return {"TPU": 0}
-    if "math" in families:
-        # Trainer hosts bound local AC2 grading by the same slot token.
-        return {"TPU": config.chips_per_host, "grading_math": families["math"]["slots_per_host"]}
+    tokens = {f"grading_{name}": families[name]["slots_per_host"] for name in ("math", "kakeya") if name in families}
+    if tokens:
+        # Trainer hosts bound local sandbox grading (AC2/Erdős math, Kakeya) by the same slot tokens.
+        return {"TPU": config.chips_per_host, **tokens}
     return {"TPU": config.chips_per_host}
 
 
@@ -250,7 +251,8 @@ def main():
     host_sized = config.grading_host_sized
     if host_sized:
         # Grading sized by this host (e.g. a della CPU worker): slots follow its CPUs and job memory.
-        config = config.for_host(len(os.sched_getaffinity(0)), memory_limit())
+        from tpu.science import core_pool
+        config = config.for_host(len(os.sched_getaffinity(0)), memory_limit(), core_pool.threads_per_core())
     moved = moved_ports(config)
     if moved != (None, None):
         config = config.with_ports(*moved)  # several farms on one host (e.g. a shared Slurm node)
@@ -358,6 +360,21 @@ def main():
             from tpu.science import core_pool
             pool = core_pool.install(config.grading_service_cpus, config.grading_memory_gib,
                                      minimum=core_pool.SERVICE_MIN if config.engines_per_host else 1)
+            from .config import PHYSICAL_CORE_FAMILIES
+            # A farm_only host grades nothing itself (its families only route grades to farms): no host gate.
+            for name in (() if config.grading.farm_only else PHYSICAL_CORE_FAMILIES):
+                spec = config.grading_families.get(name)
+                if spec and spec['slots_per_host'] * spec['cpus'] > core_pool.physical_capacity(pool):
+                    # Each grade holds whole physical cores (siblings idle): more slots than cores would only queue.
+                    raise SystemExit(f"{name} grading: {spec['slots_per_host']} slots x {spec['cpus']} physical cores "
+                                     f"exceed this host's {core_pool.physical_capacity(pool)} whole pool cores")
+            spec = None if config.grading.farm_only else config.grading_families.get('ahc')
+            per_node = core_pool.physical_cores_per_node(pool) if spec else {}
+            if spec and (spec['cpus'] > max(per_node.values())
+                         or spec['slots_per_host'] > sum(n // spec['cpus'] for n in per_node.values())):
+                # An AHC box lives in one NUMA node (v5p: 2 nodes of 52 cores; v6e: 1 node of 90).
+                raise SystemExit(f"ahc grading: {spec['slots_per_host']} box(es) of {spec['cpus']} cores do not fit "
+                                 f"single NUMA nodes with {sorted(per_node.values())} whole pool cores")
             ray_cpus = len(pool['grading']) + config.ray_service_cpus(rank)
             ray_memory = [f"--memory={pool['memory_gib'] * 1024 ** 3}"]
             emit(log, "grading_pool_installed", rank=rank, grading_cpus=len(pool['grading']),

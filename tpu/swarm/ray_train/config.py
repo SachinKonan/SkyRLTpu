@@ -74,17 +74,31 @@ class Cache:
     sync_seconds: int = 60
 
 
-GRADING_FAMILIES = ('math', 'routing', 'placement')
+GRADING_FAMILIES = ('math', 'routing', 'placement', 'ahc', 'kakeya')
 # Older profiles and bundles call the math sandbox family 'ac2'.
 FAMILY_ALIASES = {'ac2': 'math'}
+# Default AHC box (tpu/science/ahc_resources.py): 64 one-core case slots plus a coordinator core.
+# Campaign width (registry SCIENCE_AHC_SLOTS=32): 32 case cores + a coordinator, 36 GiB, so a box fits one v5p NUMA
+# node beside a service block. The client's contract (SCIENCE_AHC_SLOTS) must match the farm family exactly.
+AHC_SLOTS = 32
+AHC_BOX = dict(program_cpus=AHC_SLOTS + 1, program_memory_gib=AHC_SLOTS + 4)
 # Sandbox tasks whose programs run through the math executor (flat numeric results).
 SANDBOX_ENVS = ('ac_inequalities', 'erdos_min_overlap')
+# Construction tasks with their own grading family (sandboxed runner, bounded JSON results): TTD_ENV -> family.
+# Kept apart from SANDBOX_ENVS so the math family and its grader stay exactly as live Erdős runs use them.
+CONSTRUCTION_ENVS = {'kakeya_thin_triangles': 'kakeya'}
 # Math programs reserve 4 GiB in the core pool but are killed only above 8 GiB.
 # The legacy grader enforced no memory limit at all (its Ray 1 GiB was only
 # bookkeeping), so the headroom preserves that unbounded behaviour for the rare
 # program that spikes, while admission still packs hosts by the 4 GiB norm.
 # Science contracts (routing, placement) keep kill limit == reservation.
 MATH_RESERVED_GIB, MATH_KILL_GIB = 4, 8
+# Kakeya-128 candidates are single-threaded numpy (peak ~0.3 GiB): 1 CPU, 2 GiB reserved, killed above 4 GiB,
+# so a v5p host (~2 GiB per CPU) fills every CPU with a slot.
+KAKEYA_CPUS, KAKEYA_RESERVED_GIB, KAKEYA_KILL_GIB = 1, 2, 4
+# Families whose grade takes whole physical cores with the hyperthread siblings idle (tpu.science.core_pool physical
+# admission): host-sized slots count physical cores, not hyperthreads.
+PHYSICAL_CORE_FAMILIES = ('kakeya', 'ahc')
 
 
 @dataclass(frozen=True)
@@ -328,6 +342,11 @@ class Inference:
     # Farm side: cancel in-flight work this long after a lease expires so an
     # abruptly lost trainer does not quarantine the farm.
     farm_cancel_grace_seconds: int = 5
+    # Opt-in (MOMO-train): an adapter commit first cancels this ingress's in-flight generation and asks every held
+    # farm lease to cancel its work (POST /skyrl/v1/lease/cancel_work), so the commit's drain returns in seconds
+    # instead of after the slowest group. The client has already abandoned those groups. Farm side: an upload also
+    # cancels the farm's own in-flight generation before its drain. Absent from serialized profiles unless set.
+    cancel_inflight_on_commit: bool = False
 
 
 @dataclass(frozen=True)
@@ -477,6 +496,8 @@ class Config:
     # Never render this as a SkyPilot provisioning request.
     assigned_host_ips: list[str] = field(default_factory=list)
     physical_node: str = ""
+    # Engine-less farm on an assigned TPU host (grading only): no engines, no model or caches, the chips stay untouched.
+    grading_only: bool = False
     inference_only: bool = False
     inference_only_ranks: list[int] | None = None
     arena_samples: int = 0
@@ -542,6 +563,10 @@ class Config:
     client_member_spec: str = "Qwen/Qwen3.5-27B:qwen3:qwen"
     client_learning_rate: str = "1.5e-4"
     stacked_probe: bool = False
+    # MOMO-train (2026-11-27): start the trainer + ingress (resumed from the run's restored tinker DB / checkpoint
+    # state) and serve until stopped WITHOUT starting the tvg client; an external client (MOMO) drives the
+    # training API and samples through the ingress. Serialized only when True (to_dict).
+    serve_trainer_only: bool = False
     attention_replay: bool = False
     attention_replay_fixture: str = "gemma_attention_replay.json"
     # Legacy launch_cell.sh runs the client with HF_HUB_OFFLINE=0 and fetches
@@ -566,7 +591,8 @@ class Config:
 
     @property
     def science_task(self):
-        return {"science_routing": "routing", "science_placement": "placement"}.get(self.client_env.get("TTD_ENV"))
+        return {"science_routing": "routing", "science_placement": "placement",
+                "science_ahc": "ahc"}.get(self.client_env.get("TTD_ENV"))
 
     @property
     def borrows_inference(self):
@@ -588,12 +614,19 @@ class Config:
                             cpus=10 if parallel else 4, memory_gib=12 if parallel else 8),
             'placement': dict(slots_per_host=self.science_placement_slots_per_host,
                               cpus=4, memory_gib=4 if modern else 8),
+            # One AHC candidate = one box of 64 one-core case slots + a coordinator core (ahc_resources), each a
+            # physical core with its sibling idle: one box per host (v5p 80 / v6e 66 whole cores on grading-only hosts).
+            'ahc': dict(slots_per_host=1, cpus=AHC_BOX['program_cpus'], memory_gib=AHC_BOX['program_memory_gib']),
+            'kakeya': dict(slots_per_host=16, cpus=KAKEYA_CPUS, memory_gib=KAKEYA_RESERVED_GIB,
+                           memory_max_gib=KAKEYA_KILL_GIB),
         }
         declared = self.grading.families or {}
         if not declared and self.default_sandbox_grading:
             # Trainers grade sandbox programs through the shared core pool by
             # default, with the legacy local capacity (16 per host).
             declared = {'math': {}}
+        elif not declared and self.default_construction_grading:
+            declared = {CONSTRUCTION_ENVS[self.client_env['TTD_ENV']]: {}}
         result = {}
         for name, raw in declared.items():
             name = FAMILY_ALIASES.get(name, name)
@@ -610,6 +643,13 @@ class Config:
                 and self.client_env.get('TTD_ENV') in SANDBOX_ENVS)
 
     @property
+    def default_construction_grading(self):
+        """Kakeya-style trainers grade through their own family's pool unless a profile declares families."""
+        return (not self.inference_only and self.systemd_runtime and not self.science_task
+                and 'TTD_EVAL_BACKEND' not in self.client_env
+                and self.client_env.get('TTD_ENV') in CONSTRUCTION_ENVS)
+
+    @property
     def grading_science_task(self):
         """Science family this profile grades: from families (farm) or TTD_ENV (trainer)."""
         families = self.grading_families
@@ -617,6 +657,8 @@ class Config:
             return 'routing'
         if 'placement' in families:
             return 'placement'
+        if 'ahc' in families:
+            return 'ahc'
         return self.science_task
 
     def _validate_grading(self):
@@ -634,13 +676,23 @@ class Config:
                 raise ValueError(f'grading family {name} limits must be positive integers (slots 0: from the host)')
             if spec['memory_max_gib'] < spec['memory_gib']:
                 raise ValueError(f'grading family {name}: memory_max_gib must be at least memory_gib')
-            if name != 'math' and spec['memory_max_gib'] != spec['memory_gib']:
+            if name not in ('math', 'kakeya') and spec['memory_max_gib'] != spec['memory_gib']:
                 raise ValueError(f'grading family {name}: science contracts kill at their reservation')
-        # Sanity bounds, not a measured limit. 256 slots: a CPU-only grading host (e.g. a 224-vCPU v5e-8 lending its
-        # idle cores at 1 CPU / 1 GiB per Erdős program) can run well over 64 at once; was 64 (sized for TPU farms).
-        if 'math' in families and not (families['math']['slots_per_host'] <= 256 and families['math']['cpus'] <= 8
-                                       and families['math']['memory_max_gib'] <= 64):
-            raise ValueError('math grading: at most 256 slots, 8 CPUs and 64 GiB per host')
+        # 80 (was 64): a 208-core v5p host has 160 grading cores after the 24 + 12 * engines service block = 80 x 2.
+        # 160: an engine-less (grading_only) v6e-128 host has 180 - 24 = 156 grading cores = 155 x 1 + 1 placement.
+        if 'math' in families and not (families['math']['slots_per_host'] <= (160 if self.grading_only else 80)
+                                       and families['math']['cpus'] <= 8 and families['math']['memory_max_gib'] <= 64):
+            raise ValueError('math grading: at most 80 slots (160 grading_only), 8 CPUs and 64 GiB per host')
+        if 'ahc' in families:
+            from tpu.science.ahc_resources import contract as ahc_contract
+            spec = families['ahc']
+            box = ahc_contract(slots=spec['cpus'] - 1)
+            if spec['memory_gib'] != box['program_memory_gib']:
+                raise ValueError(f"grading family ahc: {spec['cpus']} CPUs (= {spec['cpus'] - 1} case slots + coordinator) "
+                                 f"need memory_gib {box['program_memory_gib']}")
+        if 'kakeya' in families and not (families['kakeya']['slots_per_host'] <= 256 and families['kakeya']['cpus'] <= 4
+                                         and families['kakeya']['memory_max_gib'] <= 16):
+            raise ValueError('kakeya grading: at most 256 slots, 4 CPUs and 16 GiB per host')
         for key in ('max_infra_retries', 'queue_factor', 'max_requests', 'result_retention_seconds',
                     'long_poll_seconds', 'farm_refresh_seconds', 'stdout_limit_bytes'):
             if type(getattr(g, key)) is not int or getattr(g, key) < 1:
@@ -705,20 +757,24 @@ class Config:
     def grading_host_sized(self):
         return any(f['slots_per_host'] == 0 for f in self.grading_families.values())
 
-    def for_host(self, cpus, memory_bytes):
+    def for_host(self, cpus, memory_bytes, threads_per_core=1):
         """This profile with host-sized families resolved for one host (``cpus`` allowed, ``memory_bytes``).
 
         The pool is every allowed CPU but the service block and the job's memory but the service GiB; each
         host-sized family gets as many slots as that pool holds (families share it; admission is by count).
-        A family the host cannot hold once is left out."""
+        A PHYSICAL_CORE_FAMILIES grade takes whole cores with idle siblings, so its slots count the physical cores
+        not shared with a service CPU: cpus // threads_per_core - service_cpus (each service CPU on its own core,
+        as core_pool.layout picks them; conservative otherwise). A family the host cannot hold once is left out."""
         if not self.grading_host_sized:
             return self
         g = self.grading
         pool_cpus, pool_gib = cpus - g.service_cpus, memory_bytes // 1024 ** 3 - g.service_memory_gib
+        pool_cores = cpus // max(1, threads_per_core) - g.service_cpus
         families = {}
         for name, spec in self.grading_families.items():
             if spec['slots_per_host'] == 0:
-                spec = dict(spec, slots_per_host=min(pool_cpus // spec['cpus'], pool_gib // spec['memory_gib']))
+                units = pool_cores if name in PHYSICAL_CORE_FAMILIES else pool_cpus
+                spec = dict(spec, slots_per_host=min(units // spec['cpus'], pool_gib // spec['memory_gib']))
                 if spec['slots_per_host'] < 1 or spec['memory_max_gib'] > pool_gib:
                     continue
             families[name] = spec
@@ -826,7 +882,7 @@ class Config:
     @property
     def has_math_environment(self):
         env = self.client_env.get("TTD_ENV")
-        return (env in ("erdos_min_overlap", "circle_packing") or
+        return (env in ("erdos_min_overlap", "circle_packing") or env in CONSTRUCTION_ENVS or
                 env == "ac_inequalities" and self.client_env.get("TTD_PROBLEM_TYPE") in ("ac1", "ac2"))
 
     @property
@@ -903,6 +959,13 @@ class Config:
             del raw["inference"]["serving_runtime"]
         if raw["inference"].get("external_pool_admission_lease") is True:
             del raw["inference"]["external_pool_admission_lease"]  # likewise: absent unless turned off
+        # Same rule for serve_trainer_only: absent unless set, so existing runs' seed-bootstrap contract fingerprint
+        # (seed_bootstrap.py) and engine_version (serving.py) do not change.
+        if not raw.get("serve_trainer_only"):
+            raw.pop("serve_trainer_only", None)
+        # Same rule for inference.cancel_inflight_on_commit (engine_version / contract hashes of existing runs).
+        if not raw["inference"].get("cancel_inflight_on_commit"):
+            raw["inference"].pop("cancel_inflight_on_commit", None)
         return raw
 
     def _validate_single_bucket(self):
@@ -1003,6 +1066,14 @@ class Config:
             raise ValueError('ray_cpu_capacity must be a nonnegative integer')
         if type(self.inference.external_pool_updates) is not bool:
             raise ValueError('external_pool_updates must be boolean')
+        if type(self.inference.cancel_inflight_on_commit) is not bool:
+            raise ValueError('cancel_inflight_on_commit must be boolean')
+        if (self.inference.cancel_inflight_on_commit and self.borrows_inference and not self.inference.remote_only
+                and self.inference.external_pool_target_leases <= 1):
+            # The single-lease Borrower fences (loses) its lease on a cancelled request; only the multi-farm
+            # borrower ('probe' policy) keeps its leases across a commit cancel.
+            raise ValueError('cancel_inflight_on_commit with borrowed inference needs the multi-farm borrower '
+                             '(remote_only or external_pool_target_leases > 1)')
         pool = self.inference.external_pool_urls
         if not isinstance(pool, dict):
             raise ValueError('external_pool_urls must map exact model IDs to URL lists')
@@ -1218,11 +1289,13 @@ class Config:
             if self.client_env.get("TTD_ANSWER_MODEL_FAMILY") not in ("qwen", "gemma", "muse"):
                 raise ValueError("answer-only extraction requires an explicit model family")
         if self.has_adaptive_pwc_overlay and not (self.has_math_environment or self.is_recurrent_gemma
+                # AHC results carry correctness 0/1 and an invalid reward of exactly 0, as the adaptive estimator needs.
+                or self.science_task == 'ahc'
                 or (self.science_task == 'routing' and (routing_suite == 'q20'
                     or routing_suite == 'full' and self.science_routing_evaluator == 'parallel-v2'))
                 or (self.science_task == 'placement' and self.science_placement_backend == 'cpu'
                     and self.client_env.get('SCIENCE_PLACEMENT_HELPER') == 'fast_proxy_v1')):
-            raise ValueError("adaptive PWC is enabled only for Erdos, AC1/AC2, circle packing, RG-LRU, Q20 or parallel-v2 full-suite qubit, or helper-enabled CPU circuit")
+            raise ValueError("adaptive PWC is enabled only for Erdos, AC1/AC2, circle packing, RG-LRU, AHC, Q20 or parallel-v2 full-suite qubit, or helper-enabled CPU circuit")
         if self.training_smoke and (self.inference_only or self.adapter_count != 1 or self.client_env.get('NUM_EPOCHS') != '1'):
             raise ValueError('training smoke requires one adapter and exactly one training step')
         if self.arena_grader_rank is not None:
@@ -1329,11 +1402,18 @@ class Config:
                     and self.science_task == 'placement' and self.science_placement_backend == 'cpu')
                 # Remote-only trainers grade CPU science on their own pool and leased farms.
                 or (self.inference.remote_only and self.trainer.hosts == self.hosts
-                    and (self.science_task == 'routing' or self.science_placement_backend == 'cpu')))
+                    and (self.science_task in ('routing', 'ahc') or self.science_placement_backend == 'cpu')))
             if ((not self.bootstrap_only and (self.inference_only
                     or not science_shape))
                     or self.arena_grader_rank is not None or placement_ranks or self.adapter_count != 1):
-                raise ValueError("Science training requires four trainer hosts on v6e-32/v4-64, one on v5p-32 for CPU grading, or one on v5p-64 for CPU placement")
+                raise ValueError("Science training requires four trainer hosts on v6e-32/v4-64, one on v5p-32 for CPU grading, one on v5p-64 for CPU placement, or a remote-only trainer for routing, CPU placement or AHC")
+            if self.science_task == 'ahc':
+                # One box width everywhere: the client's contract must be the farms' AHC family (grade key includes it).
+                slots = self.client_env.get('SCIENCE_AHC_SLOTS')
+                family = self.grading_families.get('ahc', {}).get('cpus', AHC_BOX['program_cpus'])
+                if slots is None or not slots.isdigit() or int(slots) + 1 != family:
+                    raise ValueError(f"AHC training needs SCIENCE_AHC_SLOTS set to the farm box width "
+                                     f"({family - 1} for a {family}-CPU AHC family); got {slots!r}")
             # TP8 uses the checkpoint loader's repeat-interleaved KV heads,
             # with tied gradients/Adam moments and native-shape adapter export.
             if (self.model_preset == "muse-glimmer-30b" and self.trainer.tp not in (1, 2)
@@ -1386,6 +1466,9 @@ class Config:
                 self._validate_od_v4_64_partition()
         elif self.physical_node:
             raise ValueError("physical_node requires assigned_host_ips")
+        if type(self.grading_only) is not bool or (self.grading_only and not (
+                self.inference_only and self.assigned_host_ips and self.hosts == 1 and self.grading.families)):
+            raise ValueError("grading_only requires a single assigned-host inference-only farm with grading families")
         if not self.assigned_host_ips and expected.get(self.accelerator) != self.hosts and not self.od_v4_64_subset:
             raise ValueError("accelerator/host count mismatch")
         if self.zone and self.zone not in ACCELERATOR_ZONES.get(self.accelerator, ()):
@@ -1525,6 +1608,17 @@ class Config:
         if (type(self.resume_min_checkpoint_step) is not int or self.resume_min_checkpoint_step < 0
                 or self.resume_min_checkpoint_step and not self.checkpoint_resume):
             raise ValueError("resume_min_checkpoint_step requires checkpoint_resume and a nonnegative integer")
+        if type(self.serve_trainer_only) is not bool:
+            raise ValueError("serve_trainer_only must be a boolean")
+        if self.serve_trainer_only and (
+                self.inference_only or self.adapter_count != 1 or self.inference.routing != "ingress"
+                or not self.inference.external_pool_updates or not self.checkpoint_resume
+                or self.bootstrap_layers or self.seed_pool_sha256 or self.resume_min_checkpoint_step
+                or self.frozen_benchmark or self.arena_samples or self.bootstrap_only or self.attention_replay
+                or self.stacked_probe or self.training_smoke):
+            raise ValueError("serve_trainer_only needs one trainable adapter, ingress routing with external pool updates "
+                             "and checkpoint_resume, and no bootstrap/seed pool/resume_min_checkpoint_step/frozen/"
+                             "arena/attention-replay/stacked-probe/training-smoke mode")
         if not isinstance(self.runtime_baselines, dict) or set(self.runtime_baselines) - {"trainer", "serving", "client"}:
             raise ValueError("runtime_baselines supports trainer, serving and client inventories")
         if any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+\.json", name)
@@ -1703,6 +1797,8 @@ class Config:
         # v6e-8 is the sole single-VM eight-chip TPU shape supported by this
         # executor. The multihost slices expose four chips on every VM.
         # A CPU host has no chips: it serves no engines (a grading-only farm).
+        if self.grading_only:
+            return 0  # an assigned TPU host used only for grading: no engines, TPU devices never opened
         return 8 if self.accelerator == "tpu-v6e-8" else 0 if self.accelerator == "cpu" else 4
 
     @property

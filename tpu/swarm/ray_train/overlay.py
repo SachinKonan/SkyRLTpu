@@ -67,6 +67,7 @@ PROBLEM_PROMPT_FILES = {
     "erdos_min_overlap": "third_party/discover/examples/erdos_min_overlap/env.py",
     "ac_inequalities": "third_party/discover/examples/ac_inequalities/env.py",
     "circle_packing": "third_party/discover/examples/circle_packing/env.py",
+    "kakeya_thin_triangles": "tpu/science/kakeya_env.py",
 }
 
 NATIVE_FILES = {"skyrl/tinker/dispatch.py", "skyrl/tinker/extra/external_inference.py",
@@ -94,7 +95,14 @@ GRADING_FILES = {'tpu/swarm/ray_train/__init__.py', 'tpu/swarm/ray_train/events.
                  'third_party/discover/ttt_discover/tinker_utils/dataset_builder.py',
                  'third_party/discover/examples/ac_inequalities/env.py',
                  # Erdős returns its triple through the flat sandbox wrapper.
-                 'third_party/discover/examples/erdos_min_overlap/env.py'}
+                 'third_party/discover/examples/erdos_min_overlap/env.py',
+                 # The kakeya family: client env, sandboxed runner, its Ray task and the shared validator.
+                 'tpu/science/kakeya_env.py', 'tpu/science/kakeya_grade.py', 'tpu/science/kakeya_runner.py',
+                 'tpu/science/kakeya_verify.py', 'tpu/science/isolation.py', 'tpu/science/unit.py',
+                 'tpu/science/feedback.py',
+                 # feedback.py / grading_transport.py / worker.py import these on the AHC and routing paths.
+                 'tpu/science/routing_suite.py', 'tpu/science/ahc.py', 'tpu/science/ahc_ray.py',
+                 'tpu/science/ahc_resources.py', 'tpu/science/cpu_class.py'}
 DATABASE_FILES = {"skyrl/tinker/db_models.py"}
 # Opt-in (client_env TTD_ENGINE_DB_RETRY=1): engine that retries 'database is locked' instead of exiting, for trainers
 # whose tinker.db sits on a slow shared disk (OD v4-64 head, 2026-11-10).
@@ -115,6 +123,13 @@ SCIENCE_FILES = {'tpu/run_ttd_ensemble.py', 'third_party/discover/ttt_discover/r
         'prompts/placement-jax-cpu.txt', 'prompts/placement-fast-proxy-cpu-v1.txt',
         'placement_suite_guard.py', 'placement_warm_start.py',
         'prompts/placement-fast-proxy-cpu-ibm17-v2.txt', 'prompts/placement-fast-proxy-cpu-ibm17-v3.txt')}
+
+# AHC (ALE-Bench) client env + grader: shipped when a profile runs or grades AHC, so an AHC run can sit on an
+# older base bundle. The toolchain itself comes from the science-ahc tarball (package_training.AHC_BUNDLE_SHA256).
+AHC_FILES = {'tpu/science/' + name for name in (
+    'ahc.py', 'ahc_ray.py', 'ahc_resources.py', 'ahc_readiness.py', 'cpu_class.py', 'ahc_run.c', 'prepare_ahc_host.sh', 'manifests/ahc-v1.json',
+    'prompts/ahc/ahc024.txt', 'prompts/ahc/ahc024_seed_copy.cpp', 'prompts/ahc/ahc024_seed_rowcol.cpp',
+    'prompts/ahc/ahc024_seed_rowcol.grade.json')}
 
 
 def manifest(repo, config=None):
@@ -143,6 +158,8 @@ def manifest(repo, config=None):
         names.update(SCIENCE_FILES | set(SMOKE_FILES))
     if config is not None and (config.grading_families or config.grading_farm_transport):
         names.update(name for name in GRADING_FILES if (Path(repo) / name).is_file())
+    if config is not None and (config.science_task == 'ahc' or 'ahc' in config.grading_families):
+        names.update(AHC_FILES)
     native_kv_heads = {'qwen3.5-27b': 4, 'qwen3.8-27b': 4, 'muse-glimmer-30b': 2}
     if (config is not None and not config.inference_only
             and (config.attention_replay
@@ -202,7 +219,13 @@ def install(directory, destination):
     allowed.extend([base | {INIT_STATE_SEED_FILE} for base in [set(), *allowed]])
     grading ={name for name in GRADING_FILES if (directory / name).is_file()} or GRADING_FILES
     allowed.extend([base | grading for base in [set(), *allowed]])
-    if set(records) not in allowed:
+    files = set(records)
+    # manifest() adds AHC_FILES (toolchain prep script, sandbox launcher source, suite manifest, prompts, readiness
+    # helper) to an AHC farm's / trainer's grading set; accept exactly that whole addition on top of the grading files.
+    ahc_only = AHC_FILES - GRADING_FILES
+    if ahc_only <= files and grading <= files:
+        files -= ahc_only
+    if files not in allowed:
         raise RuntimeError("unexpected source overlay file set")
     for name, expected in records.items():
         source = directory / name

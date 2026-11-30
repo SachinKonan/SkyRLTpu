@@ -107,7 +107,17 @@ class GenerationJobs:
                 self._finish(entry, 'failed', error=f'{type(exc).__name__}: {getattr(exc, "detail", exc)}'[:512],
                              status=status)
 
+        def ended(task):
+            # A task cancelled before body() ever ran never reaches _finish: end it here, or the entry stays
+            # 'queued' forever (and its cancel_reason keeps blocking the TTL from cancelling it again).
+            if entry['state'] not in FINAL:
+                if task.cancelled():
+                    self._finish(entry, 'cancelled', error=entry.get('cancel_reason') or 'cancelled')
+                else:
+                    self._finish(entry, 'failed', error=f'request ended without a result: {task.exception()!r}'[:512])
+
         entry['task'] = asyncio.create_task(body())
+        entry['task'].add_done_callback(ended)
         return 202, self.view(entry)
 
     def _finish(self, entry, state, *, result=None, error=None, status=None):
@@ -150,6 +160,16 @@ class GenerationJobs:
             entry['cancel_reason'] = reason
             entry['task'].cancel()
         return dict(request_id=request_id, state='cancelling' if entry['state'] not in FINAL else entry['state'])
+
+    def cancel_all(self, reason):
+        """Cancel every unfinished group, whoever submitted it (an adapter commit with cancel_inflight_on_commit)."""
+        count = 0
+        for entry in list(self.entries.values()):
+            if entry['state'] not in FINAL and entry['task'] is not None and not entry.get('cancel_reason'):
+                entry['cancel_reason'] = reason
+                entry['task'].cancel()
+                count += 1
+        return count
 
     def cancel_lease(self, lease_id, reason):
         """Cancel every unfinished group admitted under ``lease_id`` (lease released or lost)."""

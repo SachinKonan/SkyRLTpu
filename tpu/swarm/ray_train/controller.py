@@ -636,6 +636,16 @@ class Controller:
         elif self.config.inference_only:
             self.report("inference_only_waiting", endpoint=f"http://{self.ips[0]}:{self.config.ports.inference}")
             return self.serve_until_stopped()
+        elif self.config.serve_trainer_only:
+            # restore_run skips silently when run_gcs has no tinker-backup.db: without the DB there is no state
+            # to resume from, so fail instead of serving a fresh trainer.
+            if not ray.get(self.hosts[self.trainer_leader].tinker_db_present.remote(), timeout=30):
+                raise RuntimeError("serve_trainer_only: no tinker.db restored on the trainer leader "
+                                   "(seed run_gcs/tinker-backup.db and the checkpoint archives first)")
+            self.report("trainer_waiting",
+                        trainer=f"http://{self.ips[self.trainer_leader]}:{self.config.ports.trainer}",
+                        ingress=f"http://{self.ips[0]}:{self.config.ports.inference}")
+            return self.serve_until_stopped()
         else:
             self.checked_get([self.hosts[0].start_client.remote()], 30)
         self.report("client_started")

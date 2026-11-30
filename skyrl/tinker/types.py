@@ -216,6 +216,7 @@ class LoadWeightsOutput(BaseModel):
 
 class SamplingParams(BaseModel):
     thinking_token_budget: int | None = None
+    forced_thinking_transition: str | None = None
     temperature: float
     max_tokens: int
     seed: int

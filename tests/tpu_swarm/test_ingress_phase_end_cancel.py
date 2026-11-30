@@ -23,10 +23,10 @@ def _gateway(tmp_path, admission_lease, phase='p1'):
             self.ended.append(p)
             return p == self.phase
 
-    gw = SimpleNamespace(borrower=Borrower(), scheduler=None, inflight=set(), inflight_generation=set(),
+    gw = SimpleNamespace(borrower=Borrower(), scheduler=None, inflight=set(), generation_tasks=set(), cancel_reasons={},
                          inflight_leases={}, run=tmp_path,
                          config=SimpleNamespace(inference=SimpleNamespace(external_pool_admission_lease=admission_lease)))
-    for name in ('track_operation', 'cancel_generation', 'end_borrowing'):
+    for name in ('track_operation', 'cancel_generation', 'cancel_tasks_once', 'end_borrowing'):
         setattr(gw, name, types.MethodType(getattr(base, name), gw))
     return gw
 
