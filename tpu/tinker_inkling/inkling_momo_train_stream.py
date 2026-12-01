@@ -92,6 +92,7 @@ def _pid_alive(pid):
 
 COOLDOWN_S = float(os.environ.get('INKLING_TRAIN_KEY_COOLDOWN_S', 1800))
 MAX_FAILOVERS = int(os.environ.get('INKLING_TRAIN_MAX_FAILOVERS', 3))   # per /train call (streaming ones count too)
+STALL_RETRY_WAIT_S = float(os.environ.get('INKLING_TRAIN_STALL_RETRY_WAIT_S', 900))   # budget exhausted: wait, fresh budget, retry (never 500)
 
 
 @contextlib.contextmanager
@@ -662,8 +663,7 @@ class Trainer:
                 if self.fb_tasks:
                     await asyncio.gather(*self.fb_tasks)          # _consume never raises; failures set dirty
                 self.fb_tasks = []
-                if self.dirty:
-                    await self._rebuild(cut_files)
+                await self._rebuild_until_ok(cut_files)
                 c = dict(self.counts)
                 row = dict(update=self.update, jobs_key=key, job_ids=list(job_ids), base_sampler_path=newest,
                            n_streamed_groups=c['streamed'], n_datums=c['datums'], n_stale_groups=c['stale'],
@@ -679,64 +679,95 @@ class Trainer:
                 # 5. optim + saves; any failure discards the client (the retry rebuilds: never a double step)
                 lr = float(self.env['LEARNING_RATE'])   # per-run keys stay out of os.environ (inkling_sample.RUN_ONLY)
                 nxt = self.update + 1
-                for attempt in range(3):
-                    name = f'momo-{self.tag}-{nxt:04d}-{int(time.time())}'   # unique per attempt
+                while True:                                      # 12-01: never 500 a stall to MOMO (its runner dies)
                     try:
-                        tc = await self._client()
-                        await self._guard(self._optim(tc, lr), 'optim_step')
-                        st = await self._guard(self._save(tc, name, sampler=False), 'save_state')
-                        sp = await self._guard(self._save(tc, name, sampler=True), 'save_weights_for_sampler')
+                        st, sp = await self._optim_and_save(lr, nxt, cut_files)
                         break
                     except TrainStall as e:
-                        # The stalled client is abandoned (it may still step server-side; it is never saved or used):
-                        # the new key rebuilds v from its saved state + the cut's groups and steps exactly once.
-                        _log(f'/train {e}; failing over and rebuilding v{self.update} (attempt {attempt + 1})')
-                        try:
-                            await self._failover(str(e))
-                            await self._rebuild(cut_files)
-                        except BaseException:
-                            self.tc = None
-                            self.dirty = True
-                            raise
-                    except BaseException:
-                        self.tc = None
-                        self.dirty = True
-                        _log(f'/train optim or save failed: client discarded; the retry rebuilds v{self.update}')
-                        raise
-                else:
-                    self.tc = None
-                    self.dirty = True
-                    raise TrainStall(f'/train optim/save stalled on 3 keys; the retry rebuilds v{self.update}')
+                        await self._stall_wait(e, cut_files)
                 row.update(update=nxt, sampler_path=sp.path, state_path=st.path, lr=lr, published=False,
                            seconds=round(time.time() - t0, 1))
-                try:
-                    self._append(row)                             # durable record FIRST ...
-                except BaseException:
-                    self.tc = None
-                    self.dirty = True
-                    _log('/train ledger append failed: client discarded; the retry rebuilds and steps again')
-                    raise
-                self.update, self.state_path, self.sampler_path = nxt, st.path, sp.path   # ... then the bump
-                self.counts = self._fresh_counts()                # v+1: empty accumulator on the stepped client
-                self.dirty = False
-                self.late_pending = False                         # late groups of v are discarded with v's directory
-                if self.publish:
-                    ok = await self._publish(sp.path)
-                    row['published'] = ok
-                    self._append(dict(event='published', sampler_path=sp.path, ok=ok, at=_now()))
-                    # 2026-11-30: also publish the training STATE (not a sampling target, so not added to the
-                    # rotation file) so the trainer can be moved to another key's org without a manual publish.
-                    st_ok = await self._publish(st.path, rotation=False)
-                    self._append(dict(event='published_state', state_path=st.path, ok=st_ok, at=_now()))
-                _log(f'/train update {nxt}: {c["streamed"]} streamed groups, {c["datums"]} datums '
-                     f'(stale {c["stale"]}, late {c["late"]}, constant {c["constant"]}), {row["seconds"]}s -> '
-                     f'{sp.path} (published={row["published"]})')
-                return row
+                return await self._commit(row, st, sp, nxt, c)
             finally:
                 if self.late_pending:                             # the version continues (skip / failure): include them
                     self.dirty = True
                     self.late_pending = False
                 self.stream_open = True
+
+    async def _stall_wait(self, e, cut_files):
+        """Failover budget exhausted / no free key: wait, give a fresh budget, rebuild v (on whatever key is free by then)
+        and let the caller retry. Session creation stays bounded: <= MAX_FAILOVERS per STALL_RETRY_WAIT_S round."""
+        _log(f'/train {e}; waiting {STALL_RETRY_WAIT_S:.0f}s, then retrying with a fresh failover budget')
+        self.tc, self.dirty = None, True
+        await asyncio.sleep(STALL_RETRY_WAIT_S)
+        self.failovers = 0
+        await self._rebuild_until_ok(cut_files)
+
+    async def _rebuild_until_ok(self, cut_files):
+        while self.dirty:
+            try:
+                await self._rebuild(cut_files)
+            except TrainStall as e:
+                _log(f'/train rebuild {e}; waiting {STALL_RETRY_WAIT_S:.0f}s, then retrying with a fresh failover budget')
+                self.tc, self.dirty = None, True
+                await asyncio.sleep(STALL_RETRY_WAIT_S)
+                self.failovers = 0
+
+    async def _optim_and_save(self, lr, nxt, cut_files):
+        """optim_step + state save + sampler save on the current client; a stall fails over (bounded) and rebuilds v.
+        Returns (state, sampler) save results; raises TrainStall when the failover budget is exhausted."""
+        for attempt in range(3):
+            name = f'momo-{self.tag}-{nxt:04d}-{int(time.time())}'   # unique per attempt
+            try:
+                tc = await self._client()
+                await self._guard(self._optim(tc, lr), 'optim_step')
+                st = await self._guard(self._save(tc, name, sampler=False), 'save_state')
+                sp = await self._guard(self._save(tc, name, sampler=True), 'save_weights_for_sampler')
+                return st, sp
+            except TrainStall as e:
+                # The stalled client is abandoned (it may still step server-side; it is never saved or used):
+                # the new key rebuilds v from its saved state + the cut's groups and steps exactly once.
+                _log(f'/train {e}; failing over and rebuilding v{self.update} (attempt {attempt + 1})')
+                try:
+                    await self._failover(str(e))
+                    await self._rebuild(cut_files)
+                except BaseException:
+                    self.tc = None
+                    self.dirty = True
+                    raise
+            except BaseException:
+                self.tc = None
+                self.dirty = True
+                _log(f'/train optim or save failed: client discarded; the retry rebuilds v{self.update}')
+                raise
+        self.tc = None
+        self.dirty = True
+        raise TrainStall(f'/train optim/save stalled on 3 keys; the retry rebuilds v{self.update}')
+
+    async def _commit(self, row, st, sp, nxt, c):
+        try:
+            self._append(row)                             # durable record FIRST ...
+        except BaseException:
+            self.tc = None
+            self.dirty = True
+            _log('/train ledger append failed: client discarded; the retry rebuilds and steps again')
+            raise
+        self.update, self.state_path, self.sampler_path = nxt, st.path, sp.path   # ... then the bump
+        self.counts = self._fresh_counts()                # v+1: empty accumulator on the stepped client
+        self.dirty = False
+        self.late_pending = False                         # late groups of v are discarded with v's directory
+        if self.publish:
+            ok = await self._publish(sp.path)
+            row['published'] = ok
+            self._append(dict(event='published', sampler_path=sp.path, ok=ok, at=_now()))
+            # 2026-11-30: also publish the training STATE (not a sampling target, so not added to the
+            # rotation file) so the trainer can be moved to another key's org without a manual publish.
+            st_ok = await self._publish(st.path, rotation=False)
+            self._append(dict(event='published_state', state_path=st.path, ok=st_ok, at=_now()))
+        _log(f'/train update {nxt}: {c["streamed"]} streamed groups, {c["datums"]} datums '
+             f'(stale {c["stale"]}, late {c["late"]}, constant {c["constant"]}), {row["seconds"]}s -> '
+             f'{sp.path} (published={row["published"]})')
+        return row
 
     async def _publish(self, path, rotation=True):
         import tinker
