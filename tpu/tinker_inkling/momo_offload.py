@@ -66,9 +66,11 @@ def candidates():
             if now - _ts(by_u[u + 2]['at']) < GRACE_H * 3600:
                 continue
             mine[u] = (r['state_path'], r.get('sampler_path'))
-        # a path also named by any KEPT row (e.g. a skipped update re-using the previous paths) stays
-        kept = {p for u, r in by_u.items() if u not in mine for p in (r['state_path'], r.get('sampler_path'),
-                                                                        r.get('base_sampler_path')) if p}
+        # a path also named by any KEPT row (e.g. a skipped update re-using the previous paths) stays, and so does the
+        # sampler each of the two NEWEST updates started from (12-01 11:1xZ: protecting every kept row's base chained
+        # back one extra update per block; in-flight jobs on older samplers are covered by the 4 h grace)
+        kept = {p for u, r in by_u.items() if u not in mine for p in (r['state_path'], r.get('sampler_path')) if p}
+        kept |= {by_u[u].get('base_sampler_path') for u in newest} - {None}
         for u, paths in mine.items():
             if any(p in protected or p in kept for p in paths if p):
                 continue
