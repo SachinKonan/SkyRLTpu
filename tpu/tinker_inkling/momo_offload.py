@@ -124,11 +124,12 @@ for k, v in sorted(keys.items()):
             off += 100
     except Exception as e:  # noqa: BLE001
         print(f'key {k}: listing failed {type(e).__name__}', flush=True)
+gone = {r['path'] for r in _rows(DEL)}
 with open(DEL, 'a') as d:
     for st, (tag, u, paths) in sorted(cands.items(), key=lambda kv: (kv[1][0], kv[1][1])):
         a = ok_state.get(st)
-        if not a:
-            continue
+        if not a or all(p in gone for p in paths if p):
+            continue                                              # not exported yet, or already deleted earlier
         g = subprocess.run(['gcloud', 'storage', 'ls', '-l', f"{a['dest']}/adapter_model.safetensors"], capture_output=True, text=True)
         size = int(g.stdout.split()[0]) if g.returncode == 0 and g.stdout.strip() else None
         if not size or size < 1e8 or ('bytes' in a and not 0 <= a['bytes'] - size < 1_000_000):
