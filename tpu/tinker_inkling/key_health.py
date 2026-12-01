@@ -103,16 +103,29 @@ def cycle():
     # outside ALL partitions. Without "partitions" this is the old single shared list.
     parts = pool.get('partitions', {})
     fenced = {k for p in parts.values() for k in p.get('keys', [])}
+    # Option (b) (user 2026-12-01 ~22Z): a partition with "share_with_new": true also lends its keys to NEW work, with
+    # priority to the live blocks: new work gets a lent key only while its last 2 probes were both <= SHARE_FAST_S
+    # (drops out first when it slows; back after 2 good probes); live blocks keep it until it actually times out.
+    # New shims also cap themselves per key (INKLING_KEY_INFLIGHT_CAP ~200, set in their unit env).
+    SHARE_FAST_S = float(pool.get('share_fast_s', 20))
+    prev = {}
+    try:
+        prev = json.load(open(HEALTH)).get('history', {})
+    except (OSError, ValueError):
+        pass
+    history = {k: (prev.get(k, []) + [r[k] if isinstance(r[k], float) else None])[-3:] for k in r}
+    lendable = {k for p in parts.values() if p.get('share_with_new') for k in p.get('keys', [])
+                if len(history.get(k, [])) >= 2 and all(v is not None and v <= SHARE_FAST_S for v in history[k][-2:])}
 
     def target(rf):
         tag = os.path.basename(rf)[len('published_adapters-'):].rsplit('.json', 1)[0]
         for p in parts.values():
             if tag in p.get('tags', []):
                 return [k for k in shared if k in p.get('keys', [])]
-        return [k for k in shared if k not in fenced]
+        return [k for k in shared if k not in fenced or k in lendable]
     ts = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     json.dump(dict(at=ts, probe_s=r, healthy=healthy, trainers=sorted(trainers), run_keys=sorted(run_keys), shared=shared,
-                   partitions=parts), open(HEALTH + '.tmp', 'w'), indent=1)
+                   partitions=parts, lendable=sorted(lendable), history=history), open(HEALTH + '.tmp', 'w'), indent=1)
     os.replace(HEALTH + '.tmp', HEALTH)
     changed = []
     for rf in sorted({u[0] for u in units}):
@@ -129,7 +142,7 @@ def cycle():
             json.dump(d, open(rf + '.tmp', 'w'), indent=1); os.replace(rf + '.tmp', rf)
             changed.append(f'{os.path.basename(rf)}={want}')
     print(f'{ts} probe {r} | trainers {sorted(trainers)} run_keys {sorted(run_keys)} | shared {shared or "EMPTY"}'
-          f' | partitions {sorted(parts) or "none"} | rewrote {changed or "none"}', flush=True)
+          f' | partitions {sorted(parts) or "none"} lendable {sorted(lendable)} | rewrote {changed or "none"}', flush=True)
 
 
 if __name__ == '__main__':
