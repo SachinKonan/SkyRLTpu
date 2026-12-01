@@ -97,24 +97,39 @@ def cycle():
         except (OSError, ValueError):
             pass
     shared = [k for k in healthy if k not in trainers and k not in run_keys]
+    # Protected partitions (user 2026-12-01: new work must never take a live run's sampling keys). key_pool.json
+    # "partitions": {name: {"tags": [rotation tags, e.g. "ahc-b2-mtrain5"], "keys": [...]}}. A shim whose tag is in a
+    # partition samples only on that partition's keys (healthy, minus trainers/run keys); every other shim samples only
+    # outside ALL partitions. Without "partitions" this is the old single shared list.
+    parts = pool.get('partitions', {})
+    fenced = {k for p in parts.values() for k in p.get('keys', [])}
+
+    def target(rf):
+        tag = os.path.basename(rf)[len('published_adapters-'):].rsplit('.json', 1)[0]
+        for p in parts.values():
+            if tag in p.get('tags', []):
+                return [k for k in shared if k in p.get('keys', [])]
+        return [k for k in shared if k not in fenced]
     ts = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-    json.dump(dict(at=ts, probe_s=r, healthy=healthy, trainers=sorted(trainers), run_keys=sorted(run_keys), shared=shared),
-              open(HEALTH + '.tmp', 'w'), indent=1)
+    json.dump(dict(at=ts, probe_s=r, healthy=healthy, trainers=sorted(trainers), run_keys=sorted(run_keys), shared=shared,
+                   partitions=parts), open(HEALTH + '.tmp', 'w'), indent=1)
     os.replace(HEALTH + '.tmp', HEALTH)
     changed = []
-    if shared:
-        for rf in sorted({u[0] for u in units}):
-            try:
-                d = json.load(open(rf))
-            except (OSError, ValueError):
-                continue
-            if d.get('keys') != shared:
-                old = d.get('keys'); d['keys'] = shared
-                d['note_keys'] = (d.get('note_keys', '') + f' | {ts} key_health: {old} -> {shared}')[-4000:]
-                json.dump(d, open(rf + '.tmp', 'w'), indent=1); os.replace(rf + '.tmp', rf)
-                changed.append(os.path.basename(rf))
-    print(f'{ts} probe {r} | trainers {sorted(trainers)} run_keys {sorted(run_keys)} | shared {shared or "EMPTY (files unchanged)"}'
-          f' | rewrote {changed or "none"}', flush=True)
+    for rf in sorted({u[0] for u in units}):
+        want = target(rf)
+        if not want:
+            continue                                   # fail-safe: never empty a rotation; keep what it has
+        try:
+            d = json.load(open(rf))
+        except (OSError, ValueError):
+            continue
+        if d.get('keys') != want:
+            old = d.get('keys'); d['keys'] = want
+            d['note_keys'] = (d.get('note_keys', '') + f' | {ts} key_health: {old} -> {want}')[-4000:]
+            json.dump(d, open(rf + '.tmp', 'w'), indent=1); os.replace(rf + '.tmp', rf)
+            changed.append(f'{os.path.basename(rf)}={want}')
+    print(f'{ts} probe {r} | trainers {sorted(trainers)} run_keys {sorted(run_keys)} | shared {shared or "EMPTY"}'
+          f' | partitions {sorted(parts) or "none"} | rewrote {changed or "none"}', flush=True)
 
 
 if __name__ == '__main__':

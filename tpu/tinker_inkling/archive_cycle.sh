@@ -28,7 +28,9 @@ while true; do
   # a store's newest two (nor started-from by a kept one) and whose update-two-later is > 4 h old; export via the same
   # key, then verify GCS size + delete (state + sampler, owner key) in one step on w-3. Sequential after the run exports
   # so only one export client is open at a time.
-  scp -q "${S[@]}" "$O/publish_owned.py" "gcpuser@$W3:/tmp/" && ssh "${S[@]}" "gcpuser@$W3" "cd ~/inkling-runs && \
+  # PAUSED 12-01 21:4xZ (step-20 plan item 0c): finished MOMO-train blocks get EXTENDED 78 -> 144, so every MOMO store's
+  # Tinker checkpoints stay. Re-enable with MOMO_OFFLOAD=1 in the unit env.
+  [[ "${MOMO_OFFLOAD:-0}" == 1 ]] && scp -q "${S[@]}" "$O/publish_owned.py" "gcpuser@$W3:/tmp/" && ssh "${S[@]}" "gcpuser@$W3" "cd ~/inkling-runs && \
     python3 ~/inkling-momo/ops/momo_offload.py list > /tmp/momo_list_$ts.txt && if [ -s /tmp/momo_list_$ts.txt ]; then \
     ./venv/bin/python -W ignore /tmp/publish_owned.py < /tmp/momo_list_$ts.txt > /dev/null 2>&1; \
     timeout 7200 ./venv/bin/python -W ignore ops/export_batch.py ${EXPORT_KEY:-TONY} ${GCS%/*}/tinker-momo-archive \
