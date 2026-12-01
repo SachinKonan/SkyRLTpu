@@ -31,7 +31,7 @@ GET /status -> {update, newest_sampler, streaming, dirty, counts, persisted_grou
 """
 from __future__ import annotations
 
-import argparse, asyncio, hashlib, json, os, pickle, re, sys, threading, time
+import argparse, asyncio, contextlib, fcntl, hashlib, json, os, pickle, re, sys, threading, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -90,41 +90,87 @@ def _pid_alive(pid):
         return True
 
 
-def _claim_key(key):
-    """Atomically claim KEY for this process. True if claimed (or already ours); stale claims of dead pids are cleared."""
+COOLDOWN_S = float(os.environ.get('INKLING_TRAIN_KEY_COOLDOWN_S', 1800))
+MAX_FAILOVERS = int(os.environ.get('INKLING_TRAIN_MAX_FAILOVERS', 3))   # per /train call (streaming ones count too)
+
+
+@contextlib.contextmanager
+def _claim_lock():
+    """Host-wide lock (flock on CLAIM_DIR/.lock) around every read-modify-write of the claim files."""
+    os.makedirs(CLAIM_DIR, exist_ok=True)
+    fd = os.open(os.path.join(CLAIM_DIR, '.lock'), os.O_CREAT | os.O_RDWR, 0o644)
     try:
-        os.makedirs(CLAIM_DIR, exist_ok=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _read_claim(f):
+    """{} (no claim) | {'pid': N} (live claim) | {'pid': N, 'tombstone': ts} (key left after a stall: blocked for every
+    shim until ts + COOLDOWN_S, since the abandoned session may still hold a training slot there)."""
+    try:
+        txt = open(f).read().strip()
     except OSError:
-        return True                                              # no shared dir: cannot coordinate, do not block
-    f = os.path.join(CLAIM_DIR, key)
-    for _ in range(2):
-        try:
-            fd = os.open(f, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            os.write(fd, str(os.getpid()).encode()); os.close(fd)
-            return True
-        except FileExistsError:
-            try:
-                pid = int(open(f).read().strip() or 0)
-            except (OSError, ValueError):
-                pid = 0
-            if pid == os.getpid():
-                return True
-            if pid and _pid_alive(pid):
-                return False
-            try:
-                os.remove(f)                                     # stale claim of a dead process
-            except OSError:
-                pass
-    return False
-
-
-def _release_key(key):
-    f = os.path.join(CLAIM_DIR, key)
+        return {}
     try:
-        if int(open(f).read().strip() or 0) == os.getpid():
-            os.remove(f)
-    except (OSError, ValueError):
+        d = json.loads(txt)
+        return d if isinstance(d, dict) else {'pid': int(d)}
+    except ValueError:
+        return {}
+
+
+def _write_claim(f, d):
+    tmp = f'{f}.tmp{os.getpid()}'
+    with open(tmp, 'w') as fh:
+        json.dump(d, fh)
+    os.replace(tmp, f)
+
+
+def _claim_key(key):
+    """Claim KEY for this process under the host-wide lock. True if claimed (or already ours). Taken: a live other
+    process's claim, or a tombstone younger than COOLDOWN_S (ours included). Dead pids' claims and old tombstones are
+    replaced. No shared dir -> cannot coordinate -> True."""
+    try:
+        with _claim_lock():
+            f = os.path.join(CLAIM_DIR, key)
+            cur = _read_claim(f)
+            if cur.get('tombstone') is not None:
+                if time.time() - float(cur['tombstone']) < COOLDOWN_S:
+                    return False
+            elif cur.get('pid') == os.getpid():
+                return True
+            elif cur.get('pid') and _pid_alive(int(cur['pid'])):
+                return False
+            _write_claim(f, {'pid': os.getpid()})
+            return True
+    except OSError:
+        return True
+
+
+def _release_key(key, tombstone=False):
+    """Give up OUR claim on KEY: removed, or (after a stall) turned into a tombstone that blocks KEY for all shims for
+    COOLDOWN_S."""
+    try:
+        with _claim_lock():
+            f = os.path.join(CLAIM_DIR, key)
+            if _read_claim(f).get('pid') != os.getpid():
+                return
+            if tombstone:
+                _write_claim(f, {'pid': os.getpid(), 'tombstone': time.time()})
+            else:
+                os.remove(f)
+    except OSError:
         pass
+
+
+def _next_free_key(exclude):
+    """Claim the best pool key not in EXCLUDE (and not taken/tombstoned); None if none."""
+    for k in _train_pool():
+        if k not in exclude and _claim_key(k):
+            return k
+    return None
 
 
 def _train_pool():
@@ -162,6 +208,7 @@ class Trainer:
         if overrides:
             meta['overrides'] = overrides                        # part of the store's identity: a restart must match
         mf = self.meta_file = self.store / 'meta.json'
+        old = None
         if mf.exists():
             old = json.load(open(mf))
             # The training KEY is not part of the store's identity (2026-12-01 failover): the store's meta.key is the key
@@ -173,15 +220,29 @@ class Trainer:
                 _log(f'meta.json key {old["key"]} wins over --key {owner_key} (key_history: '
                      f'{[h.get("to") for h in old.get("key_history", [])]})')
                 self.owner_key = old['key']
-        else:
-            json.dump(dict(meta, created=_now()), open(mf, 'w'), indent=1)
+        # Claim the training key BEFORE writing anything: a taken / tombstoned key -> the next free pool key (logged and
+        # recorded in meta), so a Restart=always unit never loops on SystemExit.
         if not _claim_key(self.owner_key) and os.environ.get('INKLING_ALLOW_SHARED_TRAIN_KEY') != '1':
-            raise SystemExit(f'training key {self.owner_key} is claimed by another live trainer '
-                             f'({CLAIM_DIR}/{self.owner_key}); never two of our trainers on one key')
+            taken = self.owner_key
+            new = _next_free_key({taken})
+            if new is None:
+                raise SystemExit(f'training key {taken} is taken ({CLAIM_DIR}/{taken}) and no free pool key '
+                                 f'({_train_pool()}); never two of our trainers on one key')
+            _log(f'STARTUP FAILOVER training key {taken} -> {new}: {taken} is claimed by another live trainer or '
+                 f'tombstoned after a stall')
+            self.owner_key = new
+            if old is not None:
+                old.setdefault('key_history', []).append({'from': taken, 'to': new, 'at': _now(),
+                                                          'why': 'startup: key taken or tombstoned'})
+                old['key'] = new
+                _write_claim(str(mf), old)
+        if old is None:
+            json.dump(dict(meta, key=self.owner_key, created=_now()), open(mf, 'w'), indent=1)
         self.ledger = self.store / 'updates.jsonl'
         self.tc = None                     # tinker TrainingClient (lazy; resumed from self.state_path)
         self.service_client = None
-        self.failed_keys = {}              # key -> time it last stalled (not re-chosen for 30 min)
+        self.failovers = 0                 # failovers since the start of the current /train call (cap MAX_FAILOVERS)
+        self.fb_progress = time.time()     # last time the forward_backward queue made progress (stall clock)
         self.lock = asyncio.Lock()
         last = self._last_row()
         self.update = last['update'] if last else 0
@@ -365,24 +426,23 @@ class Trainer:
     async def _failover(self, why):
         """Move training to the next free pool key. The old client is abandoned (never used again); the caller rebuilds
         from the current version's state on the new key, so nothing is applied twice and no persisted group is lost."""
-        old, now = self.owner_key, time.time()
-        self.failed_keys[old] = now
+        old = self.owner_key
+        if self.failovers >= MAX_FAILOVERS:                     # bounded: a Tinker-wide hang must not walk every org
+            self.tc, self.dirty = None, True
+            raise TrainStall(f'{why}; failover budget ({MAX_FAILOVERS} per /train) exhausted, MOMO retries later')
         if self.state_path and self.publish:                    # make sure the new org can load v's state (best effort)
             try:
                 await asyncio.wait_for(self._publish(self.state_path, rotation=False), 120)
             except Exception:  # noqa: BLE001
                 pass
-        new = None
-        for k in _train_pool():
-            if k == old or now - self.failed_keys.get(k, 0) < 1800:
-                continue
-            if _claim_key(k):
-                new = k
-                break
+        new = _next_free_key({old})
         if new is None:
             self.tc, self.dirty = None, True
             raise TrainStall(f'{why}; no free training key to fail over to (pool {_train_pool()})')
-        _release_key(old)
+        self.failovers += 1
+        # The abandoned session may still hold a slot on OLD: tombstone it so no shim (this one included) trains there
+        # for COOLDOWN_S.
+        _release_key(old, tombstone=True)
         self.owner_key, self.tc, self.service_client, self.dirty = new, None, None, True
         m = json.load(open(self.meta_file))
         m.setdefault('key_history', []).append({'from': old, 'to': new, 'at': _now(), 'why': f'failover: {why}'})
@@ -517,8 +577,21 @@ class Trainer:
 
     async def _consume(self, fut, what):
         from ttt_discover.rl.train import consume_forward_backward
+        # Stall clock = time since the forward_backward QUEUE last made progress (any group finished, or this group was
+        # enqueued), not since this group was queued: a burst queued behind earlier groups is not a stall.
+        task = asyncio.ensure_future(consume_forward_backward(fut))
+        t_enq = time.time()
         try:
-            await self._guard(consume_forward_backward(fut), f'forward_backward {what}')
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=min(30.0, TRAIN_STALL_S))
+                if done:
+                    task.result()
+                    self.fb_progress = time.time()
+                    break
+                if time.time() - max(t_enq, self.fb_progress) > TRAIN_STALL_S:
+                    task.cancel()
+                    raise TrainStall(f'forward_backward {what}: no queue progress for > {TRAIN_STALL_S:.0f}s on key '
+                                     f'{self.owner_key}')
         except Exception as e:  # noqa: BLE001  (incl. TrainStall: the rebuild at /train fails over if the key still stalls)
             self.dirty = True
             _log(f'forward_backward for {what} failed -> rebuild at /train: {type(e).__name__}: {str(e)[:300]}')
@@ -550,6 +623,7 @@ class Trainer:
             raise BadRequest('job_ids is empty')
         key = hashlib.sha256(json.dumps(sorted(job_ids)).encode()).hexdigest()[:16]
         async with self.lock:
+            self.failovers = 0          # failover budget: MAX_FAILOVERS for this /train (rebuild + client + optim/save)
             # 1. already applied -> recorded result
             for r in self._rows():
                 if r.get('jobs_key') == key:

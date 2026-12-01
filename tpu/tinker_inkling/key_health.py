@@ -79,9 +79,21 @@ def cycle():
     # trainers that failed over hold a claim on their CURRENT key (inkling_momo_train_stream.py); --key may be stale
     claim_dir = os.environ.get('INKLING_TRAIN_CLAIM_DIR', '/dev/shm/inkling-trainer-claims')
     for k in (os.listdir(claim_dir) if os.path.isdir(claim_dir) else []):
+        if k.startswith('.') or '.tmp' in k:
+            continue
         try:
-            os.kill(int(open(os.path.join(claim_dir, k)).read().strip()), 0)
+            txt = open(os.path.join(claim_dir, k)).read().strip()
+            d = json.loads(txt)
+            d = d if isinstance(d, dict) else {'pid': int(d)}
+        except (OSError, ValueError):
+            continue
+        if d.get('tombstone') is not None or not d.get('pid'):
+            continue                                   # a stalled-and-left key, not a live trainer
+        try:
+            os.kill(int(d['pid']), 0)
             trainers.add(k)
+        except PermissionError:
+            trainers.add(k)                            # exists, owned by another user: alive
         except (OSError, ValueError):
             pass
     shared = [k for k in healthy if k not in trainers and k not in run_keys]

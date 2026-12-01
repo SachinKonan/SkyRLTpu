@@ -161,7 +161,7 @@ def _write_inflight():
         with _inflight_lock:
             snap = {k: v for k, v in _inflight.items() if v}
         f = os.path.join(INFLIGHT_DIR, f'{os.getpid()}.json')
-        tmp = f'{f}.tmp'
+        tmp = f'{f}.tmp{os.getpid()}.{threading.get_ident()}'   # heartbeat thread + event loop never share a tmp
         with open(tmp, 'w') as fh:
             json.dump(snap, fh)
         os.replace(tmp, f)
