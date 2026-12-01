@@ -18,7 +18,10 @@ def gsize(obj):
 
 
 for run, step, state in items:
-    dest = f'{root}/{run}/{step}'
+    # 2026-12-01 (Fable review): the destination names the state's session uuid, so "already in GCS" can only ever mean
+    # THIS exact state was exported (a re-used run name or a re-done step gets its own folder). Older archives (before
+    # this change) live at RUN/STEP and are tracked by their ledger rows' state paths.
+    dest = f'{root}/{run}/{step}-{state.split("//")[1].split(":")[0][:8]}'
     out = dict(run=run, step=step, state=state, dest=dest, key=k)
     t0 = time.time()
     try:
