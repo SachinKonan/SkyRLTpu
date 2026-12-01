@@ -15,7 +15,7 @@ A `{"op": "ping"}` request answers {"status": "ready", ...} without touching the
 chip, and `{"op": "shutdown"}` stops the service.
 """
 from __future__ import annotations
-import argparse, json, os, socket, sys, time, traceback
+import argparse, json, os, socket, sys, threading, time, traceback
 from pathlib import Path
 
 import numpy as np
@@ -70,6 +70,27 @@ def metrics_line(request, response, state):
     }
 
 
+# How far past the window's own wall limit a grade may run before this worker gives up
+# on it. run_window bounds what it can see -- the candidate's messages and its own tool
+# calls -- but not a single on-device call that never returns. Past this the worker can
+# no longer be trusted to be idle, so it answers 'timeout' and exits; the supervisor
+# restarts it (~75 s) and the chip comes back. Without it the thread stays wedged, the
+# client waits out its own longer timeout, and the grade is charged to the farm as an
+# infrastructure fault instead of to the rule.
+HARD_DEADLINE_MARGIN_S = 120
+
+
+def _timeout_response(limit_s, state):
+    record = {'status': 'timeout', 'days': 0,
+              'failure': {'status': 'timeout',
+                          'message': f'the rule did not finish within {limit_s:.0f} s',
+                          'where': 'window',
+                          'hint': 'do less work per morning: fewer tool calls, '
+                                  'fewer replayed days, smaller intermediates'}}
+    return {'status': 'timeout', 'reward': 0.,
+            'feedback': fb.render(record, state['calibration']), 'record': record}
+
+
 def serve_one(request, state):
     source = request.get('source') or ''
     if len(source) > state['source_cap']:
@@ -81,9 +102,26 @@ def serve_one(request, state):
         return {'status': 'invalid_output', 'reward': 0.,
                 'feedback': fb.render(record, state['calibration']), 'record': record}
     t0 = time.time()
-    record = run_window(state['store'], state['workers'], source=source,
-                        secret=state['secret'], pass_cap=state['pass_cap'],
-                        wall_limit_s=state['wall_limit_s'])
+    box = {}
+
+    def work():
+        try:
+            box['record'] = run_window(state['store'], state['workers'], source=source,
+                                       secret=state['secret'], pass_cap=state['pass_cap'],
+                                       wall_limit_s=state['wall_limit_s'])
+        except BaseException as exc:                      # re-raised on the main thread
+            box['error'] = exc
+
+    hard = (state['wall_limit_s'] or 0) + HARD_DEADLINE_MARGIN_S
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(hard if state['wall_limit_s'] else None)
+    if thread.is_alive():
+        state['abandoned'] = True                         # main() exits after replying
+        return _timeout_response(hard, state)
+    if 'error' in box:
+        raise box['error']
+    record = box['record']
     record['grade_wall_s'] = time.time() - t0
     record['label'] = request.get('label', '')
     reward = 0.
@@ -198,6 +236,17 @@ def main():
                     (args.record_dir / f'{name}.json').write_text(
                         json.dumps(response.get('record', {}), indent=2) + '\n')
                 stream.write((json.dumps(response) + '\n').encode())
+                if state.get('abandoned'):
+                    # A grade is still running on the chip and cannot be cancelled, so
+                    # this process must go. The reply above is already flushed.
+                    print('ABANDONED ' + json.dumps(
+                        {'event': 'abandoned_grade', 'chip': state['chip'],
+                         'request_id': request.get('request_id'),
+                         'hard_deadline_s': (state['wall_limit_s'] or 0)
+                                            + HARD_DEADLINE_MARGIN_S}), flush=True)
+                    stream.flush()
+                    connection.close()
+                    os._exit(3)
 
 
 if __name__ == '__main__':

@@ -298,6 +298,24 @@ class Evaluator:
                         if not exc.where:
                             exc.where = f"tools.{message['op']}, {worker.arch}"
                         raise
+                    except Exception as exc:
+                        # Anything else a tool call raises came from what this rule
+                        # asked for -- a shape the tool cannot take, a value that
+                        # breaks it. Reported raw it escapes as an evaluator fault,
+                        # which the farm calls infrastructure and regrades elsewhere,
+                        # so a rule that trips it costs grade slots and ends up
+                        # dropped rather than scored. Charge it to the rule.
+                        # The exception is the device running out of memory, which
+                        # the handle budget already charges when a rule causes it:
+                        # anything left is the chip's state, not this rule's doing,
+                        # and must stay infrastructure so it is regraded, not zeroed.
+                        if 'RESOURCE_EXHAUSTED' in str(exc) or 'out of memory' in str(exc).lower():
+                            raise
+                        raise CandidateError(
+                            'invalid_output', f'{type(exc).__name__}: {exc}',
+                            where=f"tools.{message['op']}, {worker.arch}",
+                            hint='check the shapes, dtypes and values you pass to '
+                                 'tools against what the prompt specifies') from exc
                     reply = {'kind': 'ok', 'value': value}
                 except CandidateError as exc:
                     # Fatal by construction: the candidate must not be able to

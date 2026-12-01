@@ -44,13 +44,26 @@ class Handle:
 class HandleTable:
     """Opaque per-grade nonces. Never date-derived, so a handle carries no clock."""
 
-    def __init__(self):
+    def __init__(self, byte_budget=None):
         self._by_id: dict[str, Handle] = {}
+        # Handles made during a morning are only dropped by retain() at its end, so a
+        # rule that keeps calling tools can pin unbounded HBM. Past the chip's capacity
+        # the allocator does not fail fast: it thrashes, and the worker stops answering
+        # until the client's own timeout fires, which costs a whole grade slot and is
+        # reported as an infrastructure fault rather than as this rule's own cost.
+        self._byte_budget = byte_budget
 
     def put(self, kind, value, read_only=False):
         nonce = secrets.token_hex(12)
         nbytes = sum(int(np.asarray(x).size) * 4
                      for x in jax.tree_util.tree_leaves(value)) if kind != 'opaque' else 0
+        if self._byte_budget and self.device_bytes() + nbytes > self._byte_budget:
+            raise CandidateError(
+                'resource_exceeded',
+                f'tool results still in use are {(self.device_bytes() + nbytes) / 2 ** 30:.1f} GiB; '
+                f'limit {self._byte_budget / 2 ** 30:.1f} GiB',
+                hint='keep fewer intermediate results alive in one morning: reuse or '
+                     'overwrite them instead of building a long chain of tool calls')
         self._by_id[nonce] = Handle(kind, value, nbytes, read_only)
         return {'__handle__': nonce}
 

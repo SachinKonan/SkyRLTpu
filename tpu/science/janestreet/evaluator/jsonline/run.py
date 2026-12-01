@@ -34,11 +34,18 @@ def _group_drift(params, initial):
             'out': norms(lambda p: kinds(p, 'out'))}
 
 
+# Live tool results a rule may pin at once, as a multiple of one params tree. A rule
+# needs params, initial, grads, the AdamW moments and its own memory (<= 3x) alive
+# together, which is about 10x; this leaves room for that and stops a runaway chain.
+HANDLE_BYTE_MULTIPLE = 32
+
+
 def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
                wall_limit_s=None, python=None, address_space_gib=6,
                check_determinism=True):
     """Score one rule (or no adaptation, when `source` is None) over the window."""
-    handles = HandleTable()
+    budget = HANDLE_BYTE_MULTIPLE * max(w.param_bytes for w in workers.values())
+    handles = HandleTable(byte_budget=budget)
     ev = Evaluator(store, workers, handles, secret, pass_cap, wall_limit_s)
     for w in workers.values():
         w.params = w.initial

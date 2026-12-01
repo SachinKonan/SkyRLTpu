@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 from . import settings as S
+from .evaluator.jsonline.wire_unix import WorkerUnavailable, exchange
 
 try:
     from tpu.science.math_grade import GradingInfrastructureFailure
@@ -74,18 +75,6 @@ def acquire(name, deadline):
         time.sleep(0.5)
 
 
-def exchange(path, request, timeout):
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(timeout)
-        conn.connect(str(path))
-        with conn.makefile('rwb', buffering=0) as stream:
-            stream.write((json.dumps(request) + '\n').encode())
-            line = stream.readline()
-    if not line:
-        raise ConnectionError('worker closed the connection without a verdict')
-    return json.loads(line)
-
-
 def grade_janestreet_admitted(spec, families=None, root=None):
     """spec: source, window ('search' | 'reward'), request_id, admission_timeout_s, family_sha256."""
     name = spec.get('window') or 'search'
@@ -102,9 +91,11 @@ def grade_janestreet_admitted(spec, families=None, root=None):
         request = dict(request_id=spec.get('request_id') or '', source=spec['source'], label=spec.get('label', ''))
         try:
             response = exchange(S.socket_path(chip), request, timeout=S.window(name)['wall_limit_s'] + S.GRADE_MARGIN_S)
-        except (OSError, ValueError) as exc:
-            raise GradingInfrastructureFailure(f'janestreet worker on chip {chip} failed mid-grade: '
-                                               f'{type(exc).__name__}: {exc}') from exc
+        except WorkerUnavailable as exc:
+            raise GradingInfrastructureFailure(f'janestreet worker on chip {chip} did not answer: {exc}') from exc
+        except ValueError as exc:
+            raise GradingInfrastructureFailure(f'janestreet worker on chip {chip} sent an unreadable verdict: '
+                                               f'{exc}') from exc
         status = response.get('status')
         if status in INFRA_STATUSES or status is None:
             raise GradingInfrastructureFailure(f'janestreet evaluator failure ({status}) on chip {chip}: '
