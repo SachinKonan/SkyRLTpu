@@ -20,6 +20,8 @@ if os.path.exists(f'{R}/adapter_archive.jsonl'):
             a = json.loads(l)
             if a.get('ok'):
                 done.add(a['state'])
+            elif 'not found' in a.get('error', '').lower():
+                gone.add(a['state'])   # already deleted from Tinker (pre-archive keep-from-10 prunes, 11-29): don't retry
         except Exception:  # noqa: BLE001
             pass
 cands, _ = ckpt_policy.candidates()
