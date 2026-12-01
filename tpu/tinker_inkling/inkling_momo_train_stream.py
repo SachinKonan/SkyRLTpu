@@ -65,6 +65,91 @@ def _log(msg):
     print(f'{_now()} {msg}', file=sys.stderr, flush=True)
 
 
+# ---------- training-key failover (2026-12-01, user: "rotate through everyone's keys") ----------
+# Owners' own sessions can fill a key's training slots ("concurrent training clients rate limit hit"): Tinker then just
+# PAUSES our call. A watchdog bounds every training call; on a stall the trainer claims the next free pool key and
+# rebuilds there from the current version's published state (the existing _rebuild path: fresh client + re-stream of every
+# persisted group of the version), then retries. Claims (CLAIM_DIR/<key> = pid) keep <= 1 of our trainers per key.
+TRAIN_STALL_S = float(os.environ.get('INKLING_TRAIN_STALL_S', 600))
+CLAIM_DIR = os.environ.get('INKLING_TRAIN_CLAIM_DIR', '/dev/shm/inkling-trainer-claims')
+OPS_DIR = os.path.dirname(os.path.abspath(S.__file__))
+DEBUG_STALL_KEY = os.environ.get('INKLING_DEBUG_STALL_KEY')   # TEST ONLY: training calls on this key hang
+
+
+class TrainStall(Exception):
+    pass
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _claim_key(key):
+    """Atomically claim KEY for this process. True if claimed (or already ours); stale claims of dead pids are cleared."""
+    try:
+        os.makedirs(CLAIM_DIR, exist_ok=True)
+    except OSError:
+        return True                                              # no shared dir: cannot coordinate, do not block
+    f = os.path.join(CLAIM_DIR, key)
+    for _ in range(2):
+        try:
+            fd = os.open(f, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            os.write(fd, str(os.getpid()).encode()); os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                pid = int(open(f).read().strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if pid == os.getpid():
+                return True
+            if pid and _pid_alive(pid):
+                return False
+            try:
+                os.remove(f)                                     # stale claim of a dead process
+            except OSError:
+                pass
+    return False
+
+
+def _release_key(key):
+    f = os.path.join(CLAIM_DIR, key)
+    try:
+        if int(open(f).read().strip() or 0) == os.getpid():
+            os.remove(f)
+    except (OSError, ValueError):
+        pass
+
+
+def _train_pool():
+    """Keys a trainer may fail over to, best first: INKLING_TRAIN_POOL, else every ~/.tinker_keys name minus
+    ops/key_pool.json run_keys/exclude; ordered by the latest ops/key_health.json probe (healthy fastest first)."""
+    env = os.environ.get('INKLING_TRAIN_POOL')
+    if env:
+        keys = [k.strip() for k in env.split(',') if k.strip()]
+    else:
+        import glob as _glob
+        keys = sorted(os.path.basename(p) for p in _glob.glob(os.path.expanduser('~/.tinker_keys/*'))
+                      if re.fullmatch(r'[A-Za-z0-9_]+', os.path.basename(p)))
+        try:
+            pool = json.load(open(os.path.join(OPS_DIR, 'key_pool.json')))
+            drop = set(pool.get('run_keys', {})) | set(pool.get('exclude', []))
+            keys = [k for k in keys if k not in drop]
+        except (OSError, ValueError):
+            pass
+    try:
+        probe = json.load(open(os.path.join(OPS_DIR, 'key_health.json'))).get('probe_s', {})
+    except (OSError, ValueError):
+        probe = {}
+    return sorted(keys, key=lambda k: (0, probe[k]) if isinstance(probe.get(k), (int, float)) else (1, 0))
+
+
 class Trainer:
     def __init__(self, problem, env_txt, base_state, base_sampler, owner_key, publish, tag, adapter, overrides=None):
         self.problem, self.owner_key, self.publish, self.tag = problem, owner_key, publish, tag
@@ -76,17 +161,27 @@ class Trainer:
         meta = dict(base_state=base_state, base_sampler=base_sampler, adapter=adapter, key=owner_key, env_txt=env_txt)
         if overrides:
             meta['overrides'] = overrides                        # part of the store's identity: a restart must match
-        mf = self.store / 'meta.json'
+        mf = self.meta_file = self.store / 'meta.json'
         if mf.exists():
             old = json.load(open(mf))
-            diff = {k: (old.get(k), v) for k, v in meta.items() if old.get(k) != v}
+            # The training KEY is not part of the store's identity (2026-12-01 failover): the store's meta.key is the key
+            # the trainer last used (a failover or a manual rekey writes it), and it wins over --key on a restart.
+            diff = {k: (old.get(k), v) for k, v in meta.items() if k != 'key' and old.get(k) != v}
             if diff:
                 raise SystemExit(f'store {self.store} was started with a different setup {diff}; use a new --tag')
+            if old.get('key') and old['key'] != owner_key:
+                _log(f'meta.json key {old["key"]} wins over --key {owner_key} (key_history: '
+                     f'{[h.get("to") for h in old.get("key_history", [])]})')
+                self.owner_key = old['key']
         else:
             json.dump(dict(meta, created=_now()), open(mf, 'w'), indent=1)
+        if not _claim_key(self.owner_key) and os.environ.get('INKLING_ALLOW_SHARED_TRAIN_KEY') != '1':
+            raise SystemExit(f'training key {self.owner_key} is claimed by another live trainer '
+                             f'({CLAIM_DIR}/{self.owner_key}); never two of our trainers on one key')
         self.ledger = self.store / 'updates.jsonl'
         self.tc = None                     # tinker TrainingClient (lazy; resumed from self.state_path)
         self.service_client = None
+        self.failed_keys = {}              # key -> time it last stalled (not re-chosen for 30 min)
         self.lock = asyncio.Lock()
         last = self._last_row()
         self.update = last['update'] if last else 0
@@ -225,7 +320,7 @@ class Trainer:
 
         async def one_parent(idx, parent):
             k = S._pick_key(sampler_path, api_key)
-            S._inflight[k] = S._inflight.get(k, 0) + n
+            S._inflight_add(k, n)
             try:
                 client = await S._sampling_client(sampler_path, k)
                 policy = InklingTwoPhaseTokenCompleter(
@@ -236,7 +331,7 @@ class Trainer:
                 b = Builder(parent)
                 group = await do_group_rollout(b, policy, 0)
             finally:
-                S._inflight[k] -= n
+                S._inflight_add(k, -n)
             if job_id and group is not None:
                 self._spawn_stream(group, job_id, idx, sampler_path)   # graded: stream it now
             children = []
@@ -256,14 +351,79 @@ class Trainer:
         return [c for _, c in res]
 
     # ---------- training ----------
+    async def _guard(self, aw, what):
+        """Bound one Tinker training call; a stall (e.g. 'concurrent training clients rate limit' pauses) -> TrainStall."""
+        try:
+            return await asyncio.wait_for(aw, TRAIN_STALL_S)
+        except asyncio.TimeoutError:
+            raise TrainStall(f'{what} stalled > {TRAIN_STALL_S:.0f}s on key {self.owner_key}') from None
+
+    async def _debug_stall(self):
+        if DEBUG_STALL_KEY and self.owner_key == DEBUG_STALL_KEY:      # TEST ONLY
+            await asyncio.sleep(10 ** 6)
+
+    async def _failover(self, why):
+        """Move training to the next free pool key. The old client is abandoned (never used again); the caller rebuilds
+        from the current version's state on the new key, so nothing is applied twice and no persisted group is lost."""
+        old, now = self.owner_key, time.time()
+        self.failed_keys[old] = now
+        if self.state_path and self.publish:                    # make sure the new org can load v's state (best effort)
+            try:
+                await asyncio.wait_for(self._publish(self.state_path, rotation=False), 120)
+            except Exception:  # noqa: BLE001
+                pass
+        new = None
+        for k in _train_pool():
+            if k == old or now - self.failed_keys.get(k, 0) < 1800:
+                continue
+            if _claim_key(k):
+                new = k
+                break
+        if new is None:
+            self.tc, self.dirty = None, True
+            raise TrainStall(f'{why}; no free training key to fail over to (pool {_train_pool()})')
+        _release_key(old)
+        self.owner_key, self.tc, self.service_client, self.dirty = new, None, None, True
+        m = json.load(open(self.meta_file))
+        m.setdefault('key_history', []).append({'from': old, 'to': new, 'at': _now(), 'why': f'failover: {why}'})
+        m['key'] = new
+        tmp = f'{self.meta_file}.tmp'
+        json.dump(m, open(tmp, 'w'), indent=1)
+        os.replace(tmp, self.meta_file)
+        _log(f'FAILOVER training key {old} -> {new} (update {self.update}, state {self.state_path}): {why}')
+
+    async def _create_tc(self):
+        await self._debug_stall()
+        return await self.service_client.create_training_client_from_state_with_optimizer_async(self.state_path)
+
     async def _client(self):
-        if self.tc is None:
+        while self.tc is None:
             import tinker
             self.service_client = self.service_client or tinker.ServiceClient(api_key=S._resolve_key(self.owner_key))
             t0 = time.time()
-            self.tc = await self.service_client.create_training_client_from_state_with_optimizer_async(self.state_path)
-            _log(f'training client resumed from {self.state_path} in {time.time() - t0:.0f}s (update {self.update})')
+            try:
+                self.tc = await self._guard(self._create_tc(), f'training client creation from {self.state_path}')
+            except TrainStall as e:
+                await self._failover(str(e))                     # raises TrainStall when no key is left
+                continue
+            _log(f'training client resumed from {self.state_path} on key {self.owner_key} in {time.time() - t0:.0f}s '
+                 f'(update {self.update})')
         return self.tc
+
+    async def _fb(self, tc, data_D):
+        from ttt_discover.rl.train import enqueue_forward_backward, consume_forward_backward
+        await self._debug_stall()
+        return await consume_forward_backward(await enqueue_forward_backward(tc, data_D, self._loss_fn()))
+
+    async def _optim(self, tc, lr):
+        from ttt_discover.rl.train import enqueue_optim_step, consume_optim_step
+        await self._debug_stall()
+        return await consume_optim_step(await enqueue_optim_step(tc, lr))
+
+    async def _save(self, tc, name, sampler):
+        await self._debug_stall()
+        f = tc.save_weights_for_sampler_async if sampler else tc.save_state_async
+        return await (await f(name)).result_async()
 
     def _loss_fn(self):
         return os.environ.get('TTD_LOSS_FN', 'importance_sampling')
@@ -329,7 +489,8 @@ class Trainer:
                 if self.dirty:
                     return                                       # the rebuild at /train re-streams every persisted group
                 tc = await self._client()
-                fut = await enqueue_forward_backward(tc, data_D, self._loss_fn())
+                await self._debug_stall()
+                fut = await self._guard(enqueue_forward_backward(tc, data_D, self._loss_fn()), f'enqueue fb {path.name}')
                 self.fb_tasks.append(asyncio.create_task(self._consume(fut, path.name)))
         except Exception as e:  # noqa: BLE001
             if persisted:
@@ -357,32 +518,34 @@ class Trainer:
     async def _consume(self, fut, what):
         from ttt_discover.rl.train import consume_forward_backward
         try:
-            await consume_forward_backward(fut)
-        except Exception as e:  # noqa: BLE001
+            await self._guard(consume_forward_backward(fut), f'forward_backward {what}')
+        except Exception as e:  # noqa: BLE001  (incl. TrainStall: the rebuild at /train fails over if the key still stalls)
             self.dirty = True
             _log(f'forward_backward for {what} failed -> rebuild at /train: {type(e).__name__}: {str(e)[:300]}')
 
     async def _rebuild(self, files=None):
         """Fresh client from v's saved state (with optimizer) + re-stream the given persisted groups of v (default: all),
         sequentially. /train passes the set persisted BEFORE its cut, so late groups never enter that update."""
-        from ttt_discover.rl.train import enqueue_forward_backward, consume_forward_backward
         self.dirty = True
-        self.tc = None
-        tc = await self._client()
         files = sorted(self._vdir().glob('*.pkl')) if files is None else list(files)
-        n_datums = 0
-        for f in files:
-            group = await asyncio.to_thread(self._unpickle, f)
-            data_D, _ = await self._prep([group])
-            fut = await enqueue_forward_backward(tc, data_D, self._loss_fn())
-            await consume_forward_backward(fut)
-            n_datums += len(data_D)
+        while True:                                          # a stall -> fail over and start the re-stream again
+            self.tc = None
+            try:
+                tc = await self._client()
+                n_datums = 0
+                for f in files:
+                    group = await asyncio.to_thread(self._unpickle, f)
+                    data_D, _ = await self._prep([group])
+                    await self._guard(self._fb(tc, data_D), f'rebuild forward_backward {f.name}')
+                    n_datums += len(data_D)
+                break
+            except TrainStall as e:
+                await self._failover(str(e))
         self.counts['streamed'], self.counts['datums'] = len(files), n_datums
         self.dirty = False
         _log(f'rebuilt v{self.update}: re-streamed {len(files)} persisted groups ({n_datums} datums)')
 
     async def train(self, job_ids, base_sampler_path=None, expected_update=None):
-        from ttt_discover.rl.train import enqueue_optim_step, consume_optim_step
         if not job_ids:
             raise BadRequest('job_ids is empty')
         key = hashlib.sha256(json.dumps(sorted(job_ids)).encode()).hexdigest()[:16]
@@ -442,17 +605,34 @@ class Trainer:
                 # 5. optim + saves; any failure discards the client (the retry rebuilds: never a double step)
                 lr = float(self.env['LEARNING_RATE'])   # per-run keys stay out of os.environ (inkling_sample.RUN_ONLY)
                 nxt = self.update + 1
-                name = f'momo-{self.tag}-{nxt:04d}-{int(time.time())}'   # unique per attempt
-                try:
-                    tc = await self._client()
-                    await consume_optim_step(await enqueue_optim_step(tc, lr))
-                    st = await (await tc.save_state_async(name)).result_async()
-                    sp = await (await tc.save_weights_for_sampler_async(name)).result_async()
-                except BaseException:
+                for attempt in range(3):
+                    name = f'momo-{self.tag}-{nxt:04d}-{int(time.time())}'   # unique per attempt
+                    try:
+                        tc = await self._client()
+                        await self._guard(self._optim(tc, lr), 'optim_step')
+                        st = await self._guard(self._save(tc, name, sampler=False), 'save_state')
+                        sp = await self._guard(self._save(tc, name, sampler=True), 'save_weights_for_sampler')
+                        break
+                    except TrainStall as e:
+                        # The stalled client is abandoned (it may still step server-side; it is never saved or used):
+                        # the new key rebuilds v from its saved state + the cut's groups and steps exactly once.
+                        _log(f'/train {e}; failing over and rebuilding v{self.update} (attempt {attempt + 1})')
+                        try:
+                            await self._failover(str(e))
+                            await self._rebuild(cut_files)
+                        except BaseException:
+                            self.tc = None
+                            self.dirty = True
+                            raise
+                    except BaseException:
+                        self.tc = None
+                        self.dirty = True
+                        _log(f'/train optim or save failed: client discarded; the retry rebuilds v{self.update}')
+                        raise
+                else:
                     self.tc = None
                     self.dirty = True
-                    _log(f'/train optim or save failed: client discarded; the retry rebuilds v{self.update}')
-                    raise
+                    raise TrainStall(f'/train optim/save stalled on 3 keys; the retry rebuilds v{self.update}')
                 row.update(update=nxt, sampler_path=sp.path, state_path=st.path, lr=lr, published=False,
                            seconds=round(time.time() - t0, 1))
                 try:

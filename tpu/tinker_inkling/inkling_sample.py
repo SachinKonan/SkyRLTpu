@@ -18,7 +18,7 @@ api_key may be the raw key or a key NAME ('1', '2', '3', 'TAI', 'HARISH') resolv
 """
 from __future__ import annotations
 
-import asyncio, json, os, re, subprocess, sys, tempfile
+import asyncio, json, os, re, subprocess, sys, tempfile, threading, time
 from types import SimpleNamespace
 
 RUNS = '/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling-runs'
@@ -144,15 +144,98 @@ def _rotation():
         return set(), []
 
 
+# Cross-process in-flight counter (2026-12-01, user: rotate through everyone's keys). Every shim/sampler process on the
+# host writes its per-key in-flight sample counts to INFLIGHT_DIR/<pid>.json (atomic replace, on every change and every
+# HEARTBEAT_S); _pick_key sums every live process's file, so one process cannot pile onto a key another one already
+# fills. Missing/unwritable dir -> per-process counts only (the old behaviour).
+INFLIGHT_DIR = os.environ.get('INKLING_INFLIGHT_DIR', '/dev/shm/inkling-inflight')
+INFLIGHT_CAP = int(os.environ.get('INKLING_KEY_INFLIGHT_CAP', 384))
+INFLIGHT_MAX_AGE_S, HEARTBEAT_S = 30.0, 5.0
+_inflight_lock = threading.Lock()
+_heartbeat_started = False
+
+
+def _write_inflight():
+    try:
+        os.makedirs(INFLIGHT_DIR, exist_ok=True)
+        with _inflight_lock:
+            snap = {k: v for k, v in _inflight.items() if v}
+        f = os.path.join(INFLIGHT_DIR, f'{os.getpid()}.json')
+        tmp = f'{f}.tmp'
+        with open(tmp, 'w') as fh:
+            json.dump(snap, fh)
+        os.replace(tmp, f)
+    except OSError:
+        pass
+
+
+def _heartbeat():
+    while True:
+        _write_inflight()
+        time.sleep(HEARTBEAT_S)
+
+
+def _inflight_add(k: str, n: int):
+    global _heartbeat_started
+    with _inflight_lock:
+        _inflight[k] = _inflight.get(k, 0) + n
+        if not _heartbeat_started:
+            _heartbeat_started = True
+            threading.Thread(target=_heartbeat, daemon=True).start()
+    _write_inflight()
+
+
+def _global_inflight() -> dict:
+    """Own counts + every OTHER live process's fresh file."""
+    with _inflight_lock:
+        tot = {k: v for k, v in _inflight.items()}
+    me, now = os.getpid(), time.time()
+    try:
+        names = os.listdir(INFLIGHT_DIR)
+    except OSError:
+        return tot
+    for name in names:
+        if not name.endswith('.json'):
+            continue
+        try:
+            pid = int(name[:-5])
+        except ValueError:
+            continue
+        f = os.path.join(INFLIGHT_DIR, name)
+        if pid == me:
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            try:
+                os.remove(f)                      # dead process: its file no longer counts
+            except OSError:
+                pass
+            continue
+        except PermissionError:
+            pass
+        try:
+            if now - os.path.getmtime(f) > INFLIGHT_MAX_AGE_S:
+                continue
+            for k, v in json.load(open(f)).items():
+                tot[k] = tot.get(k, 0) + int(v)
+        except (OSError, ValueError):
+            continue
+    return tot
+
+
 def _pick_key(sampler_path: str, requested: str) -> str:
-    """Spread published adapters over all keys: the key with the fewest samples in flight (ties -> the requested key).
-    Unpublished adapters stay on the requested (owner) key -- other keys get 404 for them."""
+    """Spread published adapters over all keys: the key with the fewest samples in flight ON THIS HOST (all shims;
+    ties -> the requested key), skipping keys at/over INFLIGHT_CAP unless every key is. Unpublished adapters stay on the
+    requested (owner) key -- other keys get 404 for them."""
     published, keys = _rotation()
     if sampler_path not in published or not keys:
         return requested
     # Only keys in the rotation (2026-11-30: a throttled owner key can be left out; it used to be returned whenever it
     # was not listed). The requested key only breaks ties.
-    return min(keys, key=lambda k: (_inflight.get(k, 0), k != requested))
+    load = _global_inflight()
+    under = [k for k in keys if load.get(k, 0) < INFLIGHT_CAP] or keys
+    return min(under, key=lambda k: (load.get(k, 0), k != requested))
 
 
 async def _sampling_client(sampler_path: str, api_key: str):
@@ -192,11 +275,11 @@ async def inkling_sample(parent_states: list[dict], sampler_path: str, api_key: 
         probe = Env(renderer, state, _Capture(), cfg)
         ob, stop = await probe.initial_observation()
         k = _pick_key(sampler_path, api_key)      # per parent: spreads one call's 8 parents over the keys
-        _inflight[k] = _inflight.get(k, 0) + n
+        _inflight_add(k, n)
         try:
             seqs = await (await completer_for(k)).sample_group(ob, stop, n)
         finally:
-            _inflight[k] -= n
+            _inflight_add(k, -n)
 
         async def grade(seq):
             cap = _Capture()

@@ -76,6 +76,14 @@ def cycle():
     healthy = sorted(k for k, v in r.items() if isinstance(v, float) and v <= SLOW_S)
     units = live_units()
     trainers = {tk for _, tk, _ in units if tk}
+    # trainers that failed over hold a claim on their CURRENT key (inkling_momo_train_stream.py); --key may be stale
+    claim_dir = os.environ.get('INKLING_TRAIN_CLAIM_DIR', '/dev/shm/inkling-trainer-claims')
+    for k in (os.listdir(claim_dir) if os.path.isdir(claim_dir) else []):
+        try:
+            os.kill(int(open(os.path.join(claim_dir, k)).read().strip()), 0)
+            trainers.add(k)
+        except (OSError, ValueError):
+            pass
     shared = [k for k in healthy if k not in trainers and k not in run_keys]
     ts = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     json.dump(dict(at=ts, probe_s=r, healthy=healthy, trainers=sorted(trainers), run_keys=sorted(run_keys), shared=shared),
