@@ -220,6 +220,9 @@ PHASES = {
     # Inkling) at seed 1 only; seeds 2-3 are held until the user says so (move them into seeds then).
     "phase1js": dict(models=("inkling", "gemma", "qwen", "muse"), seeds=(1,), held_seeds=(2, 3),
                      problems=("janestreet",), stop_step=12),
+    # User 2026-12-01: JS seed 2 for the non-Muse models (Inkling, Gemma, Qwen3.5), same recipe as seed 1.
+    "phase1js2": dict(models=("inkling", "gemma", "qwen"), seeds=(2,), problems=("janestreet",), stop_step=25,
+                      run_prefix="phase1js"),
     # User 2026-11-29 (Kakeya step-12 call: Muse over Qwen): Kakeya seeds 4-5 for the kept models, fresh from step 0,
     # same recipe as phase1 (run names phase1-kakeya-<model>-s4/s5 so they sit beside seeds 1-3), to step 25.
     "phase1k45": dict(models=("inkling", "gemma", "muse"), seeds=(4, 5), problems=("kakeya",), stop_step=25,
