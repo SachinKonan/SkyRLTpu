@@ -1,0 +1,108 @@
+"""Key-health daemon for the Inkling MOMO shims on w-3 (user 2026-12-01: "we should be rotating through everyone's keys").
+
+Every INTERVAL s: 1-token sample of a published adapter on EVERY key in ~/.tinker_keys (parallel, PROBE_LIMIT s each),
+write ops/key_health.json, then rewrite the sampling rotation ('keys') of every LIVE shim/sampler process (found via the
+INKLING_PUBLISHED_ADAPTERS env of running inkling_momo_train_stream.py / inkling_sample.py processes) to ONE shared list:
+    healthy keys  -  every live MOMO trainer's key (--key of each train shim)  -  RUN keys (ops/key_pool.json "run_keys":
+    keys whose own Inkling run trains + samples there, so MOMO never starves it).
+Shims read the rotation file on every pick, so this needs no restart. Fail-safe: if the shared list would be empty, the
+files are left unchanged. A key drops out after one failed/slow probe and comes back after one good one.
+Keys are read from ~/.tinker_keys in-process; nothing secret is printed or written. usage: key_health.py [--once]"""
+import glob, json, os, re, subprocess, sys, threading, time
+OPS = os.path.expanduser('~/inkling-momo/ops')
+POOL = os.path.join(OPS, 'key_pool.json')          # {"run_keys": {"KARTHU": "JS s2", "3": "AHC s5"}, "exclude": []}
+HEALTH = os.path.join(OPS, 'key_health.json')
+INTERVAL, PROBE_LIMIT, SLOW_S = 600, 90, 60
+PROBE_ADAPTER = 'tinker://307a1783-ac19-5274-941a-308a43108638:train:0/sampler_weights/000012'   # Erdős s5 step 12 (published)
+
+
+def _keys():
+    return sorted(os.path.basename(f) for f in glob.glob(os.path.expanduser('~/.tinker_keys/*'))
+                  if re.fullmatch(r'[A-Za-z0-9_]+', os.path.basename(f)))
+
+
+def probe(keys):
+    import tinker
+    from tinker import types
+    from ttt_discover.tinker_utils.misc_utils import get_tokenizer
+    ids = get_tokenizer('thinkingmachines/Inkling-2-Mini').encode('Count from one to ten: one, two,')
+    res = {}
+
+    def one(k):
+        t = time.time()
+        try:
+            sc = tinker.ServiceClient(api_key=open(os.path.expanduser(f'~/.tinker_keys/{k}')).read().strip())
+            sc.create_sampling_client(model_path=PROBE_ADAPTER).sample(
+                prompt=types.ModelInput.from_ints(ids), num_samples=1,
+                sampling_params=types.SamplingParams(max_tokens=1, temperature=0.0)).result()
+            res[k] = round(time.time() - t, 1)
+        except Exception as e:  # noqa: BLE001
+            res[k] = f'ERR {type(e).__name__}'
+    ths = [threading.Thread(target=one, args=(k,), daemon=True) for k in keys]
+    [t.start() for t in ths]
+    end = time.time() + PROBE_LIMIT
+    for t in ths:
+        t.join(max(0, end - time.time()))
+    return {k: res.get(k, 'TIMEOUT') for k in keys}
+
+
+def live_units():
+    """[(rotation_file, trainer_key or None, label)] for every running shim/sampler process."""
+    out = []
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        try:
+            cmd = open(f'/proc/{pid}/cmdline', 'rb').read().split(b'\0')
+            if not any(b'inkling_momo_train_stream.py' in c or b'inkling_sample.py' in c for c in cmd) or b'serve' not in cmd:
+                continue
+            env = dict(l.split('=', 1) for l in open(f'/proc/{pid}/environ', 'rb').read().decode(errors='ignore').split('\0') if '=' in l)
+        except OSError:
+            continue
+        rf = env.get('INKLING_PUBLISHED_ADAPTERS')
+        if not rf:
+            continue
+        args = [c.decode(errors='ignore') for c in cmd]
+        tk = args[args.index('--key') + 1] if '--key' in args else None
+        out.append((rf, tk, os.path.basename(rf)))
+    return out
+
+
+def cycle():
+    keys = _keys()
+    pool = json.load(open(POOL)) if os.path.exists(POOL) else {}
+    run_keys = set(pool.get('run_keys', {})) | set(pool.get('exclude', []))
+    r = probe(keys)
+    healthy = sorted(k for k, v in r.items() if isinstance(v, float) and v <= SLOW_S)
+    units = live_units()
+    trainers = {tk for _, tk, _ in units if tk}
+    shared = [k for k in healthy if k not in trainers and k not in run_keys]
+    ts = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    json.dump(dict(at=ts, probe_s=r, healthy=healthy, trainers=sorted(trainers), run_keys=sorted(run_keys), shared=shared),
+              open(HEALTH + '.tmp', 'w'), indent=1)
+    os.replace(HEALTH + '.tmp', HEALTH)
+    changed = []
+    if shared:
+        for rf in sorted({u[0] for u in units}):
+            try:
+                d = json.load(open(rf))
+            except (OSError, ValueError):
+                continue
+            if d.get('keys') != shared:
+                old = d.get('keys'); d['keys'] = shared
+                d['note_keys'] = (d.get('note_keys', '') + f' | {ts} key_health: {old} -> {shared}')[-4000:]
+                json.dump(d, open(rf + '.tmp', 'w'), indent=1); os.replace(rf + '.tmp', rf)
+                changed.append(os.path.basename(rf))
+    print(f'{ts} probe {r} | trainers {sorted(trainers)} run_keys {sorted(run_keys)} | shared {shared or "EMPTY (files unchanged)"}'
+          f' | rewrote {changed or "none"}', flush=True)
+
+
+if __name__ == '__main__':
+    while True:
+        try:
+            cycle()
+        except Exception as e:  # noqa: BLE001
+            print(time.strftime('%H:%M:%SZ', time.gmtime()), 'cycle failed', type(e).__name__, str(e)[:200], flush=True)
+        if '--once' in sys.argv:
+            os._exit(0)
+        time.sleep(INTERVAL)
