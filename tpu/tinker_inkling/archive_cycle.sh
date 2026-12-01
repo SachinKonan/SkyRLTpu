@@ -35,5 +35,9 @@ while true; do
       < /tmp/momo_list_$ts.txt > /tmp/momo_export_$ts.out 2> /tmp/momo_export_$ts.err; \
     ./venv/bin/python -W ignore ~/inkling-momo/ops/momo_offload.py delete /tmp/momo_export_$ts.out 2>&1 | grep -vE 'INFO|WARN'; \
     else echo 'nothing to offload'; fi" 2>&1 | sed "s/^/$(date -u +%FT%TZ) momo $ts: /"
+  # w-3 disk (97 GB root filled to 100% 12-01 12:10Z): move live MOMO stores' already-trained stream versions (older than
+  # current update - 1) to GCS, verified, then delete locally. Plain file copies; no Tinker clients.
+  ssh "${S[@]}" "gcpuser@$W3" "bash ~/inkling-momo/ops/archive_old_versions.sh" 2>&1 | grep -E "moved|MISMATCH|FAILED|/dev/root" \
+    | sed "s/^/$(date -u +%FT%TZ) disk $ts: /"
   sleep 3600
 done
