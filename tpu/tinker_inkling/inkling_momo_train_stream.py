@@ -96,6 +96,11 @@ async def _aw(x):
 SAMPLE_STALL_S = float(os.environ.get('INKLING_SAMPLE_STALL_S', 3600))
 # Client creation (LoadWeights) reports its pauses to a separate SDK logger the pause exemption cannot see: own bound.
 CREATE_STALL_S = float(os.environ.get('INKLING_TRAIN_CREATE_STALL_S', 3600))
+# 12-02 (user-approved, training only, $1.3k cap): train on the PAID base, e.g. 'thinkingmachines/Inkling-2-Mini'. Same weights
+# as the free '...:peft:65536:free' base (verified: identical logprobs); the paid base is not held to the free tier's
+# one-training-client-per-key limit. The client is a fresh LoRA (same rank) that loads the current state WITH optimizer;
+# samplers it saves are published as before, so the free keys keep sampling. Unset = resume the state's own (free) run.
+TRAIN_BASE_MODEL = os.environ.get('INKLING_TRAIN_BASE_MODEL')
 
 
 class SampleStall(Exception):
@@ -571,7 +576,26 @@ class Trainer:
 
     async def _create_tc(self):
         await self._debug_stall()
-        return await self.service_client.create_training_client_from_state_with_optimizer_async(self.state_path)
+        if not TRAIN_BASE_MODEL:
+            return await self.service_client.create_training_client_from_state_with_optimizer_async(self.state_path)
+        rank = int(self.env.get('LORA_RANK') or os.environ.get('INKLING_TRAIN_LORA_RANK') or 32)
+        tc = await self.service_client.create_lora_training_client_async(base_model=TRAIN_BASE_MODEL, rank=rank)
+        await (await tc.load_state_with_optimizer_async(self.state_path)).result_async()
+        self._note_base(rank)
+        return tc
+
+    def _note_base(self, rank):
+        """Record the first client on a new training base in meta.json base_history (write-up: free -> paid per block)."""
+        m = json.load(open(self.meta_file))
+        hist = m.setdefault('base_history', [])
+        if hist and hist[-1].get('base') == TRAIN_BASE_MODEL:
+            return
+        hist.append({'base': TRAIN_BASE_MODEL, 'rank': rank, 'from_update': self.update, 'state': self.state_path,
+                     'key': self.owner_key, 'at': _now()})
+        tmp = f'{self.meta_file}.tmp'
+        json.dump(m, open(tmp, 'w'), indent=1)
+        os.replace(tmp, self.meta_file)
+        _log(f'TRAINING BASE -> {TRAIN_BASE_MODEL} (rank {rank}) from update {self.update} on key {self.owner_key}')
 
     async def _client(self):
         while self.tc is None:
