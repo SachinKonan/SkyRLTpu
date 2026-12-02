@@ -117,12 +117,20 @@ def cycle():
     lendable = {k for p in parts.values() if p.get('share_with_new') for k in p.get('keys', [])
                 if len(history.get(k, [])) >= 2 and all(v is not None and v <= SHARE_FAST_S for v in history[k][-2:])}
 
+    # Explicit per-tag sampling grants (user 2026-12-02: the primary key 1 may also sample for the Erdős MOMO-train blocks
+    # b3/b2 even though it trains there): key_pool.json "extra_sampling": {tag: [keys]}, added while healthy, regardless
+    # of trainer / run-key / partition status. Nothing else ever samples on them through this path.
+    extra = pool.get('extra_sampling', {})
+
     def target(rf):
         tag = os.path.basename(rf)[len('published_adapters-'):].rsplit('.json', 1)[0]
+        add = [k for k in extra.get(tag, []) if k in healthy]
         for p in parts.values():
             if tag in p.get('tags', []):
-                return [k for k in shared if k in p.get('keys', [])]
-        return [k for k in shared if k not in fenced or k in lendable]
+                base = [k for k in shared if k in p.get('keys', [])]
+                return base + [k for k in add if k not in base]
+        base = [k for k in shared if k not in fenced or k in lendable]
+        return base + [k for k in add if k not in base]
     ts = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     json.dump(dict(at=ts, probe_s=r, healthy=healthy, trainers=sorted(trainers), run_keys=sorted(run_keys), shared=shared,
                    partitions=parts, lendable=sorted(lendable), history=history), open(HEALTH + '.tmp', 'w'), indent=1)
