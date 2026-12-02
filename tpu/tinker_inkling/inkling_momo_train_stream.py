@@ -71,6 +71,10 @@ def _log(msg):
 # rebuilds there from the current version's published state (the existing _rebuild path: fresh client + re-stream of every
 # persisted group of the version), then retries. Claims (CLAIM_DIR/<key> = pid) keep <= 1 of our trainers per key.
 TRAIN_STALL_S = float(os.environ.get('INKLING_TRAIN_STALL_S', 600))
+# 12-02: time Tinker REPORTS our training queue as paused (rate limit / capacity) is waiting, not a stall: failing over
+# leaves an abandoned session that keeps counting against the per-key training-client limit, so it prolonged the very
+# 'concurrent training clients rate limit' pause it fled (AHC b2 cycled 3 keys 11x, 20:45Z-02:47Z). Bounded by this cap.
+PAUSE_MAX_S = float(os.environ.get('INKLING_TRAIN_PAUSE_MAX_S', 4 * 3600))
 CLAIM_DIR = os.environ.get('INKLING_TRAIN_CLAIM_DIR', '/dev/shm/inkling-trainer-claims')
 OPS_DIR = os.path.dirname(os.path.abspath(S.__file__))
 DEBUG_STALL_KEY = os.environ.get('INKLING_DEBUG_STALL_KEY')   # TEST ONLY: training calls on this key hang
@@ -413,12 +417,33 @@ class Trainer:
         return [c for _, c in res]
 
     # ---------- training ----------
+    def _tc_paused(self):
+        """True while Tinker reports this training client's queue as paused (PAUSED_RATE_LIMIT / PAUSED_CAPACITY; the
+        SDK's QueueStateLogger keeps the last reported state, ACTIVE again once a request completes)."""
+        st = getattr(getattr(self.tc, '_queue_state_logger', None), '_last_state', None)
+        return str(getattr(st, 'value', '')).startswith('paused')
+
     async def _guard(self, aw, what):
-        """Bound one Tinker training call; a stall (e.g. 'concurrent training clients rate limit' pauses) -> TrainStall."""
+        """Bound one Tinker training call -> TrainStall after TRAIN_STALL_S of NOT-paused time without completing, or
+        PAUSE_MAX_S of Tinker-reported pause (that is waiting: see PAUSE_MAX_S)."""
+        task = asyncio.ensure_future(aw)
+        active = paused = 0.0
         try:
-            return await asyncio.wait_for(aw, TRAIN_STALL_S)
-        except asyncio.TimeoutError:
-            raise TrainStall(f'{what} stalled > {TRAIN_STALL_S:.0f}s on key {self.owner_key}') from None
+            while True:
+                t = time.time()
+                done, _ = await asyncio.wait({task}, timeout=min(30.0, TRAIN_STALL_S))
+                if done:
+                    return task.result()
+                if self._tc_paused():
+                    paused += time.time() - t
+                else:
+                    active += time.time() - t
+                if active > TRAIN_STALL_S or paused > PAUSE_MAX_S:
+                    raise TrainStall(f'{what} stalled on key {self.owner_key}: {active:.0f}s active (cap '
+                                     f'{TRAIN_STALL_S:.0f}s) + {paused:.0f}s Tinker-paused (cap {PAUSE_MAX_S:.0f}s)')
+        finally:
+            if not task.done():
+                task.cancel()
 
     async def _debug_stall(self):
         if DEBUG_STALL_KEY and self.owner_key == DEBUG_STALL_KEY:      # TEST ONLY
@@ -582,17 +607,23 @@ class Trainer:
         # enqueued), not since this group was queued: a burst queued behind earlier groups is not a stall.
         task = asyncio.ensure_future(consume_forward_backward(fut))
         t_enq = time.time()
+        mark, paused = t_enq, 0.0          # paused = Tinker-reported pause since the queue last progressed (not a stall)
         try:
             while True:
+                t = time.time()
                 done, _ = await asyncio.wait({task}, timeout=min(30.0, TRAIN_STALL_S))
                 if done:
                     task.result()
                     self.fb_progress = time.time()
                     break
-                if time.time() - max(t_enq, self.fb_progress) > TRAIN_STALL_S:
+                if max(t_enq, self.fb_progress) != mark:
+                    mark, paused = max(t_enq, self.fb_progress), 0.0
+                elif self._tc_paused():
+                    paused += time.time() - t
+                if time.time() - mark - paused > TRAIN_STALL_S or paused > PAUSE_MAX_S:
                     task.cancel()
                     raise TrainStall(f'forward_backward {what}: no queue progress for > {TRAIN_STALL_S:.0f}s on key '
-                                     f'{self.owner_key}')
+                                     f'{self.owner_key} (+{paused:.0f}s Tinker-paused)')
         except Exception as e:  # noqa: BLE001  (incl. TrainStall: the rebuild at /train fails over if the key still stalls)
             self.dirty = True
             _log(f'forward_backward for {what} failed -> rebuild at /train: {type(e).__name__}: {str(e)[:300]}')
