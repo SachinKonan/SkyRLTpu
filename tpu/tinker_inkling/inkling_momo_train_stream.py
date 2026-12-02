@@ -84,6 +84,45 @@ class TrainStall(Exception):
     pass
 
 
+# 12-02: a /sample whose Tinker sample requests get no answer at all ("No workers available" keys: the SDK keeps polling
+# ~1h45 before raising) fails after this long with requests in flight and none returned, so the runner refunds and
+# redispatches instead of idling the block. Time with nothing in flight (grading) never counts. Healthy jobs (40-100 min
+# end to end) return some request every few minutes.
+SAMPLE_STALL_S = float(os.environ.get('INKLING_SAMPLE_STALL_S', 1800))
+
+
+class SampleStall(Exception):
+    pass
+
+
+class _SampleWatch:
+    """Progress of one /sample call: Tinker sample requests in flight, when one last returned, keys used."""
+
+    def __init__(self):
+        self.inflight, self.last, self.keys = 0, time.time(), set()
+
+
+class _WatchedClient:
+    """SamplingClient proxy that reports every sample_async to a _SampleWatch (the completers only use sample_async)."""
+
+    def __init__(self, client, watch):
+        self._client, self._watch = client, watch
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    async def sample_async(self, *a, **k):
+        w = self._watch
+        if w.inflight == 0:
+            w.last = time.time()            # clock starts when sampling (re)starts: grading time is not a stall
+        w.inflight += 1
+        try:
+            return await self._client.sample_async(*a, **k)
+        finally:
+            w.inflight -= 1
+            w.last = time.time()
+
+
 def _pid_alive(pid):
     try:
         os.kill(pid, 0)
@@ -384,11 +423,14 @@ class Trainer:
             def logging_tags(self):
                 return ['inkling-momo']
 
+        watch = _SampleWatch()
+
         async def one_parent(idx, parent):
             k = S._pick_key(sampler_path, api_key)
             S._inflight_add(k, n)
+            watch.keys.add(k)
             try:
-                client = await S._sampling_client(sampler_path, k)
+                client = _WatchedClient(await S._sampling_client(sampler_path, k), watch)
                 policy = InklingTwoPhaseTokenCompleter(
                     sampling_client=client, tokenizer=tok,
                     phase1_max_tokens=int(E.get('TTD_M0_PHASE1_MAX_TOKENS', 65536)), temperature=1.0,
@@ -411,7 +453,20 @@ class Trainer:
                     children.append((None, None, None, None))
             return group, children
 
-        res = await asyncio.gather(*(one_parent(i, p) for i, p in enumerate(parent_states)))
+        task = asyncio.ensure_future(asyncio.gather(*(one_parent(i, p) for i, p in enumerate(parent_states))))
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=30)
+                if done:
+                    res = task.result()
+                    break
+                if watch.inflight and time.time() - watch.last > SAMPLE_STALL_S:
+                    raise SampleStall(f'/sample {job_id}: {watch.inflight} Tinker sample requests in flight on keys '
+                                      f'{sorted(watch.keys)}, none returned for > {SAMPLE_STALL_S:.0f}s')
+        finally:
+            if not task.done():
+                task.cancel()
+                task.add_done_callback(lambda t: t.cancelled() or t.exception())   # retrieved: no asyncio warning
         if job_id:
             self._save_job(job_id, sampler_path, len(parent_states))
         return [c for _, c in res]
