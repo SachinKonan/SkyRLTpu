@@ -132,10 +132,17 @@ def compile_source(source, *, toolchain, work, cache, value, cpus):
     started = time.monotonic()
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)  # one compile per source per host; others wait and reuse it
+        build = Path(work) / 'build'
         if (entry / 'a.out').is_file():
             os.utime(entry)
-            return entry / 'a.out', time.monotonic() - started, True
-        build = Path(work) / 'build'
+            # A private link: the grade runs its own name for the binary, so a later prune of the entry cannot
+            # pull it out from under the cases (prune skips an entry whose lock is held, as it is here).
+            build.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(entry / 'a.out', build / 'a.out')
+            except OSError:
+                shutil.copy2(entry / 'a.out', build / 'a.out')
+            return build / 'a.out', time.monotonic() - started, True
         build.mkdir(parents=True)
         (build / 'Main.cpp').write_text(source)
         argv = sandbox(compile_argv(toolchain), readonly=[(toolchain, toolchain)], writable=[(build, '/work')])
@@ -163,7 +170,7 @@ def compile_source(source, *, toolchain, work, cache, value, cpus):
         (temporary / 'source.sha256').write_text(hashlib.sha256(source.encode()).hexdigest())
         os.replace(temporary, entry)
         prune_cache(cache)
-        return entry / 'a.out', time.monotonic() - started, False
+        return build / 'a.out', time.monotonic() - started, False
     finally:
         os.close(lock)
 
@@ -178,10 +185,32 @@ def compile_excerpt(text, code):
 
 
 def prune_cache(cache, keep=512):
-    entries = sorted((p for p in Path(cache).iterdir() if p.is_dir() and '.tmp-' not in p.name),
-                     key=lambda p: p.stat().st_mtime)
-    for path in entries[:-keep]:
-        shutil.rmtree(path, ignore_errors=True)
+    """Drop the oldest entries past ``keep``. Grades prune concurrently, so an entry can vanish between the listing
+    and its stat (skipped, not an error: that raised FileNotFoundError as an infrastructure failure), and an entry
+    whose key lock is held (being compiled or reused) is left for a later prune."""
+    cache = Path(cache)
+    entries = []
+    for path in cache.iterdir():
+        if '.tmp-' in path.name or path.name.endswith('.lock'):
+            continue
+        try:
+            if path.is_dir():
+                entries.append((path.stat().st_mtime, path))
+        except FileNotFoundError:
+            continue
+    entries.sort()
+    for _, path in entries[:-keep]:
+        try:
+            lock = os.open(cache / f'{path.name}.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            shutil.rmtree(path, ignore_errors=True)
+        except BlockingIOError:
+            continue
+        finally:
+            os.close(lock)
 
 
 class CandidateFailure(Exception):
