@@ -84,6 +84,10 @@ class TrainStall(Exception):
     pass
 
 
+async def _aw(x):
+    return await x
+
+
 # 12-02: a /sample whose Tinker sample requests get no answer at all ("No workers available" keys: the SDK keeps polling
 # ~1h45 before raising) fails after this long with requests in flight and none returned, so the runner refunds and
 # redispatches instead of idling the block. Time with nothing in flight (grading) never counts. Healthy jobs (40-100 min
@@ -509,7 +513,8 @@ class Trainer:
         from the current version's state on the new key, so nothing is applied twice and no persisted group is lost."""
         old = self.owner_key
         if self.failovers >= MAX_FAILOVERS:                     # bounded: a Tinker-wide hang must not walk every org
-            self.tc, self.dirty = None, True
+            self._drop_tc()
+            self.dirty = True
             raise TrainStall(f'{why}; failover budget ({MAX_FAILOVERS} per /train) exhausted, MOMO retries later')
         if self.state_path and self.publish:                    # make sure the new org can load v's state (best effort)
             try:
@@ -518,13 +523,15 @@ class Trainer:
                 pass
         new = _next_free_key({old})
         if new is None:
-            self.tc, self.dirty = None, True
+            self._drop_tc()
+            self.dirty = True
             raise TrainStall(f'{why}; no free training key to fail over to (pool {_train_pool()})')
         self.failovers += 1
         # The abandoned session may still hold a slot on OLD: tombstone it so no shim (this one included) trains there
         # for COOLDOWN_S.
         _release_key(old, tombstone=True)
-        self.owner_key, self.tc, self.service_client, self.dirty = new, None, None, True
+        self._drop_tc()
+        self.owner_key, self.dirty = new, True
         m = json.load(open(self.meta_file))
         m.setdefault('key_history', []).append({'from': old, 'to': new, 'at': _now(), 'why': f'failover: {why}'})
         m['key'] = new
@@ -532,6 +539,25 @@ class Trainer:
         json.dump(m, open(tmp, 'w'), indent=1)
         os.replace(tmp, self.meta_file)
         _log(f'FAILOVER training key {old} -> {new} (update {self.update}, state {self.state_path}): {why}')
+
+    def _drop_tc(self):
+        """Discard the training client AND finish its Tinker session (12-02). An abandoned client's session keeps
+        heartbeating for the life of this process, so it kept holding one of the key's ~2 'concurrent training clients'
+        slots: every same-key rebuild / failover added one, and the key stayed rate-limited until the shim restarted
+        (AHC b2 12-01/02). Closing is best effort and asynchronous; the next _client() opens a fresh session."""
+        sc, key, self.tc, self.service_client = self.service_client, self.owner_key, None, None
+        if sc is not None:
+            async def _close():
+                try:
+                    await asyncio.wait_for(asyncio.ensure_future(_aw(sc.close('interrupted', detail=f'MOMO shim {self.tag}: '
+                                                                                  'client discarded (stall/rebuild)'))), 60)
+                except Exception as e:  # noqa: BLE001
+                    _log(f'closing a discarded training session on key {key} failed: {type(e).__name__}: '
+                         f'{str(e)[:200]}')
+            try:
+                asyncio.get_running_loop().create_task(_close())
+            except RuntimeError:                 # no loop (not expected): the SDK finalizer still stops the heartbeat
+                pass
 
     async def _create_tc(self):
         await self._debug_stall()
@@ -689,7 +715,7 @@ class Trainer:
         self.dirty = True
         files = sorted(self._vdir().glob('*.pkl')) if files is None else list(files)
         while True:                                          # a stall -> fail over and start the re-stream again
-            self.tc = None
+            self._drop_tc()
             try:
                 tc = await self._client()
                 n_datums = 0
@@ -784,7 +810,8 @@ class Trainer:
         """Failover budget exhausted / no free key: wait, give a fresh budget, rebuild v (on whatever key is free by then)
         and let the caller retry. Session creation stays bounded: <= MAX_FAILOVERS per STALL_RETRY_WAIT_S round."""
         _log(f'/train {e}; waiting {STALL_RETRY_WAIT_S:.0f}s, then retrying with a fresh failover budget')
-        self.tc, self.dirty = None, True
+        self._drop_tc()
+        self.dirty = True
         await asyncio.sleep(STALL_RETRY_WAIT_S)
         self.failovers = 0
         await self._rebuild_until_ok(cut_files)
@@ -795,7 +822,8 @@ class Trainer:
                 await self._rebuild(cut_files)
             except TrainStall as e:
                 _log(f'/train rebuild {e}; waiting {STALL_RETRY_WAIT_S:.0f}s, then retrying with a fresh failover budget')
-                self.tc, self.dirty = None, True
+                self._drop_tc()
+                self.dirty = True
                 await asyncio.sleep(STALL_RETRY_WAIT_S)
                 self.failovers = 0
 
@@ -818,15 +846,15 @@ class Trainer:
                     await self._failover(str(e))
                     await self._rebuild(cut_files)
                 except BaseException:
-                    self.tc = None
+                    self._drop_tc()
                     self.dirty = True
                     raise
             except BaseException:
-                self.tc = None
+                self._drop_tc()
                 self.dirty = True
                 _log(f'/train optim or save failed: client discarded; the retry rebuilds v{self.update}')
                 raise
-        self.tc = None
+        self._drop_tc()
         self.dirty = True
         raise TrainStall(f'/train optim/save stalled on 3 keys; the retry rebuilds v{self.update}')
 
@@ -834,7 +862,7 @@ class Trainer:
         try:
             self._append(row)                             # durable record FIRST ...
         except BaseException:
-            self.tc = None
+            self._drop_tc()
             self.dirty = True
             _log('/train ledger append failed: client discarded; the retry rebuilds and steps again')
             raise
