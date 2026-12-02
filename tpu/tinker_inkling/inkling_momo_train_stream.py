@@ -90,9 +90,12 @@ async def _aw(x):
 
 # 12-02: a /sample whose Tinker sample requests get no answer at all ("No workers available" keys: the SDK keeps polling
 # ~1h45 before raising) fails after this long with requests in flight and none returned, so the runner refunds and
-# redispatches instead of idling the block. Time with nothing in flight (grading) never counts. Healthy jobs (40-100 min
-# end to end) return some request every few minutes.
-SAMPLE_STALL_S = float(os.environ.get('INKLING_SAMPLE_STALL_S', 1800))
+# redispatches instead of idling the block. Time with nothing in flight (grading) never counts. NOTE: the group path sends
+# ONE sample_async(num_samples=n) per parent for phase 1 (up to the 22k think budget), so the first return can take a
+# while on a slow-but-alive key: keep this well above the 'sample timing' max_s that every /sample now logs.
+SAMPLE_STALL_S = float(os.environ.get('INKLING_SAMPLE_STALL_S', 3600))
+# Client creation (LoadWeights) reports its pauses to a separate SDK logger the pause exemption cannot see: own bound.
+CREATE_STALL_S = float(os.environ.get('INKLING_TRAIN_CREATE_STALL_S', 3600))
 
 
 class SampleStall(Exception):
@@ -104,6 +107,7 @@ class _SampleWatch:
 
     def __init__(self):
         self.inflight, self.last, self.keys = 0, time.time(), set()
+        self.calls, self.max_s = 0, 0.0
 
 
 class _WatchedClient:
@@ -120,11 +124,14 @@ class _WatchedClient:
         if w.inflight == 0:
             w.last = time.time()            # clock starts when sampling (re)starts: grading time is not a stall
         w.inflight += 1
+        t0 = time.time()
         try:
             return await self._client.sample_async(*a, **k)
         finally:
             w.inflight -= 1
             w.last = time.time()
+            w.calls += 1
+            w.max_s = max(w.max_s, w.last - t0)
 
 
 def _pid_alive(pid):
@@ -463,6 +470,8 @@ class Trainer:
                 done, _ = await asyncio.wait({task}, timeout=30)
                 if done:
                     res = task.result()
+                    _log(f'sample timing {job_id}: {watch.calls} Tinker requests on {sorted(watch.keys)}, '
+                         f'max_s {watch.max_s:.0f}')
                     break
                 if watch.inflight and time.time() - watch.last > SAMPLE_STALL_S:
                     raise SampleStall(f'/sample {job_id}: {watch.inflight} Tinker sample requests in flight on keys '
@@ -482,24 +491,25 @@ class Trainer:
         st = getattr(getattr(self.tc, '_queue_state_logger', None), '_last_state', None)
         return str(getattr(st, 'value', '')).startswith('paused')
 
-    async def _guard(self, aw, what):
-        """Bound one Tinker training call -> TrainStall after TRAIN_STALL_S of NOT-paused time without completing, or
-        PAUSE_MAX_S of Tinker-reported pause (that is waiting: see PAUSE_MAX_S)."""
+    async def _guard(self, aw, what, stall_s=None):
+        """Bound one Tinker training call -> TrainStall after stall_s (default TRAIN_STALL_S) of NOT-paused time without
+        completing, or PAUSE_MAX_S of Tinker-reported pause (that is waiting: see PAUSE_MAX_S)."""
+        stall_s = TRAIN_STALL_S if stall_s is None else stall_s
         task = asyncio.ensure_future(aw)
         active = paused = 0.0
         try:
             while True:
                 t = time.time()
-                done, _ = await asyncio.wait({task}, timeout=min(30.0, TRAIN_STALL_S))
+                done, _ = await asyncio.wait({task}, timeout=min(30.0, stall_s))
                 if done:
                     return task.result()
                 if self._tc_paused():
                     paused += time.time() - t
                 else:
                     active += time.time() - t
-                if active > TRAIN_STALL_S or paused > PAUSE_MAX_S:
+                if active > stall_s or paused > PAUSE_MAX_S:
                     raise TrainStall(f'{what} stalled on key {self.owner_key}: {active:.0f}s active (cap '
-                                     f'{TRAIN_STALL_S:.0f}s) + {paused:.0f}s Tinker-paused (cap {PAUSE_MAX_S:.0f}s)')
+                                     f'{stall_s:.0f}s) + {paused:.0f}s Tinker-paused (cap {PAUSE_MAX_S:.0f}s)')
         finally:
             if not task.done():
                 task.cancel()
@@ -569,7 +579,8 @@ class Trainer:
             self.service_client = self.service_client or tinker.ServiceClient(api_key=S._resolve_key(self.owner_key))
             t0 = time.time()
             try:
-                self.tc = await self._guard(self._create_tc(), f'training client creation from {self.state_path}')
+                self.tc = await self._guard(self._create_tc(), f'training client creation from {self.state_path}',
+                                            max(TRAIN_STALL_S, CREATE_STALL_S))
             except TrainStall as e:
                 await self._failover(str(e))                     # raises TrainStall when no key is left
                 continue
