@@ -12,7 +12,7 @@ import glob, json, os, re, subprocess, sys, threading, time
 OPS = os.path.expanduser('~/inkling-momo/ops')
 POOL = os.path.join(OPS, 'key_pool.json')          # {"run_keys": {"KARTHU": "JS s2", "3": "AHC s5"}, "exclude": []}
 HEALTH = os.path.join(OPS, 'key_health.json')
-INTERVAL, PROBE_LIMIT, SLOW_S = 600, 90, 60
+INTERVAL, PROBE_LIMIT, SLOW_S = 300, 90, 60
 PROBE_ADAPTER = 'tinker://307a1783-ac19-5274-941a-308a43108638:train:0/sampler_weights/000012'   # Erdős s5 step 12 (published)
 
 
