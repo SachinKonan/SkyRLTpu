@@ -24,6 +24,8 @@ bash "$O/run_service.sh" tunnel-inkc /scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/
 bash "$O/run_service.sh" tunnel-v5p 173.255.121.170
 # 2. watcher: registry sync (inkc + v6emath), stall watchdog incl. shim checks, prune, storage alert
 unit tinker-fork-watch "exec /bin/bash $O/fork_watch.sh >> $O/fork_watch.log 2>&1"
+# serial Inkling frozen continuations to global 36 on key 2 (user 12-02); relaunches a crashed/rebooted queue run itself
+unit tinker-cont-queue "exec /bin/bash $O/inkling_cont_queue.sh >> $O/cont_queue.log 2>&1"
 # 3. frozen MOMO shims
 unit tinker-shim-erdos "exec $PY -u $O/inkling_sample.py serve erdos 18790 $R/mf9-s1/env.txt SKYRL_GRADING_REGISTRY=$O/registry-v5p.json SKYRL_OPEN_GRADING_K=64 SKYRL_OPEN_GRADING_HTTP_CONCURRENCY=8 >> $O/shim_erdos.log 2>&1"
 unit tinker-shim-circuit "exec $PY -u $O/inkling_sample.py serve circuit 18791 >> $O/shim_circuit.log 2>&1"
