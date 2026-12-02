@@ -20,7 +20,8 @@ unit() {  # name, then the command (string); idempotent
 
 # 1. grading tunnels (sticky port maps portmap-27880/28000.json on GPFS keep every farm on its old port)
 bash "$O/run_service.sh" tunnel-inkc /scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/inkling/ink-circuit-farms-plus.json
-bash "$O/run_service.sh" tunnel-v5p 8.234.57.45
+# jump = OD w-3 (same 10.202 VPC as the 6utv/eftt farms); 8.234.57.45 stopped answering 12-02 ~08Z (mf9-s1 grading no_pool 6 h)
+bash "$O/run_service.sh" tunnel-v5p 173.255.121.170
 # 2. watcher: registry sync (inkc + v6emath), stall watchdog incl. shim checks, prune, storage alert
 unit tinker-fork-watch "exec /bin/bash $O/fork_watch.sh >> $O/fork_watch.log 2>&1"
 # 3. frozen MOMO shims
