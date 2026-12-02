@@ -307,3 +307,48 @@ def test_math_max_timeout_clamps_the_kill_limit(tmp_path, monkeypatch):
         finally:
             await service.close()
     asyncio.run(run())
+
+
+def test_dispatched_grade_without_result_fails_as_infrastructure_and_frees_its_slot(tmp_path, monkeypatch):
+    # Ray left grades in PENDING_NODE_ASSIGNMENT ~100 min while the farm counted them running (9la0, 2026-12-02).
+    async def run():
+        async with grading_farm(tmp_path, monkeypatch, slots_per_host=1) as (client, gateway, service, futures, cancelled, _):
+            deadlines = iter([0.2])
+            service.dispatch_deadline_s = lambda task, spec: next(deadlines, 30)  # only the first one is lost
+            headers = await lease_for(client)
+            lost, ok = body(), body()
+            for request in (lost, ok):
+                await client.post('/skyrl/v1/grading/submit', json=request, headers=headers)
+            await asyncio.sleep(0)
+            assert service.dispatched('math') == 2
+            view = (await client.get(f'/skyrl/v1/grading/result/{lost["request_id"]}', params={'wait': 2},
+                                     headers=headers)).json()
+            assert view['state'] == 'failed' and view['error']['class'] == 'infrastructure'
+            assert 'after dispatch' in view['error']['detail']
+            assert futures[0] in cancelled  # force-cancelled, so it cannot hold Ray resources
+            assert service.dispatched('math') == 1  # its farm slot is free again
+            futures[1].set_result(dict(result=[1.0], error=None, stdout='', metrics={}))  # in time: unaffected
+            view = (await client.get(f'/skyrl/v1/grading/result/{ok["request_id"]}', params={'wait': 2},
+                                     headers=headers)).json()
+            assert view['state'] == 'done' and view['result']['result'] == [1.0]
+            assert service.counters['infra_failures'] == 1 and service.counters['completed'] == 1
+    asyncio.run(run())
+
+
+def test_dispatch_deadline_is_admission_plus_each_familys_kill_limit():
+    from tpu.swarm.ray_train.grading_service import DISPATCH_MARGIN_S, GradingService
+    from tpu.science.challenge_contract import TASK_ENVELOPE_SECONDS
+    from tpu.science.kakeya_grade import unit_seconds
+    from tpu.science.janestreet import settings as js
+    bound = GradingService.run_bound_seconds
+    assert bound('math', dict(eval_timeout_seconds=1105)) == 1120
+    assert bound('placement', dict(resource_contract=None)) == TASK_ENVELOPE_SECONDS
+    assert bound('placement', dict(resource_contract=dict(envelope_seconds=510))) == 510
+    assert bound('ahc', dict(resource_contract=dict(outer_seconds=1234))) == 1234
+    assert bound('routing', dict(resource_contract=None)) == 1800
+    assert bound('kakeya', dict(eval_timeout_seconds=300, verify_timeout_seconds=60)) == unit_seconds(300, 60)
+    window = sorted(js.CHIP_WINDOWS)[0]
+    assert bound('janestreet', dict(window=window)) == js.window(window)['wall_limit_s'] + js.GRADE_MARGIN_S
+    service = SimpleNamespace(run_bound_seconds=bound)
+    assert GradingService.dispatch_deadline_s(service, 'placement', dict(admission_timeout_s=2400, resource_contract=None)) \
+        == 2400 + TASK_ENVELOPE_SECONDS + DISPATCH_MARGIN_S

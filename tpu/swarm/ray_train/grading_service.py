@@ -48,6 +48,11 @@ REQUEST_TTL_S = ProtocolConfig.from_env().request_ttl_s
 # tpu/science files that run on the trainer/client, not in the graders.
 CLIENT_ONLY = frozenset({'grading_transport.py', 'training_env.py', 'feedback.py', 'grading_dedup.py',
                          'kakeya_env.py'})
+# A dispatched grade with no result after its own admission wait + run limit + this margin is lost, and fails as
+# infrastructure so its client retries elsewhere. Ray can leave a submitted task in PENDING_NODE_ASSIGNMENT
+# indefinitely while newer ones run (9la0 h15/h17, 2026-12-02: 5 circuit grades ~100 min, never started), and the
+# farm counted them running, so their clients waited on them.
+DISPATCH_MARGIN_S = 600
 # Kakeya candidate budget bounds (seconds): the prompt's run() budget, not the unit lifetime.
 KAKEYA_TIMEOUT_RANGE = (1, 900)
 
@@ -364,6 +369,27 @@ class GradingService:
                                                slots_per_host=spec['slots_per_host'], helper=spec['helper'],
                                                **({'resource_contract': spec['resource_contract']} if spec['resource_contract'] else {}))
 
+    @staticmethod
+    def run_bound_seconds(task, spec):
+        """Longest a grade of ``task`` runs once admitted: the kill limit its executor enforces."""
+        contract = spec.get('resource_contract')
+        if task == 'math':
+            return spec['eval_timeout_seconds'] + 15
+        if task == 'kakeya':
+            from tpu.science.kakeya_grade import unit_seconds
+            return unit_seconds(spec['eval_timeout_seconds'], spec['verify_timeout_seconds'])
+        if task == 'janestreet':
+            from tpu.science.janestreet import settings as js
+            return js.window(spec['window'])['wall_limit_s'] + js.GRADE_MARGIN_S
+        if task in ('ahc', 'routing'):
+            return contract['outer_seconds'] if contract else 1800
+        from tpu.science.challenge_contract import TASK_ENVELOPE_SECONDS
+        return contract['envelope_seconds'] if contract else TASK_ENVELOPE_SECONDS
+
+    def dispatch_deadline_s(self, task, spec):
+        """Seconds after dispatch by which a grade has finished or is lost: admission wait + run limit + margin."""
+        return spec['admission_timeout_s'] + self.run_bound_seconds(task, spec) + DISPATCH_MARGIN_S
+
     def cancel_ref(self, ref):
         if hasattr(ref, 'future'):
             import ray
@@ -485,7 +511,17 @@ class GradingService:
             entry.ref = self.dispatch(entry.task, spec)
             entry.state = 'running'
             entry.started = time.monotonic()
-            result = await self.awaitable(entry.ref)
+            bound = self.dispatch_deadline_s(entry.task, spec)
+            try:
+                result = await asyncio.wait_for(self.awaitable(entry.ref), timeout=bound)
+            except (TimeoutError, asyncio.TimeoutError):
+                try:
+                    self.cancel_ref(entry.ref)  # force: frees its Ray resources if it ever gets them
+                except Exception:
+                    pass
+                self._event('grading_dispatch_timeout', request_id=entry.request_id, task=entry.task, seconds=bound)
+                raise RuntimeError(f'no result {bound} s after dispatch (admission + run limit + margin): '
+                                   f'lost in Ray scheduling or hung; retry elsewhere') from None
             if not isinstance(result, dict):
                 raise RuntimeError('executor returned a non-dict result')
             from tpu.science.placement_runtime import reject_infrastructure_result
