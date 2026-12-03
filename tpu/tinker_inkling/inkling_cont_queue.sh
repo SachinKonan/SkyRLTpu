@@ -12,6 +12,10 @@ O=/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling/ops
 R=/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling-runs
 QUEUE=(${CONT_QUEUE:-mf9-s1 mf9-s2 mf9-s3 mf9-s4})
 KEY=${CONT_KEY:-2}
+# 12-03 paid-parallel lanes (user OK ~$400-450, circuit first): one queue unit per run, e.g.
+#   CONT_QUEUE=mcf-s1 CONT_KEY=1 CONT_RECIPE_ARGS="TTD_RECIPE=circuit-fix GRADE_FARMS=inkc SKYRL_OPEN_GRADING_HTTP_CONCURRENCY=3 INKC_FARMS_JSON=..."
+# The run's env.txt TTD_FROZEN_SAMPLER_PATH is the paid re-host of its own step-12 adapter (bit-identical, verified).
+RECIPE_ARGS=(${CONT_RECIPE_ARGS:-TTD_RECIPE=tvg-fix GRADE_FARMS=v5p})
 STEPS=24
 log() { echo "$(date -u +%FT%TZ) $*"; }
 ntraj() { ls "$R/$1"/tinker_log/*/member_*/trajectories 2>/dev/null | wc -l; }
@@ -27,7 +31,7 @@ while true; do
     [[ -e "$R/$run/env.txt.bak-13steps" ]] || cp -p "$R/$run/env.txt" "$R/$run/env.txt.bak-13steps"
     log "starting $run ($(ntraj "$run")/$STEPS steps) on key $KEY"
     systemctl --user reset-failed "tinker-run-$run" 2>/dev/null || true
-    bash "$O/run_service.sh" run "$run" "$STEPS" "${run##*-s}" TTD_MODEL=mini TTD_RECIPE=tvg-fix GRADE_FARMS=v5p \
+    bash "$O/run_service.sh" run "$run" "$STEPS" "${run##*-s}" TTD_MODEL=mini "${RECIPE_ARGS[@]}" \
       LEARNING_RATE=0 KL_PENALTY_COEF=0 TTD_FROZEN_POLICY=1 TTD_FROZEN_SAMPLER_PATH="$sp" TINKER_KEY="$KEY"
     break
   done
