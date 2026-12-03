@@ -76,6 +76,8 @@ _SELF_CHECKPOINT_FILE = "tunix_lora_checkpoint.msgpack.npz"
 _LORA_MIX_GAMMA_FILE = "lora_mix_gamma.npz"
 _CHECKPOINT_META_FILE = "tunix_checkpoint_meta.json"
 _EPHEMERAL_MARKER_FILE = "tunix_ephemeral_marker.json"
+# HF-PEFT adapter tar written beside a sampler checkpoint when TUNIX_SAMPLER_PUBLISH=export.
+_PEFT_EXPORT_SUFFIX = ".peft.tar"
 
 
 @jax.jit
@@ -1384,6 +1386,16 @@ class TunixBackend(AbstractBackend):
             raise ValueError(f"LoRA rank {lora_config.rank} must be between 1 and {self.config.max_lora_rank}")
         if lora_config.train_unembed:
             raise ValueError("TunixBackend does not support train_unembed=True yet")
+        # Every resident model keeps its LoRA, Adam moments and (between
+        # forward_backward and optim_step) a gradient accumulator on the chips.
+        # TUNIX_MAX_RESIDENT_MODELS bounds that set; 0 leaves it unbounded.
+        resident_limit = int(os.environ.get("TUNIX_MAX_RESIDENT_MODELS", "0") or "0")
+        if resident_limit > 0 and len(self.models) >= resident_limit:
+            raise ValueError(
+                f"Trainer already holds {len(self.models)} resident models "
+                f"(TUNIX_MAX_RESIDENT_MODELS={resident_limit}): {sorted(self.models)}. "
+                f"Unload one before creating {model_id}."
+            )
 
         mix_settings = lora_mix.mix_settings_from_env()
         mix: lora_mix.MixState | None = None
@@ -1460,8 +1472,16 @@ class TunixBackend(AbstractBackend):
     def delete_model(self, model_id: str) -> None:
         if model_id not in self.models:
             raise ValueError(f"Model {model_id} not found")
-        del self.models[model_id]
-        logger.info(f"Deleted model {model_id}")
+        slot = self.models.pop(model_id)
+        # Drop every device array the slot owns (accumulator, sampler
+        # snapshots, weights, Adam moments) before the next model loads.
+        slot.accum_grads = None
+        slot.accum_count = 0
+        slot.sampler_lora_states.clear()
+        del slot
+        gc.collect()
+        self._log_hbm("delete_model/done")
+        logger.info(f"Deleted model {model_id}; resident models: {sorted(self.models)}")
 
     # ------------------------------------------------------------------ batch prep
 
@@ -2810,6 +2830,11 @@ class TunixBackend(AbstractBackend):
             if model_id:
                 if not checkpoint_id or not checkpoint_path:
                     raise ValueError(f"LoRA sample for model {model_id} is missing checkpoint information")
+                if (os.environ.get("TUNIX_SAMPLER_PUBLISH", "push") or "push") == "export":
+                    raise ValueError(
+                        f"TUNIX_SAMPLER_PUBLISH=export: model {model_id} is not served by the trainer; "
+                        "sample it through the ingress its exported adapter was uploaded to"
+                    )
                 model_names.append(
                     self.vllm_client.ensure_lora_loaded(model_id, AnyPath(checkpoint_path), checkpoint_id=checkpoint_id)
                 )
@@ -3153,8 +3178,23 @@ class TunixBackend(AbstractBackend):
         # path. With the mix this is the gamma-mixed EFFECTIVE adapter: what
         # the sampler must run is exactly what the trainer's forward ran.
         sampler_state = self._pass_lora_state(slot)
+        slot.sampler_lora_states.pop(checkpoint_id, None)
         slot.sampler_lora_states[checkpoint_id] = sampler_state
         slot.loaded_sampler_checkpoint_id = checkpoint_id
+        # Each snapshot pins one adapter-sized set of device arrays (the slot
+        # replaces its weights at every optimizer step). TUNIX_SAMPLER_STATES_KEEP
+        # keeps only the newest N per model; 0 keeps all of them.
+        sampler_keep = int(os.environ.get("TUNIX_SAMPLER_STATES_KEEP", "0") or "0")
+        if sampler_keep > 0:
+            for stale in list(slot.sampler_lora_states)[:-sampler_keep]:
+                del slot.sampler_lora_states[stale]
+        # TUNIX_SAMPLER_PUBLISH=export: the trainer serves no adapter itself.
+        # The HF-PEFT tar is written next to the sampler checkpoint (and
+        # mirrored) for the caller to upload to that adapter's own ingress.
+        publish_mode = os.environ.get("TUNIX_SAMPLER_PUBLISH", "push") or "push"
+        if publish_mode not in ("push", "export"):
+            raise ValueError(f"TUNIX_SAMPLER_PUBLISH must be 'push' or 'export', got {publish_mode!r}")
+        export_only = publish_mode == "export"
 
         # Gather once, collectively, before gating external side effects. The
         # same complete map feeds both PEFT export and the durable NPZ.
@@ -3164,7 +3204,7 @@ class TunixBackend(AbstractBackend):
         if jax.process_index() != 0:
             return
 
-        if self.vllm_client is not None:
+        if self.vllm_client is not None and not export_only:
             if self.config.vllm_lora_upload_endpoint:
                 # Push the adapter over HTTP straight to the vLLM server's
                 # local disk — no shared filesystem in the hot path.
@@ -3201,6 +3241,15 @@ class TunixBackend(AbstractBackend):
                 )
         self._mirror_checkpoint(output_path, model_id, "sampler_weights")
         logger.info(f"Saved sampler checkpoint for model {model_id} to {output_path} (persist={persist})")
+
+        if export_only:
+            peft_path = Path(str(output_path)).with_name(checkpoint_id + _PEFT_EXPORT_SUFFIX)
+            staging = peft_path.with_name(peft_path.name + ".partial")
+            staging.write_bytes(self._peft_adapter_tar_bytes(slot, lora_flat))
+            os.replace(staging, peft_path)
+            self._mirror_checkpoint(peft_path, model_id, "sampler_weights")
+            logger.info(f"Exported PEFT adapter for model {model_id} to {peft_path} (not pushed to any server)")
+            return
 
         if self.vllm_client is not None and not self.config.vllm_lora_upload_endpoint:
             # push_adapter already loaded the adapter on the push path.

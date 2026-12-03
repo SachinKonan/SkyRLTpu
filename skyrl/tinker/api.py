@@ -1,13 +1,17 @@
 import asyncio
+import hashlib
 import os
 import random
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
+from pathlib import Path
 from typing import Annotated, Any, AsyncGenerator, ClassVar, Literal
 from uuid import uuid4
 
@@ -1758,6 +1762,172 @@ async def list_checkpoints_models(
 ):
     """Just to be compatible with tinker SDK"""
     return await list_checkpoints(unique_id=unique_id, session=session)
+
+
+IMPORTED_SESSION_ID = "imported-checkpoints"
+PEFT_EXPORT_SUFFIX = ".peft.tar"
+
+
+class ImportCheckpointRequest(BaseModel):
+    """A training checkpoint (LoRA weights + optimizer state) saved by another trainer run."""
+
+    model_id: str = Field(..., pattern=ID_PATTERN, max_length=ID_MAX_LENGTH)
+    checkpoint_id: str = Field(..., pattern=ID_PATTERN, max_length=ID_MAX_LENGTH)
+    base_model: str
+    lora_rank: int = Field(..., ge=1)
+    lora_alpha: float = 32.0
+    lora_seed: int = 0
+    archive_uri: str | None = Field(
+        default=None,
+        description="Local path or gs:// URI of the checkpoint archive. Omit when the archive already sits "
+        "under checkpoints_base or the backend's checkpoint mirror.",
+    )
+
+
+class ImportCheckpointResponse(BaseModel):
+    path: str
+    created: bool
+    archive: str
+
+
+def _place_imported_archive(
+    archive_uri: str | None, local_path: Path, mirror_base: str | None, model_id: str
+) -> str:
+    """Make the archive reachable by every trainer process; returns where it lives.
+
+    With a checkpoint mirror the archive goes to the mirror, since each trainer
+    rank restores a missing local checkpoint from there when it is loaded.
+    Without one it is copied under checkpoints_base.
+    """
+    mirror_uri = f"{mirror_base.rstrip('/')}/{model_id}/{local_path.name}" if mirror_base else None
+    if archive_uri is None:
+        if local_path.is_file():
+            return str(local_path)
+        if mirror_uri is not None:
+            found = subprocess.run(
+                ["gcloud", "storage", "objects", "describe", mirror_uri, "--format=value(size)"],
+                capture_output=True, text=True, timeout=120,
+            )
+            if found.returncode == 0 and found.stdout.strip().isdigit():
+                return mirror_uri
+        raise FileNotFoundError(f"no archive at {local_path}" + (f" or {mirror_uri}" if mirror_uri else ""))
+    if mirror_uri is not None:
+        if archive_uri != mirror_uri:
+            copied = subprocess.run(
+                ["gcloud", "storage", "cp", archive_uri, mirror_uri], capture_output=True, text=True, timeout=1800
+            )
+            if copied.returncode != 0:
+                detail = (copied.stderr or copied.stdout).strip()[-2000:]
+                raise RuntimeError(f"copy {archive_uri} -> {mirror_uri} failed: {detail}")
+        return mirror_uri
+    if archive_uri.startswith("gs://"):
+        raise ValueError("a gs:// archive_uri needs the backend's checkpoint_mirror_gcs")
+    source = Path(archive_uri)
+    if not source.is_file():
+        raise FileNotFoundError(f"no archive at {source}")
+    if source.resolve() != local_path.resolve():
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        staging = local_path.with_name(f".{local_path.name}.partial")
+        shutil.copyfile(source, staging)
+        os.replace(staging, local_path)
+    return str(local_path)
+
+
+@app.post("/api/v1/import_checkpoint", response_model=ImportCheckpointResponse)
+async def import_checkpoint(
+    request: ImportCheckpointRequest, req: Request, session: AsyncSession = Depends(get_session)
+):
+    """Register a training checkpoint of another run so load_weights can resume it here.
+
+    A trainer that hosts several adapters loads each from the run that trained
+    it; those runs' model ids are unknown to this trainer's database. The
+    source model is recorded as unloaded under a session that never expires
+    into the stale-session cleanup, and the checkpoint as completed.
+    """
+    config = req.app.state.engine_config
+    if request.base_model != config.base_model:
+        raise HTTPException(
+            400, f"checkpoint base model {request.base_model!r} != trainer base model {config.base_model!r}"
+        )
+    local_path = Path(str(config.checkpoints_base)) / request.model_id / f"{request.checkpoint_id}.tar.gz"
+    mirror_base = (config.backend_config or {}).get("checkpoint_mirror_gcs")
+    try:
+        archive = await asyncio.to_thread(
+            _place_imported_archive, request.archive_uri, local_path, mirror_base, request.model_id
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise HTTPException(502, str(exc))
+
+    lora_config = types.LoraConfig(rank=request.lora_rank, alpha=request.lora_alpha, seed=request.lora_seed)
+    model_db = await session.get(ModelDB, request.model_id)
+    if model_db is None:
+        if await session.get(SessionDB, IMPORTED_SESSION_ID) is None:
+            session.add(SessionDB(session_id=IMPORTED_SESSION_ID, sdk_version="import", status="imported"))
+            await session.flush()
+        session.add(
+            ModelDB(
+                model_id=request.model_id,
+                base_model=request.base_model,
+                lora_config=lora_config.model_dump(),
+                status="unloaded",
+                request_id=0,
+                session_id=IMPORTED_SESSION_ID,
+            )
+        )
+    elif types.LoraConfig.model_validate(model_db.lora_config).rank != request.lora_rank:
+        raise HTTPException(409, f"model {request.model_id} is already registered with a different LoRA rank")
+
+    key = (request.model_id, request.checkpoint_id, types.CheckpointType.TRAINING)
+    checkpoint_db = await session.get(CheckpointDB, key)
+    created = checkpoint_db is None
+    if created:
+        session.add(
+            CheckpointDB(
+                model_id=request.model_id,
+                checkpoint_id=request.checkpoint_id,
+                checkpoint_type=types.CheckpointType.TRAINING,
+                status=CheckpointStatus.COMPLETED,
+                completed_at=datetime.now(timezone.utc),
+            )
+        )
+    elif checkpoint_db.status != CheckpointStatus.COMPLETED:
+        raise HTTPException(
+            409,
+            f"checkpoint {request.model_id}/{request.checkpoint_id} exists with status {checkpoint_db.status.value}",
+        )
+    await session.commit()
+    return ImportCheckpointResponse(
+        path=f"tinker://{request.model_id}/weights/{request.checkpoint_id}", created=created, archive=archive
+    )
+
+
+@app.get("/api/v1/training_runs/{unique_id}/checkpoints/{checkpoint_id}/peft")
+async def download_peft_adapter(
+    request: Request,
+    unique_id: str = fastapi.Path(..., pattern=ID_PATTERN, max_length=ID_MAX_LENGTH),
+    checkpoint_id: str = fastapi.Path(..., pattern=ID_PATTERN, max_length=ID_MAX_LENGTH),
+    session: AsyncSession = Depends(get_session),
+):
+    """HF-PEFT adapter tar of a sampler checkpoint saved with TUNIX_SAMPLER_PUBLISH=export."""
+    checkpoint_path = await validate_checkpoint(
+        request, unique_id, checkpoint_id, types.CheckpointType.SAMPLER, session
+    )
+    peft_path = checkpoint_path.with_name(checkpoint_id + PEFT_EXPORT_SUFFIX)
+    if not await asyncio.to_thread(peft_path.exists):
+        raise HTTPException(
+            404, f"no exported PEFT adapter for {unique_id}/{checkpoint_id} (trainer not in export mode?)"
+        )
+    file_buffer = await asyncio.to_thread(download_file, peft_path)
+    headers = {
+        "Content-Disposition": f'attachment; filename="{unique_id}_{checkpoint_id}{PEFT_EXPORT_SUFFIX}"',
+        "Content-Length": str(file_buffer.getbuffer().nbytes),
+        "X-Adapter-SHA256": hashlib.sha256(file_buffer.getbuffer()).hexdigest(),
+    }
+    return StreamingResponse(file_buffer, media_type="application/x-tar", headers=headers)
 
 
 @app.post("/api/v1/weights_info", response_model=WeightsInfoResponse)
