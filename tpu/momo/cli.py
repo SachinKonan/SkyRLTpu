@@ -726,6 +726,10 @@ def model_spec_from_env(env: dict, model_tag: str, overrides: dict | None = None
         # ScienceTrainingReward refuses anything else at the first grade: fail before any farm is leased.
         raise SpecError(f"{model_tag}: science envs grade with eval_backend 'local' and 4 CPUs per task, got "
                         f"{fields['eval_backend']!r} / {fields['num_cpus_per_task']}")
+    if mod == 'tpu.science.kakeya_env' and fields['eval_backend'] not in ('hybrid', 'farm'):
+        # 'local' would grade every 300 s Kakeya program on the MOMO host itself (no farms, load-corrupted areas, no error)
+        raise SpecError(f"{model_tag}: Kakeya grades on farms: TTD_EVAL_BACKEND must be 'hybrid' or 'farm', got "
+                        f"{fields['eval_backend']!r}")
     return ModelSpec(**fields)
 
 
@@ -852,6 +856,14 @@ def process_environment(spec: dict, envs: dict[str, dict] | None = None) -> tupl
     for m in farm:
         if spec['models'][m]['kind'] == 'farm_train':
             warnings += check_train_env(m, envs[m], spec['models'][m])
+        ttd_env = envs[m].get('TTD_ENV', 'erdos_min_overlap')
+        if spec['problem'] == 'kakeya' and ttd_env != PROBLEM_ENV['kakeya']:     # (older problems: unchanged behaviour)
+            # the env class comes from TTD_ENV, not from 'problem': a mismatch would run another problem's env on these trees
+            raise SpecError(f"{m}: client env TTD_ENV {ttd_env!r} does not match problem {spec['problem']!r} "
+                            f"(expects {PROBLEM_ENV[spec['problem']]!r})")
+    if spec['problem'] == 'kakeya' and not env.get('SKYRL_GRADER_HASH_FILES'):
+        raise SpecError('problem kakeya needs SKYRL_GRADER_HASH_FILES (the slim kakeya list) in the client environment: '
+                        'without it the local grader hash covers all of tpu/science and matches no kkfarm')
     if env.get('SKYRL_OPEN_GRADING') != '1':
         warnings.append(f'SKYRL_OPEN_GRADING is not 1: every grade of the block goes only to farms leased by the '
                         f'{grading} ingress at {env.get("SKYRL_GRADING_URL")}, and those are leased only while that '
