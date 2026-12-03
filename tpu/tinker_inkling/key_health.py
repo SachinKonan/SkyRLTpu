@@ -122,8 +122,16 @@ def cycle():
     # of trainer / run-key / partition status. Nothing else ever samples on them through this path.
     extra = pool.get('extra_sampling', {})
 
+    # 12-03: a sampler saved from a PAID-base run is billed to the org that SAMPLES it; free-tier orgs get 402 "Access is
+    # blocked due to billing status" (and would be charged otherwise). Tags whose shims serve paid-base samplers sample
+    # ONLY on the paid keys, whatever the probes say: key_pool.json "paid_keys": [...], "paid_only_sampling": [tags].
+    paid_keys = list(pool.get('paid_keys', []))
+    paid_only = set(pool.get('paid_only_sampling', []))
+
     def target(rf):
         tag = os.path.basename(rf)[len('published_adapters-'):].rsplit('.json', 1)[0]
+        if tag in paid_only and paid_keys:
+            return paid_keys
         add = [k for k in extra.get(tag, []) if k in healthy]
         for p in parts.values():
             if tag in p.get('tags', []):
