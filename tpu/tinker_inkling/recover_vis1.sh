@@ -19,13 +19,22 @@ unit() {  # name, then the command (string); idempotent
 }
 
 # 1. grading tunnels (sticky port maps portmap-27880/28000.json on GPFS keep every farm on its old port)
-bash "$O/run_service.sh" tunnel-inkc /scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/inkling/ink-circuit-farms-plus.json
+# 12-03: the 6utv/6iuv/eftt circuit farms have no external IP -> jump via OD w-3 (same 10.202 VPC)
+JUMP_IP=173.255.121.170 bash "$O/run_service.sh" tunnel-inkc /scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/inkling/ink-circuit-farms-plus.json
 # jump = OD w-3 (same 10.202 VPC as the 6utv/eftt farms); 8.234.57.45 stopped answering 12-02 ~08Z (mf9-s1 grading no_pool 6 h)
 bash "$O/run_service.sh" tunnel-v5p 173.255.121.170
 # 2. watcher: registry sync (inkc + v6emath), stall watchdog incl. shim checks, prune, storage alert
 unit tinker-fork-watch "exec /bin/bash $O/fork_watch.sh >> $O/fork_watch.log 2>&1"
 # serial Inkling frozen continuations to global 36 on key 2 (user 12-02); relaunches a crashed/rebooted queue run itself
-unit tinker-cont-queue "exec /bin/bash $O/inkling_cont_queue.sh >> $O/cont_queue.log 2>&1"
+unit tinker-cont-queue "CONT_QUEUE='mf9-s1 mf9-s2' CONT_KEY=2 exec /bin/bash $O/inkling_cont_queue.sh >> $O/cont_queue.log 2>&1"
+# 12-03 paid-parallel lanes on key 1 (user OK ~\$400-450): each run's env.txt samples its PAID re-host (bit-identical)
+for r in mf9-s3 mf9-s4; do
+  unit tinker-cont-queue-$r "CONT_QUEUE=$r CONT_KEY=1 exec /bin/bash $O/inkling_cont_queue.sh >> $O/cont_queue_$r.log 2>&1"
+done
+CIRC="TTD_RECIPE=circuit-fix GRADE_FARMS=inkc SKYRL_OPEN_GRADING_HTTP_CONCURRENCY=3 INKC_FARMS_JSON=/scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/inkling/ink-circuit-farms-plus.json"
+for r in mcf-s1 mcf-s2 mcf-s3 mcf-s4; do
+  unit tinker-cont-queue-$r "CONT_QUEUE=$r CONT_KEY=1 CONT_RECIPE_ARGS='$CIRC' exec /bin/bash $O/inkling_cont_queue.sh >> $O/cont_queue_$r.log 2>&1"
+done
 # 3. frozen MOMO shims
 unit tinker-shim-erdos "exec $PY -u $O/inkling_sample.py serve erdos 18790 $R/mf9-s1/env.txt SKYRL_GRADING_REGISTRY=$O/registry-v5p.json SKYRL_OPEN_GRADING_K=64 SKYRL_OPEN_GRADING_HTTP_CONCURRENCY=8 >> $O/shim_erdos.log 2>&1"
 unit tinker-shim-circuit "exec $PY -u $O/inkling_sample.py serve circuit 18791 >> $O/shim_circuit.log 2>&1"

@@ -63,7 +63,7 @@ case "$cmd" in
     L="${1:-/scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/inkling/ink-circuit-farms.json}"
     pkill -u "$(id -u)" -f "^ssh .*-L 127\.0\.0\.1:27881:" 2>/dev/null || true
     sleep 2
-    start_unit tinker-tunnel-inkc always --setenv=INK_FARMS="$L" --setenv=PORT_BASE=27880 \
+    start_unit tinker-tunnel-inkc always --setenv=INK_FARMS="$L" --setenv=PORT_BASE=27880 --setenv=JUMP_IP="${JUMP_IP:-}" \
       /bin/bash -c "exec /bin/bash $D/tunnel_ink.sh >> $D/tunnel_inkc.log 2>&1"
     echo "started tinker-tunnel-inkc ($L)";;
   tunnel-v5p)  # forwards to train-faster's v5p/1zmn Erdős math farms (farms-v5p.json), ports 28001.., via an ink-farm jump
