@@ -151,12 +151,22 @@ def cycle():
             changed.append(f'{os.path.basename(rf)}={want}')
     print(f'{ts} probe {r} | trainers {sorted(trainers)} run_keys {sorted(run_keys)} | shared {shared or "EMPTY"}'
           f' | partitions {sorted(parts) or "none"} lendable {sorted(lendable)} | rewrote {changed or "none"}', flush=True)
+    return r
 
 
 if __name__ == '__main__':
+    all_err = 0
     while True:
         try:
-            cycle()
+            r = cycle()
+            # 12-03: the process's Tinker auth wedged ("JWT refresh failed ... Connection error") and EVERY probe returned
+            # 'ERR ...' for an hour while Tinker itself was fine; rotations froze on dead keys. Two all-ERR cycles in a row
+            # -> exit; systemd (Restart=always) starts a fresh process with fresh clients.
+            all_err = all_err + 1 if r and all(str(v).startswith('ERR') for v in r.values()) else 0
+            if all_err >= 2:
+                print(time.strftime('%H:%M:%SZ', time.gmtime()), 'every key ERR twice in a row: exiting for a fresh '
+                      'process (systemd restarts it)', flush=True)
+                os._exit(3)
         except Exception as e:  # noqa: BLE001
             print(time.strftime('%H:%M:%SZ', time.gmtime()), 'cycle failed', type(e).__name__, str(e)[:200], flush=True)
         if '--once' in sys.argv:
