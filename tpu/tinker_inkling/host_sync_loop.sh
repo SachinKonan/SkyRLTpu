@@ -15,6 +15,10 @@ while true; do
       /home/gcpuser/inkling-momo/run/registry-circuit-internal.json "$W3" 2>&1 | sed "s/^/$(ts) momo_sync: /"
   timeout 120 nice python3 "$O/push_host_registry.py" "$TVG/farms-v6emath.json" \
       /home/gcpuser/inkling-momo/run/registry-erdos-internal.json "$W3" 2>&1 | sed "s/^/$(ts) momo_sync: /"
+  # 12-03 Kakeya MOMO-gen Inkling shims (8823/8825): train-faster's auto-refreshed Kakeya kkfarm list (grader 9bcc360b)
+  [[ -s "$TVG/inkling/ink-kakeya-momo-farms.json" ]] && timeout 120 nice python3 "$O/push_host_registry.py" \
+      "$TVG/inkling/ink-kakeya-momo-farms.json" /home/gcpuser/inkling-momo/run/registry-kakeya-internal.json "$W3" 2>&1 \
+      | sed "s/^/$(ts) momo_sync: /"
   echo "$(ts) loop ok" > "$O/host_sync_loop.heartbeat"
   sleep 120
 done
