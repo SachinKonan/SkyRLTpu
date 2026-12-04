@@ -295,11 +295,16 @@ async def inkling_sample(parent_states: list[dict], sampler_path: str, api_key: 
         async def grade(seq):
             cap = _Capture()
             env = Env(renderer, State.from_dict(parent), cap, cfg)
-            await env.step(seq.tokens, 0)
+            res = await env.step(seq.tokens, 0)
+            # 5th element (momo-v7gen): where the child was graded (farm / host class / CPU model), {} if unknown.
+            # MOMO clients read elements 0-3 by index, so older ones are unaffected.
+            m = getattr(res, 'metrics', None) or {}
+            g = {k: str(m['science/' + k]) for k in ('grading_farm', 'grading_host_class', 'grading_cpu_model')
+                 if m.get('science/' + k) not in (None, '')}
             s = cap.state
             if s is None:                        # invalid / unparsable / failed grade
-                return (None, None, None, None)
-            return (s.code, s.value, s.construction, s.observation)
+                return (None, None, None, None, g)
+            return (s.code, s.value, s.construction, s.observation, g)
         return list(await asyncio.gather(*(grade(s) for s in seqs)))
 
     return list(await asyncio.gather(*(one_parent(p) for p in parent_states)))
