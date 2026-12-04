@@ -151,6 +151,7 @@ def _rotation():
 # fills. Missing/unwritable dir -> per-process counts only (the old behaviour).
 INFLIGHT_DIR = os.environ.get('INKLING_INFLIGHT_DIR', '/dev/shm/inkling-inflight')
 INFLIGHT_CAP = int(os.environ.get('INKLING_KEY_INFLIGHT_CAP', 384))
+OVERFLOW_KEYS = {k for k in os.environ.get('INKLING_OVERFLOW_KEYS', '').split(',') if k}   # see _pick_key (12-04)
 INFLIGHT_MAX_AGE_S, HEARTBEAT_S = 30.0, 5.0
 _inflight_lock = threading.Lock()
 _heartbeat_started = False
@@ -235,8 +236,11 @@ def _pick_key(sampler_path: str, requested: str) -> str:
     # Only keys in the rotation (2026-11-30: a throttled owner key can be left out; it used to be returned whenever it
     # was not listed). The requested key only breaks ties.
     load = _global_inflight()
-    under = [k for k in keys if load.get(k, 0) < INFLIGHT_CAP] or keys
-    return min(under, key=lambda k: (load.get(k, 0), k != requested))
+    under = [k for k in keys if load.get(k, 0) < INFLIGHT_CAP]
+    # 12-04: OVERFLOW_KEYS (e.g. the paid keys) are used only when every other rotation key is at its cap.
+    pref = [k for k in under if k not in OVERFLOW_KEYS]
+    pool = pref or under or [k for k in keys if k not in OVERFLOW_KEYS] or keys
+    return min(pool, key=lambda k: (load.get(k, 0), k != requested))
 
 
 async def _sampling_client(sampler_path: str, api_key: str):
