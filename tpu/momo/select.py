@@ -1,4 +1,5 @@
 """Model choice by Thompson sampling over a model x writer table; adapters rotate within the chosen model.
+(MOMO v7, per-parent Thompson over (tree, model, adapter): TreeAdapterSelector at the end of this module.)
 
 A trial is one parent expanded by a model; a win is the parent's best valid child (children identical to the parent's
 code excluded) beating the parent by more than eps (the re-grade noise floor; runner._finish). Each cell
@@ -129,3 +130,134 @@ class TableSelector:
         writers = sorted(set(self.models) | {w for _, w in self.rec})
         return {f'{m} on {w}': dict(mean=round(self.mean(m, w), 4), trials=self.rec.get((m, w), [0, 0])[1],
                                     wins=self.rec.get((m, w), [0, 0])[0]) for m in self.models for w in writers}
+
+
+TS_FORMAT = 'tree-adapter-ts-v1'
+
+
+class TreeAdapterSelector:
+    """MOMO v7 (selection.rule 'tree_adapter_ts'): per-PARENT Thompson sampling over (tree, model, adapter) cells.
+
+    A trial is one parent group (1 parent x `children` programs) expanded by one adapter; the win rule is the table
+    selector's (runner: best valid child, re-emitted pool code excluded, beats the parent by > eps). The cell of
+    (tree t, adapter a) is a Beta posterior:
+
+        mu0(t, a) = p0[owner(t)] * (1 if model(a) == owner(t) else rho)      # p0 = selection.home_prior
+        (adapters of one model start equal on every tree: no own-seed bias)
+        sharing across trees, per adapter a, with the (faded) counts w, n of all its cells:
+            W_a = sum_t w[t, a]      N_a = sum_t n[t, a]      mbar_a = mean_t mu0(t, a)
+            pooled_a = (k * mbar_a + W_a) / (k + N_a)         # the adapter's pooled posterior mean
+            lam_a    = pool_share * N_a / (N_a + k)           # weight of the pooled evidence (0 with no trials)
+        mu(t, a)  = (1 - lam_a) * mu0(t, a) + lam_a * pooled_a
+        posterior = Beta(k * mu + w[t, a],  k * (1 - mu) + n[t, a] - w[t, a])
+
+    so an adapter that fails on some trees (a broken one) has its prior mean pulled down on every tree, while a cell's
+    own evidence still decides once it has more than ~k trials. Fading: when a cell gets an outcome its accumulated
+    counts are first multiplied by gamma (cells that are not updated keep theirs). Draw: one sample from every cell of
+    the parent's tree, the largest wins (`allowed` restricts the argmax to adapters with capacity; every cell is still
+    sampled, so the RNG stream does not depend on capacity). No rotation, no fixed adapter.
+    """
+
+    def __init__(self, adapters: list[Adapter], home_prior: dict[str, float], tree_owner: dict[str, str], *,
+                 rho: float = 0.5, k: float = 4.0, gamma: float = 0.9, pool_share: float = 1.0,
+                 seed: int | None = None):
+        self.adapters = list(adapters)
+        self.by_name = {a.name: a for a in self.adapters}
+        self.models = sorted({a.model for a in adapters})
+        self.tree_owner = dict(tree_owner)
+        need = set(self.models) | set(self.tree_owner.values())
+        missing = sorted(m for m in need if m not in home_prior)
+        if missing:
+            raise ValueError(f'home_prior has no rate for models {missing}')
+        bad = {m: p for m, p in home_prior.items() if not 0.0 < float(p) < 1.0}
+        if bad:
+            raise ValueError(f'home_prior rates must be in (0, 1): {bad}')
+        if not all(math.isfinite(float(x)) for x in (rho, k, gamma, pool_share)) or not 0.0 < rho <= 1.0 or k <= 0 \
+                or not 0.0 < gamma <= 1.0 or not 0.0 <= pool_share <= 1.0:
+            raise ValueError('need finite 0 < rho <= 1, k > 0, 0 < gamma <= 1, 0 <= pool_share <= 1')
+        if any('|' in x for x in list(self.by_name) + list(self.tree_owner)):
+            raise ValueError("tree ids and adapter names must not contain '|' (checkpoint cell keys are 'tree|adapter')")
+        self.p = {m: float(home_prior[m]) for m in sorted(need)}
+        self.rho, self.k, self.gamma, self.pool_share = float(rho), float(k), float(gamma), float(pool_share)
+        self.rng = random.Random(seed)
+        self.rec: dict[tuple[str, str], list[float]] = {}     # (tree, adapter name) -> faded [wins, trials]
+        self.raw: dict[tuple[str, str], list[int]] = {}       # the same, unfaded (reporting only)
+
+    # ------------------------------------------------------------------ posterior
+    def mu0(self, tree: str, adapter: Adapter) -> float:
+        """A tree this block does not know (no owner) counts as another model's tree for every adapter."""
+        owner = self.tree_owner.get(tree)
+        if owner is None:
+            return self.rho * self.p[adapter.model]
+        return self.p[owner] * (1.0 if adapter.model == owner else self.rho)
+
+    def pooled(self, adapter: Adapter) -> tuple[float, float]:
+        """(the adapter's pooled posterior mean over all trees, its pooled faded trials N_a)."""
+        W = sum(v[0] for (_, a), v in self.rec.items() if a == adapter.name)
+        N = sum(v[1] for (_, a), v in self.rec.items() if a == adapter.name)
+        trees = list(self.tree_owner) or [None]
+        mbar = sum(self.mu0(t, adapter) for t in trees) / len(trees)
+        return (self.k * mbar + W) / (self.k + N), N
+
+    def prior_mean(self, tree: str, adapter: Adapter) -> float:
+        pm, N = self.pooled(adapter)
+        lam = self.pool_share * N / (N + self.k)
+        return (1.0 - lam) * self.mu0(tree, adapter) + lam * pm
+
+    def posterior(self, tree: str, adapter: Adapter) -> tuple[float, float]:
+        mu = self.prior_mean(tree, adapter)
+        w, n = self.rec.get((tree, adapter.name), (0.0, 0.0))
+        return self.k * mu + w, self.k * (1.0 - mu) + (n - w)
+
+    def mean(self, tree: str, adapter: Adapter) -> float:
+        a, b = self.posterior(tree, adapter)
+        return a / (a + b)
+
+    # ------------------------------------------------------------------ choice
+    def choose(self, tree: str, allowed: set[str] | None = None) -> Adapter:
+        """The adapter for one parent of `tree`. allowed: adapter names that may take it (None = all)."""
+        best, best_draw = None, float('-inf')
+        for a in self.adapters:                  # fixed order, every cell sampled: the RNG stream replays exactly
+            draw = self.rng.betavariate(*self.posterior(tree, a))
+            if (allowed is None or a.name in allowed) and draw > best_draw:
+                best, best_draw = a, draw
+        if best is None:
+            raise ValueError('no adapter available')
+        return best
+
+    def record(self, tree: str, adapter: Adapter, win: bool) -> None:
+        r = self.rec.setdefault((tree, adapter.name), [0.0, 0.0])
+        r[0], r[1] = r[0] * self.gamma + float(bool(win)), r[1] * self.gamma + 1.0
+        raw = self.raw.setdefault((tree, adapter.name), [0, 0])
+        raw[0] += int(bool(win))
+        raw[1] += 1
+
+    # ------------------------------------------------------------------ persistence / reporting
+    def to_dict(self) -> dict:
+        return dict(format=TS_FORMAT, cells={f'{t}|{a}': v for (t, a), v in sorted(self.rec.items())},
+                    raw={f'{t}|{a}': v for (t, a), v in sorted(self.raw.items())},
+                    home_prior=self.p, rho=self.rho, k=self.k, gamma=self.gamma, pool_share=self.pool_share,
+                    tree_owner=self.tree_owner, adapters=[[a.name, a.model, a.ref] for a in self.adapters])
+
+    def load(self, d: dict) -> None:
+        if d.get('format') != TS_FORMAT:
+            raise ValueError(f'checkpoint selector records have format {d.get("format")!r}, not {TS_FORMAT!r} '
+                             '(written by another selection rule): start a fresh out_dir')
+        mine = self.to_dict()
+        diff = [key for key in ('home_prior', 'rho', 'k', 'gamma', 'pool_share', 'tree_owner', 'adapters')
+                if d.get(key) != mine[key]]
+        if diff:
+            raise ValueError(f'checkpoint was written with another {diff}; the spec must match to resume')
+        self.rec = {tuple(key.split('|', 1)): [float(x) for x in v] for key, v in d['cells'].items()}
+        self.raw = {tuple(key.split('|', 1)): [int(x) for x in v] for key, v in d.get('raw', {}).items()}
+
+    def table(self) -> dict:
+        """summary.json: per adapter its pooled mean and raw trials; per tried cell its posterior mean and raw counts."""
+        out = {}
+        for a in self.adapters:
+            pm, _ = self.pooled(a)
+            cells = {t: dict(mean=round(self.mean(t, a), 4), trials=r[1], wins=r[0])
+                     for (t, name), r in sorted(self.raw.items()) if name == a.name}
+            out[a.name] = dict(model=a.model, pooled_mean=round(pm, 4), trials=sum(c['trials'] for c in cells.values()),
+                               wins=sum(c['wins'] for c in cells.values()), trees=cells)
+        return out

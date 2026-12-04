@@ -56,6 +56,35 @@ MOMO-train v6 (train_mode 'v6'; async, training never blocks generation, no paus
     The interrupted-update replay: TPU models need none (resume reloads the last published state and re-streams the
     version's persisted groups, which count toward G, so the update is re-made on the same groups); Inkling keeps the
     train intent + replay of the legacy mode, without the hold (jobs sampled meanwhile are stale).
+
+MOMO v7 (selector = select.TreeAdapterSelector, spec selection.rule 'tree_adapter_ts'; frozen adapters only, no
+MOMO-train; everything above is unchanged for the other selectors):
+    job = still parents_per_job parent slots x children programs, the budget unit and the COMMIT unit. Each slot
+    picks its parent, then draws its adapter from the cells of that parent's tree (per-parent Thompson). The job is
+    split by adapter into batches; each batch is one expand(adapter, its parents) on that adapter's expander, all
+    batches of a job run concurrently, the job commits when its last batch is back (one jobs.jsonl row, with
+    per-parent tree / model / adapter / win lists; `model` and `adapter` are '+'-joined tags when mixed).
+    parents (tree_schedule {warmup_steps W, keep_value, keep_gain, phase_b_steps B, parents_per_step S}; absent =
+    phase C from the first job):
+      A  every tree runs W tree-steps: S parents by the tree's OWN PUCT (Pool.select_tree_step: candidates, rank
+         prior, value scale and T of that tree only; one parent per lineage within the step), cut into jobs of
+         parents_per_job, all of one tree. A tree's next step is selected only after every job of its previous step
+         has COMMITTED (strict; trees run in parallel, so the prefix lasts about (W + B) x the slowest batch).
+      cut  when every A job has committed: keep the keep_value trees with the best current value, plus the keep_gain
+         trees with the largest warmup gain (best now - best at the start) among the rest (ties: spec tree order).
+      B  B more tree-steps for each kept tree, as in A.
+      C  Pool.select on the merged pool (v6: elite slot, pending cap, lineage block), to the end of the budget.
+    capacity counts PARENTS, not jobs: a model holds at most slots x parents_per_job parents in flight, an adapter at
+    most max_parents_per_adapter (default 2 x parents_per_job; each TPU adapter has its own ingress and farms). A
+    batch starts as soon as it is dispatched (no per-model queue; max_waiting_per_model and max_block_seconds do not
+    apply). A slot's draw takes the best sampled cell among the adapters with room, and a job is dispatched only when
+    the healthy models together have room for all its parents: a slow model (Inkling) at its cap never blocks
+    dispatch, its share then follows its capacity. max_outstanding still caps the jobs in flight (jobs wait for their
+    slowest batch to commit, so v7 specs raise it to ~40).
+    failure of a batch (exception, timeout, wrong parents): nothing is refunded or re-selected; the model backs off
+    as above and the SAME batch is retried in place (max_failures / max_identical_failures stop the run as above).
+    checkpoint: also the cells, the phase, the cut and each tree's step + the parent lists of its current step
+    (jobs of that step not yet committed are dispatched again with the same parents on --resume, adapters re-drawn).
 """
 from __future__ import annotations
 
@@ -70,7 +99,7 @@ import time
 from dataclasses import dataclass, field
 
 from .pool import ParentResult, Pool, atomic_write_json
-from .select import Adapter, TableSelector
+from .select import Adapter, TableSelector, TreeAdapterSelector
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +168,9 @@ class Job:
     task: asyncio.Future | None = None   # the running expand()
     superseded: bool = False             # cancelled because its model published new weights (refunded)
     ext: str = ''                        # external id '<block>:<incarnation>:<job>' (JOB_ID, train())
+    adapters: list | None = None         # v7: the adapter of each parent slot (adapter is None then)
+    phase: str = ''                      # v7: 'A' | 'B' | 'C'
+    plan: tuple | None = None            # v7 phases A/B: (tree, index in the tree's current step)
 
 
 class _Hooks:
@@ -202,11 +234,33 @@ class RunConfig:
     dispatch_fallback_seconds: float = 0.0   # v6: after the strict v2 rule blocked this long, free-slot models dispatch
     drain_timeout: float = 0.0           # v6 TPU: > 0 = drain in-flight generations before a publish (then kill leftovers)
     inflight_fb: int = 2                 # v6 TPU: forward_backwards in flight on the trainer
+    # MOMO v7 (module docstring)
+    tree_schedule: dict | None = None    # {warmup_steps, keep_value, keep_gain, phase_b_steps, parents_per_step}
+    max_parents_per_adapter: int = 0     # parents in flight per adapter (0 = 2 x parents_per_job)
 
 
 def error_signature(exc: BaseException) -> str:
     """Type + message with digits blanked (ports, ids, counts), so 'the same error' survives incidental numbers."""
     return f'{type(exc).__name__}: {re.sub(r"[0-9]+", "#", str(exc))[:200]}'
+
+
+TREE_SCHEDULE_DEFAULTS = dict(warmup_steps=3, keep_value=3, keep_gain=1, phase_b_steps=2, parents_per_step=16)
+
+
+def grading_record(results: list[ParentResult]) -> dict:
+    """jobs.jsonl: where each parent's children were graded: counts by host class, and the farm / host class of the
+    best valid child. {} when no child carries a grading record (older expanders / shims, local grading)."""
+    if not any(c.grading for pr in results for c in pr.children):
+        return {}
+    counts, farms, classes = [], [], []
+    for pr in results:
+        counts.append(dict(collections.Counter((c.grading.get('grading_host_class') or 'unknown')
+                                               for c in pr.children if c.grading)))
+        valid = [c for c in pr.children if c.value is not None]
+        g = (max(valid, key=lambda c: c.value).grading or {}) if valid else {}
+        farms.append(g.get('grading_farm'))
+        classes.append(g.get('grading_host_class'))
+    return dict(grading_per_parent=counts, best_child_farm=farms, best_child_host_class=classes)
 
 
 def _has_spread(pr: ParentResult) -> bool:
@@ -286,6 +340,24 @@ class MomoRunner:
         self.recent_valid = {m: collections.deque(maxlen=max(1, cfg.health_window)) for m in expanders}
         self.inflight: dict[str, Job] = {}
         self.incarnation = 1                     # +1 per resume (MOMO-train checkpoints persist it)
+        # MOMO v7
+        self.v7 = isinstance(selector, TreeAdapterSelector)
+        if cfg.tree_schedule is not None and not self.v7:
+            raise ValueError('tree_schedule needs the tree_adapter_ts selector')
+        if self.v7 and self.train_on:
+            raise ValueError('the tree_adapter_ts selector runs frozen adapters only (no MOMO-train)')
+        self.sched: dict | None = None           # tree-schedule state (checkpointed); None = phase C throughout
+        if self.v7 and cfg.tree_schedule is not None:
+            ts = dict(TREE_SCHEDULE_DEFAULTS, **cfg.tree_schedule)
+            trees = list(dict.fromkeys(selector.tree_owner))        # spec order
+            self.sched = dict(cfg=ts, phase='A', kept=None, cut=None, best0={t: pool.tree_best(t) for t in trees},
+                              trees={t: dict(step=0, plan=None) for t in trees})
+        self.plan_inflight: set[tuple] = set()   # (tree, index) of the current steps' jobs in flight
+        self.job_tasks: set[asyncio.Task] = set()
+        self.out_model = {m: 0 for m in expanders}                     # parents in flight per model / adapter
+        self.out_adapter = {a.name: 0 for a in selector.adapters}
+        self.model_parents: dict[str, int] = {}  # committed parents per model / adapter (summary)
+        self.adapter_parents: dict[str, int] = {}
 
     def ext_id(self, job_id: str) -> str:
         base = f'{self.incarnation}:{job_id}'
@@ -312,6 +384,8 @@ class MomoRunner:
         k = min(self.cfg.parents_per_job, rem // self.cfg.children)
         if k <= 0:
             return False
+        if self.v7:
+            return self._dispatch_v7(k)
         if self.v6:
             return self._dispatch_v2(k)
         healthy = self._available()
@@ -370,6 +444,235 @@ class MomoRunner:
                         time.monotonic() - self.v2_blocked_since, sorted(healthy - allowed))
         self._enqueue(adapter, parents, writers)
         return True
+
+    # ------------------------------------------------------------------ MOMO v7 dispatch
+    def _free_v7(self) -> dict[str, int]:
+        """Adapter name -> parents it may still take now (its own cap and its model's; models in backoff: none)."""
+        ppj = self.cfg.parents_per_job
+        cap_a = self.cfg.max_parents_per_adapter or 2 * ppj
+        healthy = self._healthy()
+        return {a.name: max(0, min(cap_a - self.out_adapter[a.name],
+                                   self.slots.get(a.model, 1) * ppj - self.out_model[a.model]))
+                if a.model in healthy else 0 for a in self.sel.adapters}
+
+    def _capacity_v7(self) -> int:
+        """Parents the healthy models can take now (per model: its free parents, at most its adapters' together)."""
+        free, ppj = self._free_v7(), self.cfg.parents_per_job
+        total = 0
+        for m in self._healthy():
+            total += min(self.slots.get(m, 1) * ppj - self.out_model[m],
+                         sum(free[a.name] for a in self.sel.adapters if a.model == m))
+        return total
+
+    def _advance_phase(self) -> None:
+        s = self.sched
+        ts = s['cfg']
+        if s['phase'] == 'A' and all(st['step'] >= ts['warmup_steps'] for st in s['trees'].values()):
+            trees = list(s['trees'])
+            best = {t: self.pool.tree_best(t) for t in trees}
+            fin = lambda x: x == x and abs(x) != float('inf')
+            gain = {t: best[t] - s['best0'][t] if fin(best[t]) and fin(s['best0'][t]) else float('-inf') for t in trees}
+            by_value = sorted(trees, key=lambda t: best[t], reverse=True)[:ts['keep_value']]      # stable: spec order
+            by_gain = sorted((t for t in trees if t not in by_value), key=lambda t: gain[t],
+                             reverse=True)[:ts['keep_gain']]
+            s.update(phase='B', kept=by_value + by_gain,
+                     cut=dict(by_value=by_value, by_gain=by_gain, best=best, gain=gain, jobs_done=self.jobs_done))
+            logger.info('tree schedule: cut after %d jobs: kept by value %s, by gain %s', self.jobs_done, by_value,
+                        by_gain)
+        if s['phase'] == 'B' and all(s['trees'][t]['step'] >= ts['warmup_steps'] + ts['phase_b_steps']
+                                     for t in s['kept']):
+            s['phase'] = 'C'
+            logger.info('tree schedule: phase C (merged pool) after %d jobs', self.jobs_done)
+
+    def _next_parents_v7(self, k: int) -> tuple[list[dict], str, tuple | None]:
+        """The next job's parents: (parents, phase, plan). Phases A/B: the next job, not in flight, of a tree's
+        current step; [] while every active tree waits for its step to commit."""
+        s = self.sched
+        while s is not None and s['phase'] != 'C':
+            self._advance_phase()
+            if s['phase'] == 'C':
+                break
+            ts, phase = s['cfg'], s['phase']
+            target = ts['warmup_steps'] + (ts['phase_b_steps'] if phase == 'B' else 0)
+            skipped = False                # a tree or job with nothing to expand was passed over: look again
+            for tree in (list(s['trees']) if phase == 'A' else s['kept']):
+                st = s['trees'][tree]
+                if st['step'] >= target:
+                    continue
+                if st['plan'] is None:     # every job of the tree's previous step has committed: select the next
+                    jobs = self.pool.select_tree_step(tree, ts['parents_per_step'], self.cfg.parents_per_job)
+                    if not jobs:
+                        logger.warning('tree schedule: %s has no selectable state, its remaining steps are skipped',
+                                       tree)
+                        st['step'], skipped = target, True
+                        continue
+                    st['plan'] = [dict(ids=[p['id'] for p in j], done=False) for j in jobs]
+                for i, c in enumerate(st['plan']):
+                    if c['done'] or (tree, i) in self.plan_inflight:
+                        continue
+                    c['ids'] = [x for x in c['ids'] if x in self.pool.by_id][:k]     # [:k]: the budget's last job
+                    if c['ids']:
+                        return [self.pool.by_id[x] for x in c['ids']], phase, (tree, i)
+                    c['done'], skipped = True, True
+                self._step_done(tree)
+            if not skipped:
+                return [], phase, None
+        return self.pool.select(k), 'C', None
+
+    def _step_done(self, tree: str) -> None:
+        st = self.sched['trees'][tree]
+        if st['plan'] is not None and all(c['done'] for c in st['plan']):
+            st['step'] += 1
+            st['plan'] = None
+
+    def _dispatch_v7(self, k: int) -> bool:
+        if self._capacity_v7() <= 0:
+            return False
+        parents, phase, plan = self._next_parents_v7(k)
+        if not parents or self._capacity_v7() < len(parents):
+            return False
+        adapters = []
+        for p in parents:
+            free = self._free_v7()
+            a = self.sel.choose(self.pool.tree.get(p['id'], '?'), allowed={n for n, f in free.items() if f > 0})
+            adapters.append(a)
+            self.out_adapter[a.name] += 1
+            self.out_model[a.model] += 1
+        self.pool.reserve([p['id'] for p in parents])
+        self.max_pending_seen = max(self.max_pending_seen, max(self.pool.pending.values()))
+        programs = len(parents) * self.cfg.children
+        self.charged += programs
+        self._seq += 1
+        job = Job(f'j{self._seq:05d}', None, parents, [self.pool.writer.get(p['id'], '?') for p in parents], programs,
+                  adapters=adapters, phase=phase, plan=plan)
+        job.ext = self.ext_id(job.job_id)
+        logger.info('dispatch %s phase %s%s: %s', job.job_id, phase, f' tree {plan[0]}' if plan else '',
+                    dict(collections.Counter(a.name for a in adapters)))
+        self.outstanding += 1
+        self.inflight[job.job_id] = job
+        if plan:
+            self.plan_inflight.add(plan)
+        task = asyncio.create_task(self._job_v7(job), name=f'momo-{job.job_id}')
+        self.job_tasks.add(task)
+        task.add_done_callback(self.job_tasks.discard)
+        return True
+
+    async def _job_v7(self, job: Job):
+        ids = [p['id'] for p in job.parents]
+        batches: dict[str, list[dict]] = {}
+        for p, a in zip(job.parents, job.adapters):
+            batches.setdefault(a.name, []).append(p)
+        tasks = [asyncio.ensure_future(self._batch_v7(job, self.sel.by_name[name], ps)) for name, ps in batches.items()]
+        try:
+            try:
+                parts = await asyncio.gather(*tasks)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:       # a batch gave up because the run is stopping (fatal is set)
+                logger.warning('job %s not committed: %s', job.job_id, exc)
+                return
+            try:
+                results = [pr for part in parts for pr in part]
+                self.pool.check_results(results, ids)
+                self._finish_v7(job, results)
+            except Exception as exc:
+                # v7 never refunds a job: its batches succeeded, so this is a bookkeeping failure -> stop the run.
+                logger.exception('job %s: bookkeeping failed', job.job_id)
+                if not self.fatal:
+                    self.fatal = RuntimeError(f'job {job.job_id}: results could not be committed: {exc!r}')
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for a in job.adapters:
+                self.out_adapter[a.name] -= 1
+                self.out_model[a.model] -= 1
+            self.pool.release(ids)
+            if self.inflight.pop(job.job_id, None) is not None:
+                self.outstanding -= 1
+            self.plan_inflight.discard(job.plan)
+            self.changed.set()
+
+    async def _batch_v7(self, job: Job, adapter: Adapter, parents: list[dict]) -> list[ParentResult]:
+        """One adapter's parents of a job: expand, retried in place after the model's backoff until it succeeds or
+        the run stops."""
+        model = adapter.model
+        while True:
+            wait = self.backoff_until[model] - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            if self.fatal:
+                raise RuntimeError(f'batch {adapter.name} dropped: the run is stopping')
+            started = time.monotonic()
+            try:
+                token = JOB_ID.set(job.ext)
+                try:
+                    task = asyncio.ensure_future(self.exp[model].expand(adapter, parents, self.cfg.children))
+                finally:
+                    JOB_ID.reset(token)
+                results = await _expand_within(task, self.cfg.job_timeout)
+                self.pool.check_results(results, [p['id'] for p in parents])
+            except Exception as exc:
+                self._failed(job, model, exc, started, refund=False, name=adapter.name)
+                self.changed.set()
+                continue
+            self.fail_streak[model], self.same_error[model] = 0, ('', 0)
+            return results
+
+    def _finish_v7(self, job: Job, results: list[ParentResult]):
+        """Commit one v7 job (all its batches are back and passed Pool.check_results)."""
+        by = {pr.parent_id: pr for pr in results}
+        results = [by[p['id']] for p in job.parents]
+        known = set(self.pool._codes)
+        added = self.pool.commit(results, writer_model={p['id']: a.model for p, a in zip(job.parents, job.adapters)},
+                                 job_id=job.job_id)
+        trees, win_per_parent, valid_per_parent, children_per_parent = [], [], [], []
+        per_model: dict[str, list[int]] = {}
+        for pr, a in zip(results, job.adapters):
+            parent = self.pool.by_id.get(pr.parent_id)
+            pv = parent.get('value') if parent else None
+            tree = self.pool.tree.get(pr.parent_id, '?')
+            valid = [c.value for c in pr.children if c.value is not None]
+            new = [c.value for c in pr.children if c.value is not None and not (c.code and c.code in known)]
+            win = bool(new) and pv is not None and max(new) > float(pv) + self.cfg.eps
+            self.sel.record(tree, a, win)
+            trees.append(tree); win_per_parent.append(int(win))
+            valid_per_parent.append(len(valid)); children_per_parent.append(len(pr.children))
+            pm = per_model.setdefault(a.model, [0, 0])
+            pm[0] += len(valid); pm[1] += len(pr.children)
+            self.model_parents[a.model] = self.model_parents.get(a.model, 0) + 1
+            self.adapter_parents[a.name] = self.adapter_parents.get(a.name, 0) + 1
+        self.completed_programs += job.programs
+        self.jobs_done += 1
+        models = sorted({a.model for a in job.adapters})
+        tag = '+'.join(models)
+        self.model_jobs[tag] = self.model_jobs.get(tag, 0) + 1
+        for m, (v, c) in per_model.items():
+            self._health(m, v, c)
+        tree_step = None
+        if job.plan:
+            tree, i = job.plan
+            st = self.sched['trees'][tree]
+            tree_step = st['step'] + 1         # the tree-step this job belongs to (1 = the first after the start tree)
+            if st['plan'] is not None and i < len(st['plan']):
+                st['plan'][i]['done'] = True
+            self._step_done(tree)
+        if self.cfg.log_path:
+            row = dict(job=job.job_id, adapter='+'.join(sorted({a.name for a in job.adapters})), model=tag,
+                       parents=[p['id'] for p in job.parents], writers=job.writers, wins=sum(win_per_parent),
+                       added=len(added), valid=sum(valid_per_parent), children=sum(children_per_parent),
+                       valid_per_parent=valid_per_parent, children_per_parent=children_per_parent,
+                       best=self.pool._value(self.pool.best()),
+                       seconds=round(time.time() - job.dispatched_at, 1), completed_programs=self.completed_programs,
+                       phase=job.phase, tree=job.plan[0] if job.plan else None,
+                       tree_step=tree_step,
+                       trees=trees, models=[a.model for a in job.adapters], adapters=[a.name for a in job.adapters],
+                       win_per_parent=win_per_parent, **grading_record(results))
+            with open(self.cfg.log_path, 'a') as f:
+                f.write(json.dumps(row) + '\n')
+        if self.cfg.checkpoint_path and self.jobs_done % self.cfg.checkpoint_every == 0:
+            self.checkpoint()
 
     def _with_room(self, models: set[str]) -> set[str]:
         lim = self.cfg.max_waiting_per_model
@@ -431,6 +734,8 @@ class MomoRunner:
         to max_waiting_per_model). When the picked model's queue is full, dispatch WAITS for it instead of giving the
         job to another model, so each model's share of jobs (and updates) follows the selector, not model speed.
         v6: the v2 rule (_room_v2)."""
+        if self.v7:
+            return bool(self._healthy())       # (capacity is checked per job in _dispatch_v7)
         if self.v6:
             return self._room_v2()
         if self.blocked is not None:
@@ -680,8 +985,10 @@ class MomoRunner:
                 self.outstanding -= 1
                 self.changed.set()
 
-    def _failed(self, job: Job, model: str, exc: Exception, started: float):
-        self.charged -= job.programs
+    def _failed(self, job: Job, model: str, exc: Exception, started: float, refund: bool = True,
+                name: str | None = None):
+        if refund:                       # (v7 retries the batch in place: the job stays charged)
+            self.charged -= job.programs
         self.failures += 1
         now = time.monotonic()
         sig = error_signature(exc)
@@ -695,7 +1002,7 @@ class MomoRunner:
         self.last_fail_at[model] = now
         same = self.same_error[model][1]
         logger.warning('job %s (%s) failed: %s; %s backs off %.0f s (streak %d, same error x%d)', job.job_id,
-                       job.adapter.name, sig, model, max(0.0, self.backoff_until[model] - now),
+                       name or job.adapter.name, sig, model, max(0.0, self.backoff_until[model] - now),
                        self.fail_streak[model], same)
         if self.failures > self.cfg.max_failures:
             self.fatal = RuntimeError(f'{self.failures} failed jobs (max_failures {self.cfg.max_failures}); last: {sig}')
@@ -750,7 +1057,8 @@ class MomoRunner:
                        writers=job.writers, wins=wins, added=len(added),
                        valid=sum(valid_per_parent), children=sum(children_per_parent),
                        valid_per_parent=valid_per_parent, children_per_parent=children_per_parent, best=self.pool._value(self.pool.best()),
-                       seconds=round(time.time() - job.dispatched_at, 1), completed_programs=self.completed_programs)
+                       seconds=round(time.time() - job.dispatched_at, 1), completed_programs=self.completed_programs,
+                       **grading_record(results))
             if model in self.train:
                 row['update'] = version                          # the adapter version that sampled this job
                 if not streams:            # (v6 TPU: training is per group, decided after the commit)
@@ -788,6 +1096,8 @@ class MomoRunner:
         atomic_write_json(path, dict(pool=pool, records=self.sel.to_dict(), completed_programs=self.completed_programs,
                                      jobs_done=self.jobs_done, failed_jobs=self.failures, dispatched_seq=self._seq,
                                      model_jobs=self.model_jobs,
+                                     **(dict(sched=self.sched, model_parents=self.model_parents,
+                                             adapter_parents=self.adapter_parents) if self.v7 else {}),
                                      **(dict(train=self.train, train_frozen=self.cfg.train_frozen,
                                              train_every_jobs=self.cfg.train_every_jobs, incarnation=self.incarnation,
                                              train_mode=self.cfg.train_mode)
@@ -811,9 +1121,26 @@ class MomoRunner:
         # Job ids continue after every id dispatched before the checkpoint (jobs finish out of order, so jobs_done
         # can be below an id already committed to the pool).
         r._seq = max(r._seq, int(d.get('dispatched_seq', 0)))
+        if r.v7:
+            r._restore_v7(d)
         if r.train_on:
             r._restore_train(d)
         return r
+
+    def _restore_v7(self, d: dict):
+        """Phase state: the phase, the cut, each tree's step and its current step's parent lists (jobs of that step
+        that had not committed are dispatched again). The spec's tree_schedule must be the checkpoint's."""
+        saved = d.get('sched')
+        mine = self.sched['cfg'] if self.sched else None
+        if (saved['cfg'] if saved else None) != mine:
+            raise ValueError(f"checkpoint tree_schedule {saved['cfg'] if saved else None} differs from this run's "
+                             f'{mine}')
+        if saved and (set(saved['trees']) != set(self.sched['trees']) or self.pool.tree_T is None):
+            raise ValueError('checkpoint tree_schedule state does not match the spec trees')
+        if saved:
+            self.sched = saved
+        self.model_parents = dict(d.get('model_parents') or {})
+        self.adapter_parents = dict(d.get('adapter_parents') or {})
 
     def _restore_train(self, d: dict):
         """Per trainable model: update index, adapter state (expander.restore_train_state) and the committed jobs
@@ -883,7 +1210,8 @@ class MomoRunner:
     async def run(self) -> dict:
         """Run to the budget. However it ends (done, fatal error, cancelled on SIGTERM), unfinished jobs are cancelled
         (refunded: they are not in the checkpoint) and a final checkpoint is written."""
-        workers = [asyncio.create_task(self._worker(m)) for m, n in self.slots.items() if m in self.exp for _ in range(n)]
+        workers = [] if self.v7 else \
+            [asyncio.create_task(self._worker(m)) for m, n in self.slots.items() if m in self.exp for _ in range(n)]
         try:
             if self.train_on:
                 self.checkpoint()                  # persist this incarnation before any job id is handed out
@@ -899,10 +1227,11 @@ class MomoRunner:
                 err = getattr(self.exp[m], '_error', None) if self.v6 else None
                 if err is not None:
                     raise RuntimeError(f'{m}: training stream failed: {err!r}') from err
-            for m, n in self.slots.items():
-                if m in self.exp:
-                    for _ in range(n):
-                        self.queues[m].put_nowait(None)
+            if not self.v7:
+                for m, n in self.slots.items():
+                    if m in self.exp:
+                        for _ in range(n):
+                            self.queues[m].put_nowait(None)
             await asyncio.gather(*workers)
         finally:
             self.stopping = True               # no new update while shutting down (a cancelled one must not respawn)
@@ -913,6 +1242,9 @@ class MomoRunner:
                 if not w.done():
                     w.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
+            for t in list(self.job_tasks):               # v7: jobs in flight (their own cleanup releases the parents)
+                t.cancel()
+            await asyncio.gather(*list(self.job_tasks), return_exceptions=True)
             for job in list(self.inflight.values()):     # dispatched but never taken by a worker (still queued)
                 self.pool.release([p['id'] for p in job.parents])
                 self.charged -= job.programs
@@ -931,6 +1263,8 @@ class MomoRunner:
                     jobs_done=self.jobs_done, max_pending_seen=self.max_pending_seen, records=self.sel.to_dict(),
                     table=self.sel.table(),
                     model_jobs=dict(self.model_jobs),
+                    **(dict(model_parents=dict(self.model_parents), adapter_parents=dict(self.adapter_parents),
+                            tree_schedule=self.sched) if self.v7 else {}),
                     **(dict(updates={m: st['updates'] for m, st in self.train.items()},
                             stale_jobs={m: st.get('stale', 0) for m, st in self.train.items()},
                             superseded_jobs=self.superseded,

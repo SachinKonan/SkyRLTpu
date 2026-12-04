@@ -38,6 +38,9 @@ class ChildResult:
     construction: list | None = None
     observation: str = ''
     timestep: int | None = None
+    # where it was graded ({grading_farm, grading_host_class, grading_cpu_model}, when the grading result says so);
+    # kept on the pool state of a child that enters the pool. None = unknown (older expanders / shims).
+    grading: dict | None = None
 
 
 @dataclass
@@ -52,13 +55,16 @@ class ParentResult:
 class Pool:
     def __init__(self, states: list[dict], initial_ids: set[str], n: dict, m: dict, T: int,
                  writer: dict[str, str], tree: dict[str, str], *, puct_c: float = 1.0, topk_children: int = 2,
-                 max_buffer_size: int = 9000, pending_cap: int = 1, elite_per_job: int = 1):
+                 max_buffer_size: int = 9000, pending_cap: int = 1, elite_per_job: int = 1,
+                 tree_T: dict[str, int] | None = None):
         self.states = states
         self.by_id = {s['id']: s for s in states}
         self.initial_ids = set(initial_ids)
         self.n = dict(n)
         self.m = {k: float(v) for k, v in m.items()}
         self.T = int(T)
+        # per-tree totals (own-tree PUCT, select_tree); None = a checkpoint written before they were kept
+        self.tree_T = {k: int(v) for k, v in tree_T.items()} if tree_T is not None else None
         self.writer = dict(writer)
         self.tree = dict(tree)
         self.pending: dict[str, int] = {}
@@ -73,7 +79,7 @@ class Pool:
     # ------------------------------------------------------------------ construction
     @classmethod
     def from_trees(cls, sources: list[TreeSource], **kw) -> 'Pool':
-        states, initial_ids, n, m, T, writer, tree = [], set(), {}, {}, 0, {}, {}
+        states, initial_ids, n, m, T, writer, tree, tree_T = [], set(), {}, {}, 0, {}, {}, {}
         for src in sources:
             snap = json.load(open(src.path))
             for s in snap['states']:
@@ -88,7 +94,8 @@ class Pool:
             for k, v in (snap.get('puct_m') or {}).items():
                 m[k] = max(m.get(k, float('-inf')), float(v))
             T += int(snap.get('puct_T') or 0)
-        return cls(states, initial_ids, n, m, T, writer, tree, **kw)
+            tree_T[src.tree_id] = int(snap.get('puct_T') or 0)
+        return cls(states, initial_ids, n, m, T, writer, tree, tree_T=tree_T, **kw)
 
     # ------------------------------------------------------------------ selection
     def _value(self, s: dict) -> float:
@@ -117,8 +124,19 @@ class Pool:
                     seen.add(c); out.add(c); queue.append(c)
         return out
 
-    def scores(self) -> list[tuple[float, float, dict]]:
-        cand = self.states
+    def scores(self, tree: str | None = None) -> list[tuple[float, float, dict]]:
+        """PUCT scores, best first. tree=None: the merged pool (v6). tree=<id>: that tree's OWN PUCT: candidates,
+        rank prior P, value scale and T are restricted to the tree's states (n and m are per state, so they are the
+        tree's already); on a one-tree pool the two are identical."""
+        if tree is None:
+            cand, T = self.states, self.T
+        else:
+            if self.tree_T is None:
+                raise ValueError('this pool has no per-tree totals (checkpoint from an older MOMO): own-tree PUCT '
+                                 'needs a fresh out_dir')
+            cand, T = [s for s in self.states if self.tree.get(s['id']) == tree], self.tree_T.get(tree, 0)
+            if not cand:
+                return []
         vals = np.array([self._value(s) for s in cand])
         mask = np.array([s['id'] not in self.initial_ids for s in cand])
         v = vals[mask] if mask.any() else vals
@@ -127,7 +145,7 @@ class Pool:
         ranks = np.argsort(np.argsort(-vals))
         P = (len(vals) - ranks).astype(np.float64)
         P /= P.sum()
-        sqrtT = math.sqrt(1.0 + self.T)                  # the sampler's score: no virtual loss (held states are capped)
+        sqrtT = math.sqrt(1.0 + T)                       # the sampler's score: no virtual loss (held states are capped)
         out = []
         for i, s in enumerate(cand):
             n = self.n.get(s['id'], 0)
@@ -160,6 +178,42 @@ class Pool:
             picked.append(s); blocked |= self.lineage(s)
         return picked
 
+    def select_tree(self, tree: str, k: int) -> list[dict]:
+        """One tree-step of `tree` on its own PUCT (scores(tree)): k parents, at most one per lineage, no elite slot
+        and no pending cap (the schedule selects a tree's step only when none of its jobs is in flight)."""
+        picked, blocked = [], set()
+        for _, _, s in self.scores(tree):
+            if len(picked) >= k:
+                break
+            if s['id'] in blocked:
+                continue
+            picked.append(s); blocked |= self.lineage(s)
+        return picked
+
+    def select_tree_step(self, tree: str, k: int, per_job: int) -> list[list[dict]]:
+        """One tree-step of `tree` split into jobs of per_job parents: select_tree(tree, k) in order, so no two of
+        the step's parents share a lineage. A tree too small for that fills the rest allowing a lineage (or a state)
+        again in ANOTHER job of the step, never within a job. Returns the non-empty jobs."""
+        scored = [s for _, _, s in self.scores(tree)]
+        n_jobs = -(-k // per_job)
+        jobs, blocked = [[] for _ in range(n_jobs)], [set() for _ in range(n_jobs)]
+        step_blocked, total = set(), 0
+        for strict in (True, False):
+            for s in scored:
+                if total >= k:
+                    break
+                if strict and s['id'] in step_blocked:
+                    continue
+                for j in range(n_jobs):
+                    if len(jobs[j]) < min(per_job, k - per_job * j) and s['id'] not in blocked[j]:
+                        lin = self.lineage(s)
+                        jobs[j].append(s); blocked[j] |= lin; step_blocked |= lin; total += 1
+                        break
+        return [j for j in jobs if j]
+
+    def tree_best(self, tree: str) -> float:
+        return max((self._value(s) for s in self.states if self.tree.get(s['id']) == tree), default=float('-inf'))
+
     def reserve(self, ids: list[str]) -> None:
         for i in ids:
             self.pending[i] = self.pending.get(i, 0) + 1
@@ -182,12 +236,16 @@ class Pool:
         if missing:
             raise ValueError(f'results for parents not in the pool: {missing}')
 
-    def commit(self, results: list[ParentResult], writer_model: str, job_id: str = '') -> list[dict]:
+    def commit(self, results: list[ParentResult], writer_model: str | dict[str, str], job_id: str = '') -> list[dict]:
         """Apply one job's graded children (PUCTSampler.update_states semantics per parent).
+        writer_model: the job's model, or {parent id: model} when the job's parents were expanded by several models.
         Returns the new states added to the pool."""
         added = []
+        per_parent = None if isinstance(writer_model, str) else writer_model
         for pr in results:
             parent = self.by_id[pr.parent_id]
+            if per_parent is not None:
+                writer_model = per_parent[pr.parent_id]
             anc = [parent['id']] + [str(p['id']) for p in (parent.get('parents') or []) if p.get('id')]
             valid = [c for c in pr.children if c.value is not None]
             if valid:
@@ -199,6 +257,9 @@ class Pool:
             for a in anc:
                 self.n[a] = self.n.get(a, 0) + k
             self.T += k
+            if self.tree_T is not None:
+                t = self.tree.get(parent['id'], '?')
+                self.tree_T[t] = self.tree_T.get(t, 0) + k
             valid.sort(key=lambda c: c.value, reverse=True)
             for c in valid[:self.topk_children] if self.topk_children > 0 else valid:
                 if c.code and c.code in self._codes:
@@ -212,6 +273,8 @@ class Pool:
                     'parents': [{'id': parent['id'], 'timestep': parent.get('timestep')}] + list(parent.get('parents') or []),
                     'parent_values': [pv] + list(parent.get('parent_values') or []),
                 }
+                if c.grading:
+                    child['grading'] = dict(c.grading)
                 self.states.append(child); self.by_id[child['id']] = child
                 self.writer[child['id']] = writer_model
                 self.tree[child['id']] = self.tree.get(parent['id'], '?')
@@ -242,6 +305,7 @@ class Pool:
     def to_dict(self) -> dict:
         return dict(states=self.states, initial_ids=sorted(self.initial_ids), puct_n=self.n, puct_m=self.m,
                     puct_T=self.T, writer=self.writer, tree=self.tree,
+                    **(dict(tree_T=self.tree_T) if self.tree_T is not None else {}),
                     params=dict(puct_c=self.puct_c, topk_children=self.topk_children,
                                 max_buffer_size=self.max_buffer_size, pending_cap=self.pending_cap,
                                 elite_per_job=self.elite_per_job))
@@ -249,7 +313,7 @@ class Pool:
     @classmethod
     def from_dict(cls, d: dict) -> 'Pool':
         return cls(d['states'], set(d['initial_ids']), d['puct_n'], d['puct_m'], d['puct_T'], d['writer'],
-                   d['tree'], **d.get('params', {}))
+                   d['tree'], tree_T=d.get('tree_T'), **d.get('params', {}))
 
 
 def atomic_write_json(path: str, obj) -> None:

@@ -14,6 +14,16 @@ Block spec (JSON; unknown keys are rejected):
      "rule": "table",                          # "table" (Thompson over model x writer) | "uniform" (control arm)
      "home_prior": {"gemma": 0.22, "qwen": 0.16},   # REQUIRED: each model's own win rate, exploration steps 10-12
      "rho": 0.5, "k_own": 20, "k_off": 8},     # other-writer prior = rho x home rate; prior strengths
+  or  "selection": {"rule": "tree_adapter_ts", # MOMO v7: per-PARENT Thompson over (tree, model, adapter) cells
+     "home_prior": {...},                      # (select.TreeAdapterSelector, runner docstring "MOMO v7"); p0 per model
+     "rho": 0.5, "k": 4, "gamma": 0.9,         # other-model factor, prior strength, fading of an updated cell
+     "pool_share": 1.0},                       # weight of an adapter's evidence pooled over all trees (0 = none)
+  "tree_schedule": {"warmup_steps": 3, "keep_value": 3, "keep_gain": 1,     # v7 only (optional; absent = merged
+                    "phase_b_steps": 2, "parents_per_step": 16},            # pool from job 1): phases A / cut / B / C
+  "max_parents_per_adapter": 16,               # v7 only: parents in flight per adapter (default 2 x parents_per_job);
+                                               # a model holds at most slots x parents_per_job. v7 refuses train,
+                                               # max_waiting_per_model and max_block_seconds; max_outstanding
+                                               # defaults to 40 (jobs wait for their slowest batch to commit)
   "seed": 0,                                   # selector RNG seed
   "eps": 0.001,                                # REQUIRED win margin on the VALUE scale = re-grade noise floor
                                                # (Erdos 1e-9; circuit ~1e-3 = 4e-3 cost at cost ~1)
@@ -99,16 +109,19 @@ from pathlib import Path
 
 from .pool import ChildResult, ParentResult, Pool, TreeSource, atomic_write_json
 from .runner import Expander, MomoRunner, RunConfig
-from .select import Adapter, TableSelector
+from .select import Adapter, TableSelector, TreeAdapterSelector
 
 logger = logging.getLogger('tpu.momo.cli')
 
 TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'selection', 'seed', 'eps', 'max_outstanding',
             'max_waiting_per_model', 'max_block_seconds', 'health',
             'checkpoint_every', 'max_failures', 'job_timeout_seconds', 'failure_backoff_seconds',
-            'max_identical_failures', 'grading_model', 'trees', 'models', 'adapters', 'train'}
+            'max_identical_failures', 'grading_model', 'trees', 'models', 'adapters', 'train', 'tree_schedule',
+            'max_parents_per_adapter'}
 REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters', 'selection', 'eps'}
 SELECTION_KEYS = {'rule', 'home_prior', 'rho', 'k_own', 'k_off'}
+SELECTION_KEYS_V7 = {'rule', 'home_prior', 'rho', 'k', 'gamma', 'pool_share'}
+TREE_SCHEDULE_KEYS = {'warmup_steps', 'keep_value', 'keep_gain', 'phase_b_steps', 'parents_per_step'}
 BUDGET_KEYS = {'jobs', 'parents_per_job', 'children'}
 TREE_KEYS = {'tree_id', 'owner', 'path'}
 TRAIN_SETTING_KEYS = {'trainer_url', 'ingress_url', 'state_path', 'learning_rate', 'loss_fn', 'adv_estimator',
@@ -275,19 +288,27 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
     sel = spec['selection']
     if not isinstance(sel, dict):
         raise SpecError('selection: expected an object')
-    _check_keys(sel, SELECTION_KEYS, {'home_prior'}, 'selection')
-    if sel.get('rule', 'table') not in ('table', 'uniform'):
-        raise SpecError("selection.rule must be 'table' or 'uniform'")
+    v7 = sel.get('rule') == 'tree_adapter_ts'
+    _check_keys(sel, SELECTION_KEYS_V7 if v7 else SELECTION_KEYS, {'home_prior'},
+                'selection (rule tree_adapter_ts)' if v7 else 'selection')
+    if sel.get('rule', 'table') not in ('table', 'uniform', 'tree_adapter_ts'):
+        raise SpecError("selection.rule must be 'table', 'uniform' or 'tree_adapter_ts'")
     hp = sel['home_prior']
     if not isinstance(hp, dict) or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < 1
                                            for v in hp.values()):
         raise SpecError('selection.home_prior: expected {model: rate in (0, 1)}')
-    for k in ('rho', 'k_own', 'k_off'):
+    for k in ('rho', 'k_own', 'k_off', 'k', 'gamma'):
         if k in sel and (isinstance(sel[k], bool) or not isinstance(sel[k], (int, float)) or not math.isfinite(sel[k])
                          or sel[k] <= 0):
             raise SpecError(f'selection.{k} must be a finite positive number')
     if sel.get('rho', 0.5) > 1:
         raise SpecError('selection.rho must be <= 1')
+    if sel.get('gamma', 0.9) > 1:
+        raise SpecError('selection.gamma must be <= 1')
+    if 'pool_share' in sel:
+        _number(sel['pool_share'], 'selection.pool_share', positive=False)
+        if sel['pool_share'] > 1:
+            raise SpecError('selection.pool_share must be in [0, 1]')
     for k in ('job_timeout_seconds', 'failure_backoff_seconds'):
         if k in spec and (isinstance(spec[k], bool) or not isinstance(spec[k], (int, float)) or spec[k] < 0):
             raise SpecError(f'{k} must be a non-negative number')
@@ -352,7 +373,56 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
     if 'grading_model' in spec and spec['models'].get(spec['grading_model'], {}).get('kind') not in FARM_KINDS:
         raise SpecError(f"grading_model {spec['grading_model']!r} is not a farm model")
     _check_train(spec)
+    _check_v7(spec, v7)
     return spec
+
+
+def _check_v7(spec: dict, v7: bool) -> None:
+    """MOMO v7 keys: only with selection.rule tree_adapter_ts; that rule runs frozen adapters, capacity in parents."""
+    if not v7:
+        for k in ('tree_schedule', 'max_parents_per_adapter'):
+            if k in spec:
+                raise SpecError(f"{k} needs selection.rule 'tree_adapter_ts'")
+        return
+    for k in ('train', 'max_waiting_per_model', 'max_block_seconds'):
+        if k in spec:
+            raise SpecError(f"{k} does not apply to selection.rule 'tree_adapter_ts' (frozen adapters; capacity is "
+                            f'slots x parents_per_job parents per model and max_parents_per_adapter): remove it')
+    if trainable_models(spec):
+        raise SpecError("selection.rule 'tree_adapter_ts' runs frozen adapters only (no farm_train / train_url)")
+    stray = sorted({t['owner'] for t in spec['trees']} - set(spec['models']))
+    if stray:
+        raise SpecError(f'tree owners {stray} are not models of the spec (their home_prior is the cells\' p0)')
+    ppj = spec['budget'].get('parents_per_job', 8)
+    if 'max_parents_per_adapter' in spec and not _pos_int(spec['max_parents_per_adapter']):
+        raise SpecError('max_parents_per_adapter must be a positive integer')
+    cap_a = spec.get('max_parents_per_adapter', 2 * ppj)
+    room = sum(min(mc['slots'] * ppj, cap_a * sum(1 for a in spec['adapters'] if a['model'] == m))
+               for m, mc in spec['models'].items())
+    if room < ppj:
+        raise SpecError(f'the models can hold {room} parents in flight, fewer than one job ({ppj})')
+    if 'tree_schedule' in spec:
+        ts = spec['tree_schedule']
+        _check_keys(ts, TREE_SCHEDULE_KEYS, set(), 'tree_schedule')
+        for k in TREE_SCHEDULE_KEYS:
+            lo = 1 if k in ('warmup_steps', 'parents_per_step') else 0
+            if k in ts and (not isinstance(ts[k], int) or isinstance(ts[k], bool) or ts[k] < lo):
+                raise SpecError(f'tree_schedule.{k} must be an integer >= {lo}')
+        from .runner import TREE_SCHEDULE_DEFAULTS
+        ts = dict(TREE_SCHEDULE_DEFAULTS, **ts)
+        if not 1 <= ts['keep_value'] + ts['keep_gain'] <= len(spec['trees']):
+            raise SpecError('tree_schedule: keep_value + keep_gain must be between 1 and the number of trees')
+
+
+def tree_schedule_jobs(spec: dict) -> tuple[int, int] | None:
+    """(phase A jobs, phase B jobs) of a v7 spec with a tree_schedule, when every tree fills its steps."""
+    if 'tree_schedule' not in spec:
+        return None
+    from .runner import TREE_SCHEDULE_DEFAULTS
+    ts = dict(TREE_SCHEDULE_DEFAULTS, **spec['tree_schedule'])
+    per_step = -(-ts['parents_per_step'] // spec['budget'].get('parents_per_job', 8))
+    return (len(spec['trees']) * ts['warmup_steps'] * per_step,
+            (ts['keep_value'] + ts['keep_gain']) * ts['phase_b_steps'] * per_step)
 
 
 def load_pool(spec: dict) -> Pool:
@@ -648,8 +718,11 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
     ppj, ch = b.get('parents_per_job', 8), b.get('children', 32)
     tr = spec.get('train') or {}
     trainable = set(trainable_models(spec))
+    v7 = spec['selection'].get('rule') == 'tree_adapter_ts'
     cfg = RunConfig(budget_programs=b['jobs'] * ppj * ch, parents_per_job=ppj, children=ch, eps=float(spec.get('eps', 0.0)),
-                    max_outstanding=int(spec.get('max_outstanding', 16)),
+                    max_outstanding=int(spec.get('max_outstanding', 40 if v7 else 16)),
+                    tree_schedule=dict(spec['tree_schedule']) if 'tree_schedule' in spec else None,
+                    max_parents_per_adapter=int(spec.get('max_parents_per_adapter', 0)),
                     max_waiting_per_model=int(spec.get('max_waiting_per_model', 1)), max_failures=int(spec.get('max_failures', 50)),
                     checkpoint_every=int(spec.get('checkpoint_every', 4)), checkpoint_path=str(out / 'checkpoint.json'),
                     log_path=str(out / 'jobs.jsonl'), job_timeout=float(spec.get('job_timeout_seconds', 3 * 3600)) or None,
@@ -679,9 +752,15 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
         else:
             adapters.append(Adapter(a['name'], a['model'], a['sampler_path'], {'key_name': a['key_name']}))
     sel = spec['selection']
-    selector = TableSelector(adapters, sel['home_prior'], rho=float(sel.get('rho', 0.5)),
-                             k_own=float(sel.get('k_own', 20.0)), k_off=float(sel.get('k_off', 8.0)),
-                             seed=spec.get('seed'), uniform=sel.get('rule', 'table') == 'uniform')
+    if v7:
+        selector = TreeAdapterSelector(adapters, sel['home_prior'], {t['tree_id']: t['owner'] for t in spec['trees']},
+                                       rho=float(sel.get('rho', 0.5)), k=float(sel.get('k', 4.0)),
+                                       gamma=float(sel.get('gamma', 0.9)), pool_share=float(sel.get('pool_share', 1.0)),
+                                       seed=spec.get('seed'))
+    else:
+        selector = TableSelector(adapters, sel['home_prior'], rho=float(sel.get('rho', 0.5)),
+                                 k_own=float(sel.get('k_own', 20.0)), k_off=float(sel.get('k_off', 8.0)),
+                                 seed=spec.get('seed'), uniform=sel.get('rule', 'table') == 'uniform')
     slots = {m: mc['slots'] for m, mc in spec['models'].items()}
     if dry_run:
         expanders = {m: FakeExpander((spec.get('seed') or 0) + i, trainable=m in trainable)
@@ -897,7 +976,11 @@ def main(argv=None) -> int:
               + ((f", train v6 every {spec['train'].get('groups_per_update', 16)} groups (trainable "
                   f"{trainable_models(spec)})" if spec['train'].get('mode') == 'v6' else
                   f", train every {spec['train']['every_jobs']} jobs (trainable {trainable_models(spec)}"
-                  f"{', FROZEN control' if spec['train'].get('frozen') else ''})") if 'train' in spec else ''))
+                  f"{', FROZEN control' if spec['train'].get('frozen') else ''})") if 'train' in spec else '')
+              + (', v7 per-parent Thompson over (tree, adapter)'
+                 + (f", tree schedule: phase A {tree_schedule_jobs(spec)[0]} jobs, B {tree_schedule_jobs(spec)[1]}, "
+                    f"C {b['jobs'] - sum(tree_schedule_jobs(spec))}" if 'tree_schedule' in spec else '')
+                 if spec['selection'].get('rule') == 'tree_adapter_ts' else ''))
         return 0
     runner, cfg = build(spec, dry_run=args.dry_run, resume=args.resume)
     t0 = time.time()

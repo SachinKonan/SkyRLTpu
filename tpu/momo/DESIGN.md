@@ -123,6 +123,45 @@ External job ids '<block>:<incarnation>:<job>' (`runner.JOB_ID`, incarnation +1 
 (trainable adapters only). Each update is bracketed by a checkpointed train intent; --resume replays an interrupted
 update with the same job ids before dispatching.
 
+## MOMO v7 (generation only; `selection.rule: tree_adapter_ts`, optional `tree_schedule`)
+Approved 2026-12-04. Specs without these keys run exactly as before (pinned by `tests/tpu_momo/test_v7.py`).
+The rules are in the `runner.py` docstring ("MOMO v7") and `select.TreeAdapterSelector`; in short:
+
+- **Lever 1, keep trees alive** (`tree_schedule {warmup_steps 3, keep_value 3, keep_gain 1, phase_b_steps 2,
+  parents_per_step 16}`; 9 trees, 144 jobs): A = jobs 1-54, every tree runs 3 tree-steps of 16 parents on its OWN
+  PUCT (`Pool.scores(tree)`: candidates, rank prior, value scale and T of the tree; `Pool.tree_T` keeps T per tree);
+  cut = top 3 trees by best value + the largest warmup gain among the other six, taken once every A job has
+  committed; B = jobs 55-70, 2 more tree-steps per kept tree; C = jobs 71-144, the v6 merged-pool `Pool.select`
+  (elite slot included). A tree-step is 2 jobs of 8, all of one tree; a tree's next step is selected only after both
+  jobs of its previous step committed (strict). Trees run in parallel, so the prefix takes about 5 x the slowest
+  batch (Inkling: up to ~55 min each). Not relaxed; relaxing it would mean selecting the next step with the previous
+  step's parents still held (needs the pending cap in `select_tree_step`).
+- **Lever 2, per-parent Thompson** over (tree, model, adapter): each of a job's 8 slots draws its adapter from its
+  parent's tree cells (phases A/B too). Prior mean p0[tree owner] x (1 | rho 0.5), strength k 4, adapters of a
+  model equal; an adapter's evidence is pooled over all trees into every cell's prior mean (formula in the class
+  docstring; the pooled sums include the cell's own counts, and the prior strength stays k); gamma 0.9 fades a
+  cell's counts when that cell is updated.
+- **Dispatch**: the job is split by adapter into batches, one `expand(adapter, parents)` each on the adapter's
+  expander (TPU: its ingress session; Inkling: one `/sample` per adapter on the shim). The job is the budget unit
+  (256 programs) and the commit unit: it commits when its slowest batch is back.
+- **Capacity counts parents**: per model `slots x parents_per_job` in flight (4 x 8 = 32, the v6 load), per adapter
+  `max_parents_per_adapter` (default 16). A draw skips adapters without room and a job is dispatched only when the
+  healthy models have room for all its parents, so Inkling at its cap never blocks dispatch (its share then follows
+  its capacity, not only the sampler). `max_waiting_per_model` / `max_block_seconds` are refused; `max_outstanding`
+  (jobs in flight) defaults to 40. A failed batch is retried in place after the model's backoff (no refund).
+- **jobs.jsonl**: the v6 fields plus `phase`, `tree`, `tree_step`, per-parent `trees`, `models`, `adapters`,
+  `win_per_parent`; `model` / `adapter` are '+'-joined tags for mixed jobs.
+- **Grading record** (all rules, when the grading result carries it): `ChildResult.grading` = {grading_farm,
+  grading_host_class, grading_cpu_model}; kept as `grading` on pool states, and per parent in jobs.jsonl as
+  `grading_per_parent` (counts by host class), `best_child_farm`, `best_child_host_class`. Farm models: an env tap
+  (`backends._grading_env`, frozen farm expanders only); Inkling: a 5th element per child from the shim
+  (`tpu/tinker_inkling/inkling_sample.py`; shims started before this change send 4, so no record).
+- **Checkpoint**: cells (faded + raw), phase, cut, each tree's step and its current step's parent lists; jobs of an
+  interrupted step run again with the same parents, adapters re-drawn.
+- Not run on hardware. Open risks: one adapter can now hold 16 parent groups on its ingress at once; the Inkling shim
+  gets up to 32 one-parent `/sample` calls instead of 4 eight-parent ones; AHC grading is mixed v5p / v6e within a
+  parent (re-grade finalists on one class before comparing).
+
 ## Needs from other sessions
 - train-faster: the gen-host pkg bundle (tpu/momo/*.py ship in every code bundle since 97803431; rebuild after these
   changes), launcher units for the 6 ingress runners + `python -m tpu.momo.cli`, placement / math grading capacity.

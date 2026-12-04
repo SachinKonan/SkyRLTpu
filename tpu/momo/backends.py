@@ -15,6 +15,7 @@ NOT YET RUN ON HARDWARE. See DESIGN.md for what each piece needs.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import heapq
 import itertools
 import logging
@@ -123,11 +124,66 @@ class TrainGroup:
         return self.builder if self.builder is not None else _Tags(self.tags)
 
 
-def _to_children(captured, n_samples: int) -> list[ChildResult]:
+GRADING_KEYS = ('grading_farm', 'grading_host_class', 'grading_cpu_model')
+# Per parent rollout: [[grading dict, child state or None], ...], one entry per graded child (filled by _grading_env).
+_GRADES: contextvars.ContextVar[list | None] = contextvars.ContextVar('momo_grades', default=None)
+_GRADING_ENVS: dict = {}
+
+
+def grading_of(metrics) -> dict | None:
+    """The grading result's farm / host class / CPU model (tpu.swarm.ray_train.grading_service metadata; in step
+    metrics under 'science/<key>'), or None when the result carries none (local grading, Erdős)."""
+    if not isinstance(metrics, dict):
+        return None
+    g = {k: metrics.get(k, metrics.get('science/' + k)) for k in GRADING_KEYS}
+    g = {k: str(v) for k, v in g.items() if v not in (None, '')}
+    return g or None
+
+
+def _grading_env(env_type):
+    """env_type with two read-only taps (nothing else changes): check_answer notes where the child was graded,
+    _create_next_state stamps a valid child's state with it. Any failure in a tap is swallowed. Anything that is not
+    an env class with both methods is returned as it is."""
+    if not (isinstance(env_type, type) and hasattr(env_type, 'check_answer')
+            and hasattr(env_type, '_create_next_state')):
+        return env_type
+    if env_type not in _GRADING_ENVS:
+        class _Tapped(env_type):
+            async def check_answer(self, parsed_code, step):
+                outs = await super().check_answer(parsed_code, step)
+                try:
+                    g, grades = grading_of(getattr(outs, 'metrics', None)), _GRADES.get()
+                    self._momo_grade = [g, None]
+                    if g and grades is not None:
+                        grades.append(self._momo_grade)
+                except Exception:
+                    pass
+                return outs
+
+            def _create_next_state(self, step_idx, parsed_code, outs):
+                state = super()._create_next_state(step_idx, parsed_code, outs)
+                try:
+                    entry = getattr(self, '_momo_grade', None)
+                    if entry and entry[0]:
+                        entry[1] = state
+                        state._momo_grading = entry[0]
+                except Exception:
+                    pass
+                return state
+        _Tapped.__name__, _Tapped.__qualname__ = env_type.__name__, env_type.__qualname__
+        _Tapped.__module__ = env_type.__module__
+        _GRADING_ENVS[env_type] = _Tapped
+    return _GRADING_ENVS[env_type]
+
+
+def _to_children(captured, n_samples: int, grades: list | None = None) -> list[ChildResult]:
     kids = [ChildResult(code=getattr(s, 'code', '') or '', value=float(s.value),
                         construction=getattr(s, 'construction', None), observation=getattr(s, 'observation', '') or '',
-                        timestep=getattr(s, 'timestep', None))
+                        timestep=getattr(s, 'timestep', None), grading=getattr(s, '_momo_grading', None))
             for s in captured if getattr(s, 'value', None) is not None]
+    # invalid children that were graded keep where (jobs.jsonl counts by host class); the rest: invalid / no state
+    lost = [g for g, s in (grades or []) if g and (s is None or getattr(s, 'value', None) is None)]
+    kids += [ChildResult(code='', value=None, grading=g) for g in lost[:max(0, n_samples - len(kids))]]
     kids += [ChildResult(code='', value=None)] * max(0, n_samples - len(kids))   # invalid / no state
     return kids
 
@@ -140,6 +196,9 @@ async def _rollout_parent(spec: ModelSpec, env_type, sampling_client, parent: di
     from ttt_discover.rl.train import do_group_rollout_and_filter_constant_reward
 
     cap = CaptureSampler()
+    grades: list = []
+    _GRADES.set(grades)          # filled only by a tapped env (_grading_env); the env steps run in child tasks of
+                                 # this coroutine, so they see this parent's list
     cfg = DatasetConfig(problem_type=spec.problem_type, env_type=env_type, batch_size=1,
                         model_name_for_tokenizer=spec.model_name, renderer_name=spec.renderer_name, group_size=n,
                         num_cpus_per_task=spec.num_cpus_per_task, eval_timeout=spec.eval_timeout,
@@ -160,7 +219,7 @@ async def _rollout_parent(spec: ModelSpec, env_type, sampling_client, parent: di
             raise
         logger.warning('%s cannot expand parent %s: %s', spec.model_name, parent.get('id'), exc)
         return ParentResult(parent['id'], _to_children([], n))
-    out = ParentResult(parent['id'], _to_children(cap.children, n))
+    out = ParentResult(parent['id'], _to_children(cap.children, n, grades))
     if group is not None:      # kept for MOMO-train (runner persists it per job); ignored by the pool
         try:
             tags = list(builder.logging_tags())
@@ -230,8 +289,9 @@ class FarmExpander(Expander):
         self.prepare()
         async with self.session(adapter, children).job() as lora_name:
             client = self._client(adapter, lora_name)
+            env_type = _grading_env(self._env_type)   # (frozen MOMO only: MOMO-train rollouts are untouched)
             return await gather_or_cancel([
-                _rollout_parent(self.spec, self._env_type, client, p, children, self.step_idx) for p in parents])
+                _rollout_parent(self.spec, env_type, client, p, children, self.step_idx) for p in parents])
 
     async def aclose(self):
         await asyncio.gather(*(s.aclose() for s in self.sessions.values()), return_exceptions=True)
@@ -1010,8 +1070,10 @@ class HttpTinkerExpander(Expander):
         rows = out['children']
         if len(rows) != len(parents):
             raise RuntimeError(f'inkling shim returned {len(rows)} rows for {len(parents)} parents')
+        # a 5th element (shims from momo-v7gen on) = where the child was graded; older shims send 4
         return [ParentResult(p['id'], [ChildResult(code=c[0] or '', value=c[1], construction=c[2],
-                                                   observation=c[3] or '') for c in kids])
+                                                   observation=c[3] or '',
+                                                   grading=grading_of(c[4]) if len(c) > 4 else None) for c in kids])
                 for p, kids in zip(parents, rows)]
 
     async def train(self, job_ids, hooks):
