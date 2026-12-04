@@ -154,8 +154,8 @@ class TreeAdapterSelector:
     so an adapter that fails on some trees (a broken one) has its prior mean pulled down on every tree, while a cell's
     own evidence still decides once it has more than ~k trials. Fading: when a cell gets an outcome its accumulated
     counts are first multiplied by gamma (cells that are not updated keep theirs). Draw: one sample from every cell of
-    the parent's tree, the largest wins (`allowed` restricts the argmax to adapters with capacity; every cell is still
-    sampled, so the RNG stream does not depend on capacity). No rotation, no fixed adapter.
+    the parent's tree, the largest wins, over ALL adapters: the draw never looks at capacity or failures (the runner
+    makes a drawn job wait for room instead). No rotation, no fixed adapter.
     """
 
     def __init__(self, adapters: list[Adapter], home_prior: dict[str, float], tree_owner: dict[str, str], *,
@@ -214,15 +214,13 @@ class TreeAdapterSelector:
         return a / (a + b)
 
     # ------------------------------------------------------------------ choice
-    def choose(self, tree: str, allowed: set[str] | None = None) -> Adapter:
-        """The adapter for one parent of `tree`. allowed: adapter names that may take it (None = all)."""
+    def choose(self, tree: str) -> Adapter:
+        """The adapter for one parent of `tree`: the largest of one sample per cell, over all adapters."""
         best, best_draw = None, float('-inf')
         for a in self.adapters:                  # fixed order, every cell sampled: the RNG stream replays exactly
             draw = self.rng.betavariate(*self.posterior(tree, a))
-            if (allowed is None or a.name in allowed) and draw > best_draw:
+            if draw > best_draw:
                 best, best_draw = a, draw
-        if best is None:
-            raise ValueError('no adapter available')
         return best
 
     def record(self, tree: str, adapter: Adapter, win: bool) -> None:

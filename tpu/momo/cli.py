@@ -397,6 +397,9 @@ def _check_v7(spec: dict, v7: bool) -> None:
     if 'max_parents_per_adapter' in spec and not _pos_int(spec['max_parents_per_adapter']):
         raise SpecError('max_parents_per_adapter must be a positive integer')
     cap_a = spec.get('max_parents_per_adapter', 2 * ppj)
+    if cap_a < ppj:
+        raise SpecError(f'max_parents_per_adapter must be >= parents_per_job ({ppj}): all parents of a job may draw '
+                        'one adapter, and a drawn job is never redrawn')
     room = sum(min(mc['slots'] * ppj, cap_a * sum(1 for a in spec['adapters'] if a['model'] == m))
                for m, mc in spec['models'].items())
     if room < ppj:

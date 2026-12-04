@@ -145,12 +145,15 @@ The rules are in the `runner.py` docstring ("MOMO v7") and `select.TreeAdapterSe
   expander (TPU: its ingress session; Inkling: one `/sample` per adapter on the shim). The job is the budget unit
   (256 programs) and the commit unit: it commits when its slowest batch is back.
 - **Capacity counts parents**: per model `slots x parents_per_job` in flight (4 x 8 = 32, the v6 load), per adapter
-  `max_parents_per_adapter` (default 16). A draw skips adapters without room and a job is dispatched only when the
-  healthy models have room for all its parents, so Inkling at its cap never blocks dispatch (its share then follows
-  its capacity, not only the sampler). `max_waiting_per_model` / `max_block_seconds` are refused; `max_outstanding`
-  (jobs in flight) defaults to 40. A failed batch is retried in place after the model's backoff (no refund).
+  `max_parents_per_adapter` (default 16, at least parents_per_job). The draw never looks at capacity or failures
+  (no load balancing: shares follow the posterior only). A drawn job is fixed and waits until all its adapters and
+  models have room and none is in backoff; it is never redrawn or reassigned. Each round starts every waiting job
+  that fits, oldest first, so a job waiting for Inkling does not block later jobs. Waiting jobs hold their budget,
+  parents (pending) and plan slot; they are not checkpointed (drawn again on `--resume`, like jobs in flight).
+  `max_waiting_per_model` / `max_block_seconds` are refused; `max_outstanding` (waiting + in flight) defaults
+  to 40. A failed batch is retried in place after the model's backoff (no refund, no cell update).
 - **jobs.jsonl**: the v6 fields plus `phase`, `tree`, `tree_step`, per-parent `trees`, `models`, `adapters`,
-  `win_per_parent`; `model` / `adapter` are '+'-joined tags for mixed jobs.
+  `win_per_parent`, `wait_seconds` (draw -> dispatch; `seconds` is dispatch -> commit); `model` / `adapter` are '+'-joined tags for mixed jobs.
 - **Grading record** (all rules, when the grading result carries it): `ChildResult.grading` = {grading_farm,
   grading_host_class, grading_cpu_model}; kept as `grading` on pool states, and per parent in jobs.jsonl as
   `grading_per_parent` (counts by host class), `best_child_farm`, `best_child_host_class`. Farm models: an env tap

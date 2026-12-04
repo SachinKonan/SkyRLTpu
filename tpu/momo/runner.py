@@ -77,14 +77,22 @@ MOMO-train; everything above is unchanged for the other selectors):
     capacity counts PARENTS, not jobs: a model holds at most slots x parents_per_job parents in flight, an adapter at
     most max_parents_per_adapter (default 2 x parents_per_job; each TPU adapter has its own ingress and farms). A
     batch starts as soon as it is dispatched (no per-model queue; max_waiting_per_model and max_block_seconds do not
-    apply). A slot's draw takes the best sampled cell among the adapters with room, and a job is dispatched only when
-    the healthy models together have room for all its parents: a slow model (Inkling) at its cap never blocks
-    dispatch, its share then follows its capacity. max_outstanding still caps the jobs in flight (jobs wait for their
-    slowest batch to commit, so v7 specs raise it to ~40).
+    apply).
+    the draw NEVER looks at capacity or failures: a slot's draw is the best sampled cell over ALL adapters (model and
+    adapter shares follow the Thompson posterior only; no load balancing). Capacity and backoff only DELAY: a drawn
+    job is fixed (same parents, same adapters, never redrawn or reassigned) and waits in `waiting` until every one
+    of its adapters and their models has room and none of its models is in failure backoff; then all its batches
+    start. Each dispatch round starts every waiting job that fits now, oldest first, so a job waiting for Inkling
+    does not block a later job whose adapters have room. While it waits a job holds its budget, its parents'
+    pending marks and (phases A/B) its plan slot. max_outstanding caps waiting + in-flight jobs (v7 specs: ~40), and
+    no new job is drawn while no healthy adapter has room at all. jobs.jsonl `wait_seconds` = draw -> dispatch
+    (`seconds` = dispatch -> commit).
     failure of a batch (exception, timeout, wrong parents): nothing is refunded or re-selected; the model backs off
     as above and the SAME batch is retried in place (max_failures / max_identical_failures stop the run as above).
     checkpoint: also the cells, the phase, the cut and each tree's step + the parent lists of its current step
     (jobs of that step not yet committed are dispatched again with the same parents on --resume, adapters re-drawn).
+    Waiting jobs are NOT persisted: like jobs in flight they are refunded at the stop and drawn again on --resume
+    (the only re-draw there is; phases A/B: same parents, phase C: selected again).
 """
 from __future__ import annotations
 
@@ -171,6 +179,8 @@ class Job:
     adapters: list | None = None         # v7: the adapter of each parent slot (adapter is None then)
     phase: str = ''                      # v7: 'A' | 'B' | 'C'
     plan: tuple | None = None            # v7 phases A/B: (tree, index in the tree's current step)
+    drawn_at: float = field(default_factory=time.time)   # v7: parents + adapters fixed (dispatched_at: batches started)
+    wait_seconds: float = 0.0            # v7: draw -> dispatch (waiting for room / a model's backoff)
 
 
 class _Hooks:
@@ -352,7 +362,11 @@ class MomoRunner:
             trees = list(dict.fromkeys(selector.tree_owner))        # spec order
             self.sched = dict(cfg=ts, phase='A', kept=None, cut=None, best0={t: pool.tree_best(t) for t in trees},
                               trees={t: dict(step=0, plan=None) for t in trees})
-        self.plan_inflight: set[tuple] = set()   # (tree, index) of the current steps' jobs in flight
+        if self.v7 and (cfg.max_parents_per_adapter or 2 * cfg.parents_per_job) < cfg.parents_per_job:
+            raise ValueError('max_parents_per_adapter must be >= parents_per_job (all parents of a job may draw one '
+                             'adapter; the job could then never be dispatched)')
+        self.plan_inflight: set[tuple] = set()   # (tree, index) of the current steps' jobs drawn (waiting or in flight)
+        self.waiting: list[Job] = []             # drawn jobs waiting for room on their adapters, oldest first
         self.job_tasks: set[asyncio.Task] = set()
         self.out_model = {m: 0 for m in expanders}                     # parents in flight per model / adapter
         self.out_adapter = {a.name: 0 for a in selector.adapters}
@@ -525,19 +539,30 @@ class MomoRunner:
             st['step'] += 1
             st['plan'] = None
 
+    def _fits_v7(self, job: Job) -> bool:
+        """Every adapter of the job and every model has room for its parents now (a model in backoff has none)."""
+        free, ppj = self._free_v7(), self.cfg.parents_per_job
+        need_a = collections.Counter(a.name for a in job.adapters)
+        need_m = collections.Counter(a.model for a in job.adapters)
+        return all(free[n] >= c for n, c in need_a.items()) and \
+            all(self.slots.get(m, 1) * ppj - self.out_model[m] >= c for m, c in need_m.items())
+
+    def _start_waiting_v7(self) -> None:
+        """Start every waiting job that fits now, oldest first (a job that does not fit never blocks a later one)."""
+        for job in list(self.waiting):
+            if self._fits_v7(job):
+                self.waiting.remove(job)
+                self._start_v7(job)
+
     def _dispatch_v7(self, k: int) -> bool:
-        if self._capacity_v7() <= 0:
+        """Draw the next job (parents, then one unrestricted Thompson draw per parent) and queue it; it starts at
+        once when its adapters have room, else it waits as drawn (module docstring)."""
+        if self._capacity_v7() <= 0:           # nothing could start anyway: do not select parents early
             return False
         parents, phase, plan = self._next_parents_v7(k)
-        if not parents or self._capacity_v7() < len(parents):
+        if not parents:
             return False
-        adapters = []
-        for p in parents:
-            free = self._free_v7()
-            a = self.sel.choose(self.pool.tree.get(p['id'], '?'), allowed={n for n, f in free.items() if f > 0})
-            adapters.append(a)
-            self.out_adapter[a.name] += 1
-            self.out_model[a.model] += 1
+        adapters = [self.sel.choose(self.pool.tree.get(p['id'], '?')) for p in parents]
         self.pool.reserve([p['id'] for p in parents])
         self.max_pending_seen = max(self.max_pending_seen, max(self.pool.pending.values()))
         programs = len(parents) * self.cfg.children
@@ -546,16 +571,30 @@ class MomoRunner:
         job = Job(f'j{self._seq:05d}', None, parents, [self.pool.writer.get(p['id'], '?') for p in parents], programs,
                   adapters=adapters, phase=phase, plan=plan)
         job.ext = self.ext_id(job.job_id)
-        logger.info('dispatch %s phase %s%s: %s', job.job_id, phase, f' tree {plan[0]}' if plan else '',
-                    dict(collections.Counter(a.name for a in adapters)))
         self.outstanding += 1
         self.inflight[job.job_id] = job
         if plan:
             self.plan_inflight.add(plan)
+        self.waiting.append(job)
+        self._start_waiting_v7()
+        if job in self.waiting:
+            logger.info('drawn %s phase %s%s: %s waits for room (%d waiting)', job.job_id, phase,
+                        f' tree {plan[0]}' if plan else '', dict(collections.Counter(a.name for a in adapters)),
+                        len(self.waiting))
+        return True
+
+    def _start_v7(self, job: Job) -> None:
+        for a in job.adapters:
+            self.out_adapter[a.name] += 1
+            self.out_model[a.model] += 1
+        job.dispatched_at = time.time()
+        job.wait_seconds = job.dispatched_at - job.drawn_at
+        logger.info('dispatch %s phase %s%s after %.0f s: %s', job.job_id, job.phase,
+                    f' tree {job.plan[0]}' if job.plan else '', job.wait_seconds,
+                    dict(collections.Counter(a.name for a in job.adapters)))
         task = asyncio.create_task(self._job_v7(job), name=f'momo-{job.job_id}')
         self.job_tasks.add(task)
         task.add_done_callback(self.job_tasks.discard)
-        return True
 
     async def _job_v7(self, job: Job):
         ids = [p['id'] for p in job.parents]
@@ -665,7 +704,7 @@ class MomoRunner:
                        valid_per_parent=valid_per_parent, children_per_parent=children_per_parent,
                        best=self.pool._value(self.pool.best()),
                        seconds=round(time.time() - job.dispatched_at, 1), completed_programs=self.completed_programs,
-                       phase=job.phase, tree=job.plan[0] if job.plan else None,
+                       wait_seconds=round(job.wait_seconds, 1), phase=job.phase, tree=job.plan[0] if job.plan else None,
                        tree_step=tree_step,
                        trees=trees, models=[a.model for a in job.adapters], adapters=[a.name for a in job.adapters],
                        win_per_parent=win_per_parent, **grading_record(results))
@@ -792,9 +831,13 @@ class MomoRunner:
             pw = self._pause_wait()
             if self.fatal:
                 raise self.fatal
+            if self.v7:
+                self._start_waiting_v7()       # room freed or a backoff ended: waiting jobs first, as drawn
             while self.outstanding < self.cfg.max_outstanding and self._room() and self._dispatch_one():
                 pass
             wait = self._backoff_wait()
+            if self.waiting and len(self.waiting) == self.outstanding and wait is None:
+                raise RuntimeError(f'{len(self.waiting)} drawn jobs wait but nothing is in flight or in backoff')
             for w in (self._block_wait(), pw, self._fallback_wait() if self.v6 else None):
                 if w is not None:
                     wait = w if wait is None else min(wait, w)
@@ -1250,6 +1293,7 @@ class MomoRunner:
                 self.charged -= job.programs
                 self.outstanding -= 1
             self.inflight.clear()
+            self.waiting.clear()               # (v7 waiting jobs were in inflight: released and refunded above)
             await asyncio.gather(*(e.aclose() for e in self.exp.values() if hasattr(e, 'aclose')),
                                  return_exceptions=True)
             if self.cfg.checkpoint_path:

@@ -261,11 +261,9 @@ def test_draw_is_the_argmax_over_the_trees_cells(tmp_path):
     for _ in range(30):
         sel.record('gemma-s1', star, True)
     assert Counter(sel.choose('gemma-s1').name for _ in range(500)).most_common(1)[0][0] == star.name
-    # `allowed` restricts the argmax, not the sampling: the RNG stream does not depend on capacity
-    a, b = v7_selector(srcs, seed=9), v7_selector(srcs, seed=9)
-    assert a.choose('muse-s1', allowed={'gemma-s1-a12'}).name == 'gemma-s1-a12'
-    b.choose('muse-s1')
-    assert a.rng.getstate() == b.rng.getstate()
+    # the draw takes no capacity argument at all: nothing can restrict it to the adapters with room
+    with pytest.raises(TypeError):
+        sel.choose('muse-s1', allowed={'gemma-s1-a12'})
 
 
 def test_per_parent_draws_and_per_adapter_batches(tmp_path):
@@ -399,35 +397,157 @@ def test_grading_tap_and_shim_fifth_element():
 
 # ---------------------------------------------------------------- capacity: no head-of-line blocking
 
-def test_a_slow_model_does_not_block_dispatch(tmp_path):
+def scripted(r, models_by_job):
+    """Replace the runner's Thompson draw: every parent of job n goes to adapter <models_by_job[n]>-s1-a12."""
+    n = [0]
+
+    def choose(tree):
+        m = models_by_job[min(n[0] // 8, len(models_by_job) - 1)]
+        n[0] += 1
+        return r.sel.by_name[f'{m}-s1-a12']
+    r.sel.choose = choose
+
+
+async def spin(cond, n=4000):
+    for _ in range(n):
+        if cond():
+            return
+        await asyncio.sleep(0.001)
+    raise AssertionError('condition not reached')
+
+
+def test_a_job_drawn_for_a_full_model_waits_and_blocks_nobody(tmp_path):
+    """Phase C. Inkling holds 8 parents (slots 1) and hangs: the next Inkling job waits AS DRAWN (same parents, all
+    Inkling, parents reserved); the later Gemma jobs run past it; released, it runs on Inkling."""
     srcs = sources(tmp_path)
 
     async def go():
-        gate = asyncio.Event()                        # Inkling batches hang until released
-        r, log, cfg = build7(srcs, 40, tmp_path, slots=1, gates={'inkling': gate}, max_out=40)
+        gate = asyncio.Event()
+        r, log, cfg = build7(srcs, 6, tmp_path, slots=1, gates={'inkling': gate}, max_out=40)
+        scripted(r, ['inkling', 'inkling', 'gemma'])
         task = asyncio.create_task(r.run())
-        for _ in range(2000):
-            await asyncio.sleep(0.005)
-            if r.charged == cfg.budget_programs and r.outstanding == len(
-                    {ext for ext, a, _ in log if a.startswith('inkling')} - set(done_jobs(cfg))):
-                break
-        held = {ext.split(':')[-1] for ext, a, _ in log if a.startswith('inkling')}
+        await spin(lambda: r.jobs_done == 4)
+        assert [j.job_id for j in r.waiting] == ['j00002'] and sorted(r.inflight) == ['j00001', 'j00002']
+        w = r.waiting[0]
+        ids = [p['id'] for p in w.parents]
+        assert {a.name for a in w.adapters} == {'inkling-s1-a12'} and all(r.pool.pending.get(i) for i in ids)
+        assert r.out_model == dict(gemma=0, muse=0, inkling=8) and r.outstanding == 2
+        assert r.charged == cfg.budget_programs                 # the waiting job holds its budget
         rows = rows_of(cfg)
-        # Inkling holds its cap (slots x parents_per_job = 8 parents) and no more; everything else went on
-        assert r.out_model['inkling'] == 8 == sum(len(ids) for _, a, ids in log if a.startswith('inkling'))
-        assert 1 <= len(held) <= 8 and r.jobs_done == 40 - len(held) == len(rows)
-        assert all('inkling' not in x['models'] for x in rows) and r.charged == cfg.budget_programs
-        assert not task.done()
-        # the fast models' batches of the held jobs are back, only the Inkling batch is awaited
-        assert r.out_model['gemma'] + r.out_model['muse'] == sum(
-            1 for j in r.inflight.values() for a in j.adapters if a.model != 'inkling')
+        assert [x['job'] for x in rows] == ['j00003', 'j00004', 'j00005', 'j00006']    # later jobs were not blocked
+        assert all(x['model'] == 'gemma' for x in rows)
+        assert [ext.split(':')[-1] for ext, a, _ in log if a.startswith('inkling')] == ['j00001']
+        await asyncio.sleep(0.25)
+        assert r.waiting == [w] and not task.done()
         gate.set()
         out = await task
-        assert out['completed_programs'] == cfg.budget_programs and out['jobs_done'] == 40 and out['failed_jobs'] == 0
-        assert r.out_model == {m: 0 for m in MODELS} and not r.pool.pending
-        return rows_of(cfg)
-    rows = asyncio.run(go())
-    assert sum('inkling' in x['models'] for x in rows) >= 1
+        assert out['jobs_done'] == 6 and out['failed_jobs'] == 0 and not r.pool.pending and not r.waiting
+        assert r.out_model == {m: 0 for m in MODELS}
+        return ids, rows_of(cfg)
+    ids, rows = asyncio.run(go())
+    row = next(x for x in rows if x['job'] == 'j00002')
+    assert row['parents'] == ids and row['adapters'] == ['inkling-s1-a12'] * 8 and row['wait_seconds'] >= 0.2
+    assert all(x['wait_seconds'] < 0.2 for x in rows if x['job'] != 'j00002')
+
+
+def test_draws_ignore_capacity_with_the_real_sampler(tmp_path):
+    """Inkling at its cap and hanging: every job still runs on exactly the adapters it drew (the draws equal those
+    of a run with free capacity up to the first commit, and no parent ever moves to another adapter)."""
+    srcs = sources(tmp_path)
+
+    async def go():
+        gate = asyncio.Event()
+        r, log, cfg = build7(srcs, 30, tmp_path, slots=1, gates={'inkling': gate}, max_out=12)
+        ref = v7_selector(srcs, 0)                       # same seed, never told about capacity
+        first = [ref.choose(r.pool.tree[p['id']]).name for p in r.pool.select(8)]
+        draws, real = [], r.sel.choose
+        r.sel.choose = lambda tree: draws.append(real(tree).name) or r.sel.by_name[draws[-1]]
+        task = asyncio.create_task(r.run())
+        await spin(lambda: r.outstanding == 12 and len(r.waiting) >= 8)
+        await asyncio.sleep(0.05)
+        assert draws[:8] == first
+        assert r.out_model['inkling'] <= 8 and not task.done()
+        assert all(any(a.model == 'inkling' for a in j.adapters) for j in r.waiting)
+        assert all('inkling' not in x['models'] for x in (rows_of(cfg) if done_jobs(cfg) else []))
+        assert len(r.inflight) == 12                     # max_outstanding bounds waiting + in flight
+        gate.set()
+        out = await task
+        assert out['jobs_done'] == 30 and not r.waiting and not r.pool.pending
+        return draws, rows_of(cfg)
+    draws, rows = asyncio.run(go())
+    assert len(draws) == 240
+    for x in rows:
+        n = int(x['job'][1:]) - 1
+        assert x['adapters'] == draws[8 * n:8 * n + 8]
+    assert sum(a.startswith('inkling') for a in draws) == sum(m == 'inkling' for x in rows for m in x['models']) > 8
+    assert max(x['wait_seconds'] for x in rows) > 0.04
+
+
+def test_backoff_makes_drawn_jobs_wait_not_move(tmp_path):
+    """Inkling fails once and backs off: the Inkling job drawn meanwhile waits for the backoff (capacity is free)
+    and then runs on Inkling; the failure is not a trial in any cell."""
+    srcs = sources(tmp_path)
+    calls = Counter()
+
+    def hook(adapter, parents):
+        calls[adapter.model] += 1
+        if adapter.model == 'inkling' and calls['inkling'] == 1:
+            raise RuntimeError('shim down')
+
+    r, log, cfg = build7(srcs, 6, tmp_path, slots=4, hook=hook, max_out=2)
+    cfg.backoff_base = 0.3
+    scripted(r, ['inkling', 'gemma', 'inkling', 'gemma'])
+    seen = []
+    start = r._start_v7
+    r._start_v7 = lambda job: (seen.append((job.job_id, r.backoff_until['inkling'] > __import__('time').monotonic(),
+                                            [j.job_id for j in r.waiting])), start(job))[1]
+    out = asyncio.run(r.run())
+    rows = {x['job']: x for x in rows_of(cfg)}
+    assert out['jobs_done'] == 6 and out['failed_jobs'] == 1 and len(rows) == 6
+    assert rows['j00003']['adapters'] == ['inkling-s1-a12'] * 8 and rows['j00003']['wait_seconds'] >= 0.2
+    assert rows['j00001']['adapters'] == ['inkling-s1-a12'] * 8
+    # while Inkling was in backoff nothing started on it, and Gemma jobs started with j00003 still waiting
+    assert all(not in_backoff for jid, in_backoff, _ in seen if jid == 'j00003')
+    assert any(in_backoff and 'j00003' in waiting for jid, in_backoff, waiting in seen) or \
+        rows['j00004']['seconds'] + rows['j00004']['wait_seconds'] < rows['j00003']['wait_seconds'] + 1
+    assert sum(v[1] for v in r.sel.raw.values()) == 6 * 8        # one trial per committed parent, none for the failure
+    assert sum(v[1] for (t, a), v in r.sel.raw.items() if a.startswith('inkling')) == 16
+
+
+def test_waiting_jobs_hold_plan_slots_and_resume_redraws_them(tmp_path):
+    """Phases A/B: a waiting job keeps its (tree, index) slot, so the schedule does not select those parents again.
+    Waiting jobs are not checkpointed: --resume refunds them and draws them again with the same parents."""
+    srcs = sources(tmp_path)
+    sched = dict(SCHEDULE, warmup_steps=1, phase_b_steps=1)
+
+    async def first():
+        gate = asyncio.Event()
+        r, log, cfg = build7(srcs, 30, tmp_path, schedule=dict(sched), gates={'inkling': gate})
+        task = asyncio.create_task(r.run())
+        await spin(lambda: len(r.inflight) == 18 and r.waiting)
+        await asyncio.sleep(0.05)
+        plans = [j.plan for j in r.inflight.values()]
+        assert len(set(plans)) == len(plans) and set(plans) == r.plan_inflight and r.waiting
+        assert len(plans) + r.jobs_done == 18            # every slot of the step drawn once, waiting or not
+        assert all(r.pool.pending.get(p['id']) for j in r.waiting for p in j.parents)
+        assert r.out_model['inkling'] <= 32 and max(r.out_adapter.values()) <= 16
+        waiting = [[p['id'] for p in j.parents] for j in r.waiting]
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not r.waiting and not r.pool.pending and r.outstanding == 0
+        return cfg, waiting
+    cfg, waiting = asyncio.run(first())
+    saved = json.load(open(cfg.checkpoint_path))
+    assert 'waiting' not in saved and saved['sched']['phase'] == 'A'
+    open_jobs = [c['ids'] for st in saved['sched']['trees'].values() for c in (st['plan'] or []) if not c['done']]
+    assert all(ids in open_jobs for ids in waiting)
+    r2, log2, cfg2 = build7(srcs, 30, tmp_path, schedule=dict(sched), resume=True)
+    out = asyncio.run(r2.run())
+    rows = rows_of(cfg2)
+    assert out['jobs_done'] == 30 and [x['phase'] for x in rows] == ['A'] * 18 + ['B'] * 8 + ['C'] * 4
+    assert Counter(x['tree'] for x in rows[:18]) == {s.tree_id: 2 for s in srcs}
+    assert all(ids in [x['parents'] for x in rows] for ids in waiting)
 
 
 def done_jobs(cfg):
@@ -444,11 +564,14 @@ def test_adapter_cap_counts_parents(tmp_path):
         seen['max_adapter'] = max(seen['max_adapter'], max(r.out_adapter.values()))
         seen['max_model'] = max(seen['max_model'], max(r.out_model.values()))
 
-    r, log, cfg = build7(srcs, 20, tmp_path, slots=2, hook=hook, max_parents_per_adapter=3)
+    r, log, cfg = build7(srcs, 20, tmp_path, slots=2, hook=hook, max_parents_per_adapter=8)
     seen['runner'] = r
     out = asyncio.run(r.run())
     assert out['completed_programs'] == cfg.budget_programs
-    assert 0 < seen['max_adapter'] <= 3 and seen['max_model'] <= 9          # 3 adapters x 3 < slots x 8
+    assert 0 < seen['max_adapter'] <= 8 and seen['max_model'] <= 16         # the caps only delay dispatch
+    assert max(x['wait_seconds'] for x in rows_of(cfg)) >= 0
+    with pytest.raises(ValueError, match='max_parents_per_adapter'):       # a job on one adapter could never start
+        build7(srcs, 20, tmp_path, max_parents_per_adapter=3)
 
 
 def test_failed_batch_is_retried_in_place_without_refund(tmp_path):
