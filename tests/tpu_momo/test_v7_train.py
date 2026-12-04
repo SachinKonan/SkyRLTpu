@@ -548,7 +548,9 @@ def test_a_failed_batch_is_retried_under_a_new_id_and_its_groups_are_never_train
     assert out['completed_programs'] == cfg.budget_programs              # retried in place, no refund
     assert bid not in u._held and not u._held                            # the failed attempt's groups were dropped
     fed = [e[2] for e in world.log if e[0] == 'fb' and e[1] == u.adapter_name]
-    assert fed and len(fed) == len(set(fed)) <= out['adapter_parents'][u.adapter_name]   # a group at most once
+    assert len(fed) == len(set(fed))                                     # no group twice in the gradient
+    # offered to the trainer queue: exactly the committed parents of that adapter, once (not the failed attempt's)
+    assert u.v6_stats()['graded'] == out['adapter_parents'][u.adapter_name] >= n_parents
     inkling_ids = [s['job_id'] for s in net.shim.samples]
     assert len(inkling_ids) == len(set(zip(inkling_ids, (s['adapter'] for s in net.shim.samples))))
 
