@@ -38,7 +38,8 @@ RUN_ONLY = ('SKYRL_RUN_ID', 'TTD_RUN_DIR', 'EXPERIMENT_NAME', 'SKYRL_GRADING_JOU
             'TTD_INIT_STATE_SEED', 'NUM_EPOCHS', 'LEARNING_RATE', 'KL_PENALTY_COEF', 'CODE_SKYRL', 'CODE_DISCOVER',
             'TTD_SICK_MARKER', 'SCIENCE_WORKER_ROOT', 'TTD_FROZEN_POLICY', 'TTD_FROZEN_SAMPLER_PATH')
 _problem = None
-_clients: dict = {}
+_clients: dict = {}   # (sampler_path, key) -> (SamplingClient, last_used)
+CLIENT_IDLE_S = float(os.environ.get("INKLING_SAMPLING_CLIENT_IDLE_S", 1200))   # see _sampling_client (12-04)
 
 
 def _paths(env):
@@ -241,10 +242,16 @@ def _pick_key(sampler_path: str, requested: str) -> str:
 async def _sampling_client(sampler_path: str, api_key: str):
     import tinker
     key = (sampler_path, api_key)
-    if key not in _clients:
+    # 12-04: Tinker POISONS a SamplingClient that sat idle too long ("This SamplingClient is poisoned ... sampling client
+    # was idle too long"): every later request 400s and a MOMO runner stops after 8 identical failures (AHC b1 gen,
+    # idle since 12-01). Cache entries idle > CLIENT_IDLE_S are dropped and re-created.
+    now = time.time()
+    hit = _clients.get(key)
+    if hit is None or now - hit[1] > CLIENT_IDLE_S:
         sc = tinker.ServiceClient(api_key=_resolve_key(api_key))
-        _clients[key] = await sc.create_sampling_client_async(model_path=sampler_path)
-    return _clients[key]
+        hit = (await sc.create_sampling_client_async(model_path=sampler_path), now)
+    _clients[key] = (hit[0], now)
+    return hit[0]
 
 
 async def inkling_sample(parent_states: list[dict], sampler_path: str, api_key: str, n: int) -> list[list[tuple]]:
