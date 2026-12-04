@@ -19,6 +19,15 @@ No-upload mode (tar_path None; MOMO-train's trainable adapters on a trainer's ow
 adapter itself (save_weights_for_sampler pushes it to the farms), and an upload would retire it on a max_loras == 1
 ingress. The session never uploads: it waits (up to upload_deadline) for /status to show a committed adapter, and a
 refused first begin (409 while the trainer is updating) is retried within the same deadline while jobs wait.
+
+Replace (MOMO v7-train; IngressSession.replace): a trainable adapter keeps ITS OWN frozen ingress and MOMO publishes
+each new version there, by the same upload as the first commit: POST /skyrl/v1/upload_lora_adapter?lora_name=
+frozen-<sha16 of the new tar>. A max_loras == 1 ingress takes a new name as the replacement of its committed adapter
+(serving.Ingress.upload_adapter: previous = the committed version; it ends the open phase, waits until no request is
+active, loads the tar, commits, retires the old name for good and deletes its archive). The leased farms get the new
+adapter when the next phase begins, so replace() ends with recheck(): the holder sees the phase gone and opens a new
+one at once. The caller makes sure nothing of this adapter generates during the upload (backends.AdapterTrainExpander
+drains or kills its rollouts first), so the ingress has nothing to wait for.
 """
 from __future__ import annotations
 
@@ -75,6 +84,9 @@ class IngressSession:
         self._opened: asyncio.Event | None = None
         self._wake: asyncio.Event | None = None
         self._recheck = False
+        self._force_check = False          # replace(): check even with no job in flight (the upload ended the phase)
+        self._adapter_lock: asyncio.Lock | None = None    # one _ensure_adapter at a time (holder vs replace)
+        self.replaced = 0
 
     # ------------------------------------------------------------------ jobs
     @asynccontextmanager
@@ -103,6 +115,21 @@ class IngressSession:
         self._recheck = True
         if self._wake is not None:
             self._wake.set()
+
+    async def replace(self, tar_path: str, digest: str | None = None) -> str:
+        """Commit a NEW version of this adapter (module docstring, Replace) and return its lora name. Idempotent: a
+        tar the ingress already has committed is not uploaded again. From here on the session's adapter is the new
+        tar (a later reopen checks / uploads that one). digest: the tar's sha256 when the caller already has it."""
+        name, digest = (f'frozen-{digest[:16]}', digest) if digest else await asyncio.to_thread(adapter_identity,
+                                                                                               tar_path)
+        self.tar_path, self.no_upload, self.lora_name, self.digest = tar_path, False, name, digest
+        await self._ensure_adapter()
+        self.replaced += 1
+        # The upload ended the open phase: reopen it now for the jobs in flight. With none in flight the holder ends
+        # (the next job opens a phase) instead of believing, until its next heartbeat, in a phase the ingress closed.
+        self._force_check = True
+        self.recheck()
+        return self.lora_name
 
     async def aclose(self):
         """End the phase now (run finished or stopped). The run's jobs are over (finished or cancelled), so whatever
@@ -137,7 +164,7 @@ class IngressSession:
                     self._opened.clear()
                     self.phase_id = None
                 logger.info('phase %s %s on %s', phase_id, 'lost, reopening' if lost else 'ended', self.url)
-                if not lost and self.jobs == 0:
+                if self.jobs == 0:  # (lost with no job in flight: only after replace())
                     return          # synchronous with the task becoming done: job() then starts a new holder
             except asyncio.CancelledError:
                 raise
@@ -171,9 +198,9 @@ class IngressSession:
             else:
                 idle_since = None
             if now >= next_check or self._recheck:
-                self._recheck = False
+                forced, self._recheck, self._force_check = self._recheck and self._force_check, False, False
                 next_check = now + self.check_seconds
-                if self.jobs and not await self._phase_alive(phase_id):
+                if (self.jobs or forced) and not await self._phase_alive(phase_id):
                     return True
                 continue
             wait = next_check - now
@@ -237,6 +264,12 @@ class IngressSession:
         """The ingress runner committed the adapter at start (--adapter-tar); upload only if it is not committed
         (an upload ends the ingress's open phase and waits for in-flight generation). Transport errors, 409/429 and
         5xx are retried with backoff up to `upload_deadline`; other 4xx fail."""
+        if self._adapter_lock is None:
+            self._adapter_lock = asyncio.Lock()
+        async with self._adapter_lock:
+            await self._ensure_adapter_locked()
+
+    async def _ensure_adapter_locked(self):
         deadline, delay = time.monotonic() + self.upload_deadline, self.retry_delay
         while True:
             try:

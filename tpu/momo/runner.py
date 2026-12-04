@@ -93,6 +93,35 @@ MOMO-train; everything above is unchanged for the other selectors):
     (jobs of that step not yet committed are dispatched again with the same parents on --resume, adapters re-drawn).
     Waiting jobs are NOT persisted: like jobs in flight they are refunded at the stop and drawn again on --resume
     (the only re-draw there is; phases A/B: same parents, phase C: selected again).
+
+MOMO v7-train (train_mode 'v7' with the tree_adapter_ts selector; everything above is unchanged without it):
+    the training unit is the ADAPTER, not the model. A trainable model's expander is an AdapterSetExpander: one unit
+    expander per adapter (TPU: backends.AdapterTrainExpander, all adapters of a model on ONE trainer; Inkling: one
+    HttpTinkerExpander per adapter). self.train / updating / published are keyed by adapter name; the update rules
+    are v6's, per adapter:
+      groups  an adapter trains only on ITS OWN parent groups, i.e. the parents whose draw picked it, and only once
+              their job has COMMITTED (TPU: the unit holds a batch's graded groups until commit_job; a job that never
+              commits never reaches the gradient. Inkling: the shim streams at grading time, MOMO counts committed
+              batches only).
+      update  after groups_per_update (spec train.update_groups, default 16) of its own current-version groups with
+              reward spread: TPU = that many forward_backwards done; Inkling = committed batches holding that many.
+              Updates of different adapters run concurrently in the runner; a TPU model's adapters serialize their
+              trainer steps (optim_step, save + export) on the model's trainer lock.
+      publish TPU: the new PEFT tar is fetched from the trainer and uploaded to that adapter's own ingress (the one
+              MOMO-gen uses); Inkling: the shim returns the adapter's new sampler_path.
+      draws   unchanged: the selector never looks at capacity, failures or training. A drawn batch never waits for
+              training: it samples the adapter's CURRENT published version. The only wait is the swap itself (TPU:
+              from the drain of that adapter's in-flight generations until its ingress serves the new tar; a parent
+              that has not started generating waits and starts on the new version, one still generating after
+              drain_timeout is killed and restarted on it; Inkling: none, the sampler path just changes).
+      ids     a trainable adapter's batch has the id '<job ext>' ('<job ext>~r<n>' for its n-th retry): JOB_ID inside
+              expand, the id the Inkling shim stores, the id in updates.jsonl `jobs`.
+      rows    jobs.jsonl: `versions` (per parent: the adapter version that generated its group, None = frozen
+              adapter), `batches` (trainable adapter -> batch id), `job_ext`. updates.jsonl: one row per update with
+              model, adapter, update, version, n_groups, n_datums, seconds.
+      resume  checkpoint `train` holds, per adapter: update count, unit state (version, state / sampler / tar), pending
+              batches + spread (Inkling), train intent (Inkling: replayed with the same batch ids). TPU units re-stream
+              the version's persisted groups and recover an interrupted publish from their own journal.
 """
 from __future__ import annotations
 
@@ -164,6 +193,41 @@ class Expander:
         """Streaming expanders: counters of the current version (graded, constant, stale, trained, queue_max ...)."""
         return dict(stale=0, queue_max=0)
 
+    # MOMO v7-train (units of an AdapterSetExpander)
+    def commit_job(self, ext: str) -> None:
+        """The batch `ext` of this adapter belongs to a job that has just committed: its groups may be trained on."""
+
+    def drop_job(self, ext: str) -> None:
+        """The batch `ext` failed (it is retried under a new id): forget whatever was kept for it."""
+
+
+class AdapterSetExpander(Expander):
+    """MOMO v7-train: one trainable model = one unit expander per adapter (`units`: adapter name -> Expander with the
+    MOMO-train interface). expand() goes to the adapter's unit; the runner trains each unit on its own."""
+    trainable = True
+
+    def __init__(self, units: dict[str, Expander]):
+        self.units = dict(units)
+
+    def prepare(self):
+        """Build the env class once per model spec (science envs connect to Ray) and share it between the units."""
+        built: dict[int, object] = {}
+        for u in self.units.values():
+            if not hasattr(u, 'prepare'):
+                continue
+            key = id(getattr(u, 'spec', u))
+            if key in built and getattr(u, '_env_type', None) is None:
+                u._env_type = built[key]
+            built[key] = u.prepare()
+
+    async def expand(self, adapter: Adapter, parents: list[dict], children: int) -> list[ParentResult]:
+        if adapter.name not in self.units:
+            raise ValueError(f'no unit expander for adapter {adapter.name}')
+        return await self.units[adapter.name].expand(adapter, parents, children)
+
+    async def aclose(self) -> None:
+        await asyncio.gather(*(u.aclose() for u in self.units.values()), return_exceptions=True)
+
 
 @dataclass
 class Job:
@@ -181,6 +245,7 @@ class Job:
     plan: tuple | None = None            # v7 phases A/B: (tree, index in the tree's current step)
     drawn_at: float = field(default_factory=time.time)   # v7: parents + adapters fixed (dispatched_at: batches started)
     wait_seconds: float = 0.0            # v7: draw -> dispatch (waiting for room / a model's backoff)
+    batch_ext: dict = field(default_factory=dict)   # v7-train: trainable adapter name -> its batch's id
 
 
 class _Hooks:
@@ -238,9 +303,10 @@ class RunConfig:
     health_zero_valid_jobs: int = 0      # 0 = off
     health_window: int = 4
     health_min_valid: dict = field(default_factory=dict)
-    # MOMO-train mode: 'v3' (legacy: train_every_jobs, v3 publish cancel, v5 pause) or 'v6' (module docstring)
+    # MOMO-train mode: 'v3' (legacy: train_every_jobs, v3 publish cancel, v5 pause), 'v6' or 'v7' (per-adapter
+    # units under the tree_adapter_ts selector) (module docstring)
     train_mode: str = 'v3'
-    groups_per_update: int = 16          # v6: G trained groups (TPU) / spread groups (Inkling) per update
+    groups_per_update: int = 16          # v6 / v7: G trained groups (TPU) / spread groups (Inkling) per update
     dispatch_fallback_seconds: float = 0.0   # v6: after the strict v2 rule blocked this long, free-slot models dispatch
     drain_timeout: float = 0.0           # v6 TPU: > 0 = drain in-flight generations before a publish (then kill leftovers)
     inflight_fb: int = 2                 # v6 TPU: forward_backwards in flight on the trainer
@@ -313,23 +379,41 @@ class MomoRunner:
         self.last_fail_at = {m: float('-inf') for m in expanders}
         self.same_error = {m: ('', 0) for m in expanders}
         # MOMO-train
-        if cfg.train_mode not in ('v3', 'v6'):
-            raise ValueError(f'train_mode must be v3 or v6, got {cfg.train_mode!r}')
-        self.v6 = cfg.train_mode == 'v6'
+        if cfg.train_mode not in ('v3', 'v6', 'v7'):
+            raise ValueError(f'train_mode must be v3, v6 or v7, got {cfg.train_mode!r}')
+        self.v7t = cfg.train_mode == 'v7'        # v7-train: the training unit is the adapter
+        self.v6 = cfg.train_mode in ('v6', 'v7')  # the v6 update rules (v7-train applies them per adapter)
         self.train_on = bool(cfg.train_every_jobs) or self.v6
+        if self.v7t != (self.train_on and isinstance(selector, TreeAdapterSelector)):
+            raise ValueError("train_mode 'v7' and the tree_adapter_ts selector go together: that selector runs frozen "
+                             "adapters (no train block) or MOMO v7-train")
         if self.v6 and (cfg.train_frozen or cfg.pause_on_update or cfg.groups_per_update < 1 or cfg.inflight_fb < 1):
             raise ValueError('train_mode v6 needs groups_per_update >= 1 and inflight_fb >= 1, and has no frozen '
                              'control or pause_on_update')
-        self.trainable = sorted(m for m, e in expanders.items() if getattr(e, 'trainable', False)) \
-            if self.train_on else []
+        # Training units: unit name -> its expander. v3 / v6: the model. v7-train: the adapter.
+        self.unit_exp: dict[str, Expander] = {}
+        self.unit_model: dict[str, str] = {}
+        if self.v7t:
+            for a in selector.adapters:
+                e = expanders[a.model]
+                if getattr(e, 'trainable', False):
+                    units = getattr(e, 'units', None)
+                    if units is None or a.name not in units:
+                        raise ValueError(f'train_mode v7: trainable model {a.model} needs an AdapterSetExpander with '
+                                         f'a unit for adapter {a.name}')
+                    self.unit_exp[a.name], self.unit_model[a.name] = units[a.name], a.model
+        elif self.train_on:
+            self.unit_exp = {m: e for m, e in expanders.items() if getattr(e, 'trainable', False)}
+            self.unit_model = {m: m for m in self.unit_exp}
+        self.trainable = sorted(self.unit_exp)
         # pending: committed current-version jobs not yet trained; spread (v6, runner-collected models): job -> its
         # parent groups with reward spread; groups: graded parent groups committed (v6 summary)
         self.train = {m: dict(update=0, pending=[], updates=[], state={}, stale=0, spread={}, groups=0)
                       for m in self.trainable}
         if self.v6:
             for m in self.trainable:
-                self.exp[m].setup_v6(cfg.groups_per_update, cfg.inflight_fb, lambda m=m: self._maybe_update(m),
-                                     drain_timeout=cfg.drain_timeout)
+                self.unit_exp[m].setup_v6(cfg.groups_per_update, cfg.inflight_fb, lambda m=m: self._maybe_update(m),
+                                          drain_timeout=cfg.drain_timeout)
         self.updating: dict[str, asyncio.Task] = {}   # model -> its running update
         self.open = {m: asyncio.Event() for m in self.trainable}   # cleared while the model updates: starts held
         for e in self.open.values():
@@ -354,8 +438,6 @@ class MomoRunner:
         self.v7 = isinstance(selector, TreeAdapterSelector)
         if cfg.tree_schedule is not None and not self.v7:
             raise ValueError('tree_schedule needs the tree_adapter_ts selector')
-        if self.v7 and self.train_on:
-            raise ValueError('the tree_adapter_ts selector runs frozen adapters only (no MOMO-train)')
         self.sched: dict | None = None           # tree-schedule state (checkpointed); None = phase C throughout
         if self.v7 and cfg.tree_schedule is not None:
             ts = dict(TREE_SCHEDULE_DEFAULTS, **cfg.tree_schedule)
@@ -637,6 +719,8 @@ class MomoRunner:
         """One adapter's parents of a job: expand, retried in place after the model's backoff until it succeeds or
         the run stops."""
         model = adapter.model
+        unit = self.unit_exp.get(adapter.name) if self.v7t else None
+        attempt = 0
         while True:
             wait = self.backoff_until[model] - time.monotonic()
             if wait > 0:
@@ -644,8 +728,11 @@ class MomoRunner:
             if self.fatal:
                 raise RuntimeError(f'batch {adapter.name} dropped: the run is stopping')
             started = time.monotonic()
+            # v7-train: a retried batch of a trainable adapter gets a new id (the failed attempt's groups may sit in
+            # the Inkling shim's store under the old one)
+            bid = f'{job.ext}~r{attempt}' if unit is not None and attempt else job.ext
             try:
-                token = JOB_ID.set(job.ext)
+                token = JOB_ID.set(bid)
                 try:
                     task = asyncio.ensure_future(self.exp[model].expand(adapter, parents, self.cfg.children))
                 finally:
@@ -653,10 +740,16 @@ class MomoRunner:
                 results = await _expand_within(task, self.cfg.job_timeout)
                 self.pool.check_results(results, [p['id'] for p in parents])
             except Exception as exc:
+                if unit is not None:
+                    unit.job_version(bid)          # forget the attempt
+                    unit.drop_job(bid)
+                attempt += 1
                 self._failed(job, model, exc, started, refund=False, name=adapter.name)
                 self.changed.set()
                 continue
             self.fail_streak[model], self.same_error[model] = 0, ('', 0)
+            if unit is not None:
+                job.batch_ext[adapter.name] = bid
             return results
 
     def _finish_v7(self, job: Job, results: list[ParentResult]):
@@ -689,6 +782,7 @@ class MomoRunner:
         self.model_jobs[tag] = self.model_jobs.get(tag, 0) + 1
         for m, (v, c) in per_model.items():
             self._health(m, v, c)
+        versions, touched = self._commit_train_v7(job, results) if self.v7t else (None, [])
         tree_step = None
         if job.plan:
             tree, i = job.plan
@@ -708,10 +802,44 @@ class MomoRunner:
                        tree_step=tree_step,
                        trees=trees, models=[a.model for a in job.adapters], adapters=[a.name for a in job.adapters],
                        win_per_parent=win_per_parent, **grading_record(results))
+            if versions is not None:           # v7-train: off-policy accounting
+                row.update(versions=versions, batches=dict(job.batch_ext), job_ext=job.ext)
             with open(self.cfg.log_path, 'a') as f:
                 f.write(json.dumps(row) + '\n')
         if self.cfg.checkpoint_path and self.jobs_done % self.cfg.checkpoint_every == 0:
             self.checkpoint()
+        for name in touched:
+            self._maybe_update(name)
+
+    def _commit_train_v7(self, job: Job, results: list[ParentResult]) -> tuple[list, list[str]]:
+        """v7-train, at a job's commit: hand each trainable adapter ITS OWN parent groups of the job. Returns (per
+        parent: the adapter version that generated its group, None for a frozen adapter; the units touched)."""
+        versions: list = [None] * len(results)
+        slots: dict[str, list[int]] = {}
+        for i, a in enumerate(job.adapters):
+            if a.name in self.train:
+                slots.setdefault(a.name, []).append(i)
+        for name, idx in slots.items():
+            st, unit, bid = self.train[name], self.unit_exp[name], job.batch_ext.get(name, job.ext)
+            st['groups'] = st.get('groups', 0) + len(idx)
+            v = unit.job_version(bid)
+            if unit.streams_groups:
+                # TPU: the unit kept the batch's graded groups; now that the job is in the pool they may be trained
+                # on (the unit drops the ones an older version generated).
+                for i in idx:
+                    versions[i] = getattr(results[i], 'v6_version', v)
+                unit.commit_job(bid)
+                continue
+            for i in idx:
+                versions[i] = v
+            # Inkling (the shim trains): current = sampled by the version the unit serves now, and not committed
+            # while that version is being replaced (as in v6, per adapter)
+            if v is not None and v == unit.version and (name not in self.updating or self.published.get(name)):
+                st['pending'].append(bid)
+                st['spread'][bid] = sum(1 for i in idx if _has_spread(results[i]))
+            else:
+                st['stale'] = st.get('stale', 0) + 1
+        return versions, list(slots)
 
     def _with_room(self, models: set[str]) -> set[str]:
         lim = self.cfg.max_waiting_per_model
@@ -871,8 +999,8 @@ class MomoRunner:
     def _ready_v6(self, model: str) -> bool:
         """v6 READY: the streaming expander says so (G trained groups), or the model's committed current-version jobs
         hold >= G groups with reward spread (Inkling)."""
-        if self.exp[model].streams_groups:
-            return self.exp[model].ready()
+        if self.unit_exp[model].streams_groups:
+            return self.unit_exp[model].ready()
         st = self.train[model]
         return sum(st['spread'].get(j, 0) for j in st['pending']) >= self.cfg.groups_per_update
 
@@ -918,7 +1046,7 @@ class MomoRunner:
 
     async def _update(self, model: str):
         st = self.train[model]
-        streams = self.v6 and self.exp[model].streams_groups      # v6 TPU: the expander holds the update's groups
+        streams = self.v6 and self.unit_exp[model].streams_groups   # v6 TPU: the expander holds the update's groups
         jobs = [] if streams else list(st['intent']['jobs']) if st.get('intent') else list(st['pending'])
         t0 = time.time()
         stale0 = st.get('stale', 0)
@@ -929,7 +1057,7 @@ class MomoRunner:
                 st['intent'] = dict(jobs=jobs, expected_update=st['update'] + 1, base=dict(st['state']))
                 self.checkpoint()      # before train(): a lost reply or a kill replays these job ids on --resume
             try:
-                info = await asyncio.wait_for(self.exp[model].train(jobs, _Hooks(self, model)),
+                info = await asyncio.wait_for(self.unit_exp[model].train(jobs, _Hooks(self, model)),
                                               self.cfg.update_timeout) or {}
             finally:
                 self.open[model].set()
@@ -939,10 +1067,14 @@ class MomoRunner:
                                info['skipped'], len(jobs))
             else:
                 st['update'] += 1
-            st['state'] = self.exp[model].train_state()
-        row = dict(model=model, update=st['update'], jobs=jobs, seconds=round(time.time() - t0, 1),
-                   completed_programs=self.completed_programs, **info)
+            st['state'] = self.unit_exp[model].train_state()
+        # v7-train: `model` is the unit (adapter name); the row names its model and the adapter
+        row = dict(model=self.unit_model[model], **(dict(adapter=model) if self.v7t else {}), update=st['update'],
+                   jobs=jobs, seconds=round(time.time() - t0, 1), completed_programs=self.completed_programs, **info)
         row.setdefault('n_groups', None)
+        if self.v7t:
+            row.setdefault('version', st['state'].get('version') if not self.cfg.train_frozen else None)
+            row.setdefault('n_datums', None)
         if self.v6:
             row['ended_unix'] = round(time.time(), 1)
             if not streams:     # Inkling: jobs committed stale while it trained; nothing is killed
@@ -1166,6 +1298,9 @@ class MomoRunner:
         r._seq = max(r._seq, int(d.get('dispatched_seq', 0)))
         if r.v7:
             r._restore_v7(d)
+        if d.get('train_mode') == 'v7' and not r.v7t:
+            raise ValueError('checkpoint is from a MOMO v7-train run (per-adapter versions and updates): resume it '
+                             "with its train block (train.mode 'v7')")
         if r.train_on:
             r._restore_train(d)
         return r
@@ -1221,7 +1356,7 @@ class MomoRunner:
                     self.train[m]['pending'] = [j for j in self.train[m]['pending'] if j in keep]
                     self.train[m]['stale'] += len(lost)
             if self.train[m]['state']:
-                self.exp[m].restore_train_state(self.train[m]['state'])
+                self.unit_exp[m].restore_train_state(self.train[m]['state'])
 
     def _train_stats(self) -> dict:
         """v6 summary per trainable model: graded / trained groups, stale groups or jobs, killed generations, queue
@@ -1238,8 +1373,13 @@ class MomoRunner:
                                                          for u in st['updates']), 1),
                      update_intervals=[round(b - a, 1) for a, b in zip(ends, ends[1:])],
                      job_share=self.model_jobs.get(m, 0) / self.jobs_done if self.jobs_done else None)
-            if self.exp[m].streams_groups:
-                cur = self.exp[m].v6_stats()          # the current version's groups (since the last update)
+            if self.v7t:                   # a unit is an adapter: its share of the committed parents
+                total = sum(self.adapter_parents.values())
+                s.update(job_share=None, model=self.unit_model[m],
+                         parent_share=self.adapter_parents.get(m, 0) / total if total else None,
+                         version=st['state'].get('version', 0))
+            if self.unit_exp[m].streams_groups:
+                cur = self.unit_exp[m].v6_stats()     # the current version's groups (since the last update)
                 s.update(stale_groups=sum(int(u.get('stale_groups') or 0) for u in st['updates']) + cur['stale'],
                          queue_max=max([int(u.get('queue_max') or 0) for u in st['updates']] + [cur['queue_max']]),
                          current=cur)
@@ -1267,7 +1407,7 @@ class MomoRunner:
                 if self.fatal:
                     raise self.fatal
             for m in self.trainable:   # v6: a training stream that failed after the last update still fails the run
-                err = getattr(self.exp[m], '_error', None) if self.v6 else None
+                err = getattr(self.unit_exp[m], '_error', None) if self.v6 else None
                 if err is not None:
                     raise RuntimeError(f'{m}: training stream failed: {err!r}') from err
             if not self.v7:

@@ -9,6 +9,10 @@ FarmExpander  TPU models (Gemma / Qwen / Muse) through one remote-only ingress p
 TinkerExpander Inkling-2-Mini on Tinker: calls a per-job sampling function supplied by the train-ink client
               (`inkling_sample`), then grades with the same env.step path.
 
+AdapterTrainExpander  MOMO v7-train: one trainable adapter of a TPU model that shares its trainer with the model's
+              other adapters (multi-adapter trainer, TUNIX_SAMPLER_PUBLISH=export) and is served by its own frozen
+              ingress; see the class.
+
 Both import ttt_discover / tinker lazily, so the core (pool, select, runner) stays testable without them.
 NOT YET RUN ON HARDWARE. See DESIGN.md for what each piece needs.
 """
@@ -16,8 +20,11 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import dataclasses
+import hashlib
 import heapq
 import itertools
+import json
 import logging
 import os
 import shutil
@@ -968,6 +975,290 @@ class TrainableFarmExpander(FarmExpander):
         await super().aclose()
 
 
+class IngressPublisher:
+    """MOMO v7-train, where a trained adapter version is served: THAT adapter's own ingress (one ingress per adapter,
+    max_loras == 1; the path MOMO-gen already uses). publish() uploads the new PEFT tar there; the ingress replaces its
+    committed adapter and the adapter's leased farms get the new one at the next phase (ingress.IngressSession.replace).
+    Pluggable: a publisher for multi-LoRA engines (one farm pool serving all adapters, upload with
+    previous_lora_name) only has to provide publish() and sampling_client()."""
+
+    async def publish(self, exp: 'AdapterTrainExpander', tar_path: str, digest: str | None = None) -> str:
+        """Make `tar_path` (sha256 `digest`) the served version of exp's adapter; return the lora name to sample."""
+        return await exp.ingress_session().replace(tar_path, digest)
+
+    def sampling_client(self, exp: 'AdapterTrainExpander', lora_name: str):
+        from ttt_discover.rl.ensemble import DirectBaseSamplingClient
+        return DirectBaseSamplingClient(exp.ingress_for[exp.adapter_name].rstrip('/'), lora_name)
+
+
+class AdapterTrainExpander(TrainableFarmExpander):
+    """MOMO v7-train: ONE trainable adapter of a TPU model. The model's adapters (its block seeds) share one trainer
+    (multi-adapter trainer, rq4-local/nextgen/DESIGN_MULTILORA_TRAINER_20261203.md: K LoRA slots on one base,
+    TUNIX_SAMPLER_PUBLISH=export) and each keeps its own frozen ingress for sampling. One of these per adapter, each
+    with its own training client, stream directory and log path (out/train/<model>/<adapter>); a
+    runner.AdapterSetExpander groups a model's.
+
+    What differs from TrainableFarmExpander (v6 rules otherwise: priority queue, feeder, G trained groups, drain /
+    kill + restart at the publish):
+    - state: the adapter's step-12 TRAINING state comes from its own seed run. `source` ({model_id, checkpoint_id,
+      archive_uri?, lora_seed?, lora_alpha?}) is registered on the shared trainer with POST /api/v1/import_checkpoint
+      (idempotent) before the training client is created from it WITH optimizer; or `settings.state_path` names a
+      state the trainer already knows.
+    - sampling: never through the trainer (export mode refuses it). Version 0 is the adapter's step-12 tar on its
+      ingress (committed by the ingress runner, exactly MOMO-gen's); the sampling client is a
+      DirectBaseSamplingClient on that ingress with the current version's lora name.
+    - publish (inside the v6 kill window, so nothing of this adapter generates): trainer save (state + sampler; the
+      trainer writes <checkpoint>.peft.tar and pushes nothing) -> GET .../training_runs/<model_id>/checkpoints/<id>/peft
+      into <log_path>/peft/ (sha256 checked) -> journal -> publisher.publish (upload to the adapter's ingress) -> new
+      sampling client. Version v+1 = update v+1's tar; train_state() carries (version, state_path, sampler_path,
+      peft_tar, lora_name).
+    - serialized trainer steps: optim_step and save + export take `trainer_lock`, shared by the model's adapters, so
+      two adapters never step or save at the same time on the trainer. The drain of an adapter's own generations and
+      its ingress upload are outside the lock (they do not touch the trainer). forward_backwards of the adapters
+      interleave; the trainer keeps one gradient accumulator per adapter.
+    - committed groups only: expand() keeps a batch's graded groups; commit_job(ext) (the runner, when the batch's
+      job commits) offers them to the queue; drop_job(ext) forgets them.
+    - interrupted publish: the journal (<log_path>/publish.json) is written before the upload. A (re)start that finds
+      the journal one version ahead of its own asks the ingress: if it serves the journal's adapter the update is
+      adopted (version, state, tar; the old name is retired on the ingress and could not be sampled again), else the
+      update is re-made from the persisted groups as in v6."""
+
+    def __init__(self, spec: ModelSpec, settings: TrainSettings, adapter_name: str, *, ingress_url: str, tar_path: str,
+                 trainer_lock: asyncio.Lock, source: dict | None = None, base_model: str | None = None,
+                 publisher: IngressPublisher | None = None, phase_namespace: str = 'momo', linger: float = 120.0):
+        if not source and not settings.state_path:
+            raise ValueError(f'{adapter_name}: needs a state_path or an import source')
+        super().__init__(spec, dataclasses.replace(settings, ingress_url=ingress_url), adapter_name,
+                         phase_namespace=phase_namespace, linger=linger)
+        self.source = dict(source) if source else None
+        self.base_model = base_model or spec.model_name
+        self.trainer_lock = trainer_lock
+        self.publisher = publisher or IngressPublisher()
+        self.base_tar = self.tar_path = tar_path      # the tar of the version expand() samples now
+        self.lora_name: str | None = None
+        self.state_path = settings.state_path or None    # None: imported at the first open
+        self._children = 32
+        self._held: dict[str, list] = {}                 # batch id -> graded groups waiting for their job's commit
+        self.adopted = 0
+        self.lock_wait_seconds = 0.0
+
+    # ------------------------------------------------------------------ serving
+    def ingress_session(self):
+        if self.adapter_name not in self.sessions:
+            from .ingress import IngressSession, phase_prefix
+            self.sessions[self.adapter_name] = IngressSession(
+                self.ingress_for[self.adapter_name], self.tar_path,
+                prefix=phase_prefix(self.phase_namespace, self.adapter_name), expected_n=self._children,
+                linger=self.linger)
+        return self.sessions[self.adapter_name]
+
+    def session(self, adapter, children):
+        self._children = children
+        return self.ingress_session()
+
+    async def _sampler_for_current_weights(self):
+        """The current version is served by the adapter's ingress (nothing is saved on the trainer for it)."""
+        from .ingress import adapter_identity
+        self.lora_name = (await asyncio.to_thread(adapter_identity, self.tar_path))[0]
+        return self.publisher.sampling_client(self, self.lora_name)
+
+    async def _ingress_committed(self) -> set[str]:
+        import httpx
+        async with httpx.AsyncClient() as http:
+            r = await http.get(self.ingress_for[self.adapter_name].rstrip('/') + '/status', timeout=30.0)
+            r.raise_for_status()
+            st = r.json()
+        return set(st.get('committed_adapters') or []) | ({st['committed']} if st.get('committed') else set())
+
+    # ------------------------------------------------------------------ trainer calls (overridden by tests)
+    async def _import_state(self) -> str:
+        """Register the adapter's source state on the shared trainer; returns its tinker path."""
+        import httpx
+        src = self.source
+        body = dict(model_id=src['model_id'], checkpoint_id=src['checkpoint_id'], base_model=self.base_model,
+                    lora_rank=int(self.settings.lora_rank), lora_seed=int(src.get('lora_seed', 0)))
+        if src.get('lora_alpha') is not None:
+            body['lora_alpha'] = float(src['lora_alpha'])
+        if src.get('archive_uri'):
+            body['archive_uri'] = src['archive_uri']
+        async with httpx.AsyncClient(timeout=httpx.Timeout(1900.0, connect=30.0)) as http:
+            r = await http.post(self.settings.trainer_url.rstrip('/') + '/api/v1/import_checkpoint', json=body)
+        if r.status_code >= 400:
+            raise RuntimeError(f'{self.adapter_name}: import_checkpoint {src["model_id"]}/{src["checkpoint_id"]} '
+                               f'refused {r.status_code}: {r.text[:300]}')
+        out = r.json()
+        logger.info('%s: imported %s (created %s, archive %s)', self.adapter_name, out.get('path'), out.get('created'),
+                    out.get('archive'))
+        return out['path']
+
+    async def _fetch_peft(self, sampler_path: str, dest: str) -> str:
+        """Download the PEFT tar the trainer exported for `sampler_path` (tinker://<model_id>/sampler_weights/<id>)
+        to `dest`; returns its sha256 (checked against the trainer's X-Adapter-SHA256)."""
+        import httpx
+        model_id, checkpoint_id = _parse_sampler_path(sampler_path)
+        url = (f'{self.settings.trainer_url.rstrip("/")}/api/v1/training_runs/{model_id}/checkpoints/{checkpoint_id}'
+               '/peft')
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        tmp, h = dest + '.partial', hashlib.sha256()
+        async with httpx.AsyncClient(timeout=httpx.Timeout(1800.0, connect=30.0)) as http:
+            async with http.stream('GET', url) as r:
+                if r.status_code >= 400:
+                    await r.aread()
+                    raise RuntimeError(f'{self.adapter_name}: no exported adapter at {url}: {r.status_code} '
+                                       f'{r.text[:300]} (trainer without TUNIX_SAMPLER_PUBLISH=export?)')
+                want = r.headers.get('x-adapter-sha256')
+                with open(tmp, 'wb') as f:
+                    async for chunk in r.aiter_bytes(1 << 20):
+                        h.update(chunk)
+                        f.write(chunk)
+        if want and want != h.hexdigest():
+            os.unlink(tmp)
+            raise RuntimeError(f'{self.adapter_name}: adapter download from {url} is corrupt (sha256 mismatch)')
+        os.replace(tmp, dest)
+        return h.hexdigest()
+
+    async def _save_state(self, step: int) -> dict:
+        """Trainer: save state + sampler as checkpoint `step` (export mode: writes the PEFT tar, pushes nothing)."""
+        _, ckpt = await TrainableFarmExpander._save(self, step)
+        return ckpt
+
+    async def _trainer_optim(self, futs) -> None:
+        await TrainableFarmExpander._optim(self, futs)
+
+    async def _optim(self, futs) -> None:
+        t0 = time.monotonic()
+        async with self.trainer_lock:
+            self.lock_wait_seconds += time.monotonic() - t0
+            await self._trainer_optim(futs)
+
+    def _journal(self) -> str:
+        return os.path.join(self.settings.log_path, 'publish.json')
+
+    def _tar_for(self, version: int) -> str:
+        return os.path.join(self.settings.log_path, 'peft', f'v{version:04d}.tar')
+
+    async def _save(self, step: int):
+        """The v7-train publish (called by _train_v6 inside its kill window): save + export on the trainer, fetch the
+        tar, journal, upload to the adapter's ingress; returns (sampling client on the new version, checkpoint)."""
+        version = self.version + 1
+        t0 = time.monotonic()
+        async with self.trainer_lock:
+            self.lock_wait_seconds += time.monotonic() - t0
+            ckpt = dict(await self._save_state(step))
+            if not ckpt.get('state_path') or not ckpt.get('sampler_path'):
+                raise RuntimeError(f'{self.adapter_name}: update saved no state / sampler (checkpoints.jsonl in '
+                                   f'{self.settings.log_path})')
+            tar = self._tar_for(version)
+            sha = await self._fetch_peft(ckpt['sampler_path'], tar)
+        t_fetch = time.monotonic()
+        lora_name = f'frozen-{sha[:16]}'       # ingress.adapter_identity's name for this tar
+        await asyncio.to_thread(_write_json, self._journal(), dict(
+            version=version, step=step, state_path=ckpt['state_path'], sampler_path=ckpt['sampler_path'],
+            peft_tar=tar, lora_name=lora_name, sha256=sha))
+        served = await self.publisher.publish(self, tar, sha)
+        self.tar_path, self.lora_name = tar, served
+        self._last_publish = dict(peft_tar=tar, lora_name=served, adapter_sha256=sha,
+                                  export_seconds=round(t_fetch - t0, 1),
+                                  upload_seconds=round(time.monotonic() - t_fetch, 1))
+        if version >= 3:                 # keep the served tar and the one before it (~0.8 GiB each)
+            await asyncio.to_thread(_unlink, self._tar_for(version - 2))
+        return self.publisher.sampling_client(self, served), ckpt
+
+    async def _recover_publish(self) -> None:
+        """An update whose publish was journalled but not checkpointed by the runner (module / class docstring)."""
+        try:
+            j = await asyncio.to_thread(_read_json, self._journal())
+        except (OSError, ValueError):
+            return
+        if int(j.get('version', -1)) != self.version + 1 or not os.path.isfile(j.get('peft_tar') or ''):
+            return
+        if j.get('lora_name') not in await self._ingress_committed():
+            logger.warning('%s: update %d was saved on the trainer but its adapter never reached the ingress: the '
+                           'update is re-made from the persisted groups', self.adapter_name, j['version'])
+            return
+        logger.warning('%s: adopting update %d published before the last stop (ingress serves %s)', self.adapter_name,
+                       j['version'], j['lora_name'])
+        self.version = int(j['version'])
+        self.state_path, self.sampler_path = j['state_path'], j.get('sampler_path')
+        self.tar_path = j['peft_tar']
+        self.adopted += 1
+        self.sessions.pop(self.adapter_name, None)       # (not opened yet) rebuilt on the adopted tar
+        self._reset_stream()
+
+    async def _open(self):
+        if self.training is None:
+            await self._recover_publish()
+            if self.source and self.version == 0:
+                # (again at every start while the adapter is at its step-12 state: the call is idempotent, and a
+                # trainer restarted without its database needs the registration back)
+                self.state_path = await self._import_state()
+        await super()._open()
+
+    # ------------------------------------------------------------------ committed groups only
+    def _offer(self, version, gid, parent, res) -> None:
+        from .runner import JOB_ID
+        self._held.setdefault(JOB_ID.get() or '', []).append((version, gid, parent, res))
+
+    def commit_job(self, ext: str) -> None:
+        for item in self._held.pop(ext, []):
+            super()._offer(*item)
+
+    def drop_job(self, ext: str) -> None:
+        self._held.pop(ext, None)
+
+    # ------------------------------------------------------------------ MOMO
+    async def train(self, job_ids, hooks):
+        self._last_publish, w0 = {}, self.lock_wait_seconds
+        info = await super().train(job_ids, hooks)
+        return dict(info, **self._last_publish,
+                    trainer_lock_wait_seconds=round(self.lock_wait_seconds - w0, 1))
+
+    def train_state(self):
+        return dict(super().train_state(), peft_tar=None if self.tar_path == self.base_tar else self.tar_path,
+                    lora_name=self.lora_name, source=self.source)
+
+    def restore_train_state(self, state):
+        super().restore_train_state(state)
+        self.state_path = state.get('state_path') or self.settings.state_path or None
+        self.tar_path = state.get('peft_tar') or self.base_tar
+        if not os.path.isfile(self.tar_path):
+            raise ValueError(f'{self.adapter_name}: the checkpoint names adapter tar {self.tar_path} (version '
+                             f'{self.version}) but the file is gone')
+        self.lora_name = None
+        self.sessions.pop(self.adapter_name, None)
+        self._held = {}
+
+
+def _parse_sampler_path(path: str) -> tuple[str, str]:
+    """tinker://<model_id>/sampler_weights/<checkpoint_id> -> (model_id, checkpoint_id)."""
+    rest = path.split('://', 1)[-1].strip('/').split('/')
+    if len(rest) < 3 or rest[-2] != 'sampler_weights':
+        raise ValueError(f'not a sampler path: {path!r}')
+    return rest[0], rest[-1]
+
+
+def _write_json(path: str, obj) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f'{path}.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _read_json(path: str):
+    with open(path) as f:
+        return json.load(f)
+
+
+def _unlink(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 def _pre(stats: dict) -> dict:
     return {f'stream_{k}': v for k, v in stats.items()} | dict(n_groups=stats['groups'], n_datums=stats['datums'])
 
@@ -1032,9 +1323,12 @@ class HttpTinkerExpander(Expander):
 
     def __init__(self, url: str, timeout: float = 3 * 3600.0 + 300, *, train_url: str | None = None,
                  train_adapter: str | None = None, train_ref: str | None = None, train_retry_seconds: float = 1800.0,
-                 retry_delay: float = 5.0):   # timeout >= the runner's job timeout
+                 retry_delay: float = 5.0, send_adapter: bool = False):   # timeout >= the runner's job timeout
         self.url = url.rstrip('/') + '/sample'
         self.timeout = timeout
+        # MOMO v7-train (one of these per trainable Inkling adapter): /sample also names the adapter, so one shim
+        # process may train several adapters (rq4-local/nextgen/SHIM_MULTIADAPTER_TRAIN_API.md). Off: v6 payloads.
+        self.send_adapter = send_adapter
         self.train_url = train_url.rstrip('/') + '/train' if train_url else None
         self.train_adapter = train_adapter
         self.train_ref = train_ref                   # the trainable adapter's step-12 sampler_path
@@ -1063,6 +1357,8 @@ class HttpTinkerExpander(Expander):
         if self.trainable and JOB_ID.get():
             payload['job_id'] = JOB_ID.get()
             self._versions[JOB_ID.get()] = self.version
+            if self.send_adapter:
+                payload['adapter'] = self.train_adapter
         async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=30.0)) as http:
             r = await http.post(self.url, json=payload)
             r.raise_for_status()
