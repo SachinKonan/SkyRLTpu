@@ -339,6 +339,10 @@ class Trainer:
         # 12-05 mirror bookkeeping: which sampler paths are free-base (any key) vs paid-base (PAID_KEYS only)
         self._free_paths, self._paid_paths, self._base_cache, self.last_mirror = set(), set(), {}, None
         self._owner_only = {}               # unpublished paid sampler -> the only key that can read it
+        # 12-05: the step-12 base sampler belongs to another org, so its base model cannot be looked up (404) and it was
+        # treated as paid (keys 1/2 only). The launcher knows it is a FREE-run sampler: let it overflow to free keys.
+        if os.environ.get('INKLING_BASE_SAMPLER_FREE') == '1':
+            self._free_paths.add(self.base_sampler)
         for r in self._rows():
             if 'jobs_key' in r and not r.get('skipped') and r.get('paid_sampler_path'):
                 self._paid_paths.add(r['paid_sampler_path'])
