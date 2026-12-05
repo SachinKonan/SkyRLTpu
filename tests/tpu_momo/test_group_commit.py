@@ -434,13 +434,15 @@ def test_a_blocked_model_does_not_delay_the_other_models_groups_of_the_same_job(
         task = asyncio.create_task(r.run())
         await until(lambda: r.out_model['inkling'] == 8 and any(a.model == 'inkling' for j, i in r.wait_slots
                                                                 for a in [j.adapters[i]])
-                    and r.outstanding == 6 and r.running_slots == 8)
+                    and not r._may_draw() and r.running_slots == 8)
+        # (the draw gate counts parent slots: with 8 inkling slots running and >= 8 more waiting, nothing is drawn)
+        assert 8 <= len(r.wait_slots) < 16 and r.outstanding <= 6
         # every job still open has only inkling slots left (running or waiting); gemma and muse never waited on them
         waiting = [(j.job_id, i, j.adapters[i].model) for j, i in r.wait_slots]
         assert {m for _, _, m in waiting} == {'inkling'}
         groups = groups_of(cfg)
         open_jobs = set(r.inflight)
-        assert len(open_jobs) == 6 and {j for j, _, _ in waiting} <= open_jobs
+        assert len(open_jobs) == r.outstanding and {j for j, _, _ in waiting} <= open_jobs
         done_in_open = [g for g in groups if g['job'] in open_jobs]
         assert done_in_open and {g['model'] for g in done_in_open} <= {'gemma', 'muse'}
         blocked_job = waiting[0][0]

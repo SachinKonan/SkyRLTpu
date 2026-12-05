@@ -25,6 +25,12 @@ Block spec (JSON; unknown keys are rejected):
   "commit": "group",                           # v7 without tree_schedule only (MOMO v8; default "job"): every parent
                                                # group commits as soon as it is graded (pool, selector, pending
                                                # mark), not when its job's last group is back; runner docstring
+  "max_waiting_slots": 8,                      # commit "group" only: a job is drawn while fewer drawn parent slots
+                                               # than this wait for room and waiting + running slots are below the
+                                               # total capacity (sum of slots x parents_per_job) + this. There,
+                                               # max_outstanding only bounds open job records (default 4 x slots)
+                                               # and max_failures counts failure BURSTS (a model's in-flight slots
+                                               # failing together with one error count once)
   "max_parents_per_adapter": 16,               # v7 only: parents in flight per adapter (default 2 x parents_per_job);
                                                # a model holds at most slots x parents_per_job. v7 refuses
                                                # max_waiting_per_model and max_block_seconds, and trains only with
@@ -158,7 +164,7 @@ TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'selection',
             'max_waiting_per_model', 'max_block_seconds', 'health',
             'checkpoint_every', 'max_failures', 'job_timeout_seconds', 'failure_backoff_seconds',
             'max_identical_failures', 'grading_model', 'trees', 'models', 'adapters', 'train', 'tree_schedule',
-            'max_parents_per_adapter', 'commit'}
+            'max_parents_per_adapter', 'commit', 'max_waiting_slots'}
 REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters', 'selection', 'eps'}
 SELECTION_KEYS = {'rule', 'home_prior', 'rho', 'k_own', 'k_off'}
 SELECTION_KEYS_V7 = {'rule', 'home_prior', 'rho', 'k', 'k_own', 'k_off', 'gamma', 'pool_share'}
@@ -385,7 +391,8 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
             raise SpecError(f'{k}: expected a non-empty list')
     if not isinstance(spec['models'], dict) or not spec['models']:
         raise SpecError('models: expected a non-empty object')
-    for k in ('pending_cap', 'max_outstanding', 'checkpoint_every', 'max_failures', 'max_identical_failures'):
+    for k in ('pending_cap', 'max_outstanding', 'checkpoint_every', 'max_failures', 'max_identical_failures',
+              'max_waiting_slots'):
         if k in spec and not _pos_int(spec[k]):
             raise SpecError(f'{k} must be a positive integer')
     if 'max_waiting_per_model' in spec and (not isinstance(spec['max_waiting_per_model'], int)
@@ -544,6 +551,8 @@ def _check_v7(spec: dict, v7: bool) -> None:
     if spec.get('commit', 'job') not in ('job', 'group'):
         raise SpecError("commit must be 'job' (a job commits when its last group is back) or 'group' (every parent "
                         'group commits as soon as it is graded)')
+    if 'max_waiting_slots' in spec and spec.get('commit', 'job') != 'group':
+        raise SpecError("max_waiting_slots needs commit 'group' (its draw gate counts parent slots)")
     if not v7:
         if spec.get('commit', 'job') != 'job':
             raise SpecError("commit 'group' needs selection.rule 'tree_adapter_ts'")
@@ -944,7 +953,10 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
     v7 = spec['selection'].get('rule') == 'tree_adapter_ts'
     v7t = v7_train(spec)
     cfg = RunConfig(budget_programs=b['jobs'] * ppj * ch, parents_per_job=ppj, children=ch, eps=float(spec.get('eps', 0.0)),
-                    max_outstanding=int(spec.get('max_outstanding', 40 if v7 else 16)),
+                    # (commit 'group': only a safety bound on open job records; the draw gate counts parent slots)
+                    max_outstanding=int(spec.get('max_outstanding', 4 * sum(mc['slots'] for mc in spec['models'].values())
+                                                 if spec.get('commit') == 'group' else 40 if v7 else 16)),
+                    max_waiting_slots=int(spec.get('max_waiting_slots', 8)),
                     tree_schedule=dict(spec['tree_schedule']) if 'tree_schedule' in spec else None,
                     max_parents_per_adapter=int(spec.get('max_parents_per_adapter', 0)),
                     adapter_caps=adapter_caps(spec) if v7 else {},

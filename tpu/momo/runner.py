@@ -279,6 +279,8 @@ class Job:
     slot_done: list | None = None
     slot_rec: list | None = None
     slot_started: list | None = None     # per slot: wall clock when it started (None while it waits for room)
+    slot_drawn: list | None = None       # per slot: wall clock of its draw (a refilled slot: of its re-draw)
+    slot_known: list | None = None       # per slot: the pool's code set at its draw (novelty of its children)
     started: bool = False                # its first slot has started (dispatched_at / wait_seconds are set then)
 
 
@@ -352,6 +354,10 @@ class RunConfig:
     # 'group' = every parent group commits as soon as it is graded. v7 selector without a tree_schedule only.
     commit: str = 'job'
     groups_path: str | None = None       # commit 'group': groups.jsonl, one row per committed group
+    # commit 'group' draw gate (in PARENT SLOTS, _may_draw): a new job is drawn only while fewer than this many
+    # drawn slots wait for room (so picks are made from a fresh pool) and waiting + running slots stay below the
+    # models' total capacity + this. max_outstanding is then only a safety bound on open job records.
+    max_waiting_slots: int = 8
 
 
 def error_signature(exc: BaseException) -> str:
@@ -524,6 +530,14 @@ class MomoRunner:
         self.refill: list[Job] = []              # --resume: such jobs, whose uncommitted slots are drawn again first
         self.wait_slots: list[tuple[Job, int]] = []   # drawn parent slots waiting for room, oldest first
         self.running_slots = 0                   # parent slots started and not back yet
+        if self.group and cfg.max_waiting_slots < 1:
+            raise ValueError('max_waiting_slots must be >= 1')
+        # commit 'group': failures that count toward max_failures. One slot = one expand there, so a single ingress
+        # hiccup fails every slot of the model in flight at once: such a burst counts ONCE (self.failures still
+        # counts every failed expand, for the summary).
+        self.failure_bursts = 0
+        self.update_started_at_group: dict[str, int] = {}   # unit -> its committed groups when its last update began
+        self.burst_sig: dict[str, str] = {}
 
     def ext_id(self, job_id: str) -> str:
         base = f'{self.incarnation}:{job_id}'
@@ -752,6 +766,8 @@ class MomoRunner:
         if self.group:
             job.slot_done, job.slot_rec = [False] * len(parents), [None] * len(parents)
             job.slot_started = [None] * len(parents)
+            known = frozenset(self.pool._codes)        # one snapshot for the job's slots (they are drawn together)
+            job.slot_drawn, job.slot_known = [job.drawn_at] * len(parents), [known] * len(parents)
         job.ext = self.ext_id(job.job_id)
         self.outstanding += 1
         self.inflight[job.job_id] = job
@@ -775,7 +791,14 @@ class MomoRunner:
         for every job that had not committed) and is queued like a new job. Its committed groups are not touched."""
         job = self.refill[0]
         need = self._todo(job)
-        parents = self.pool.select(len(need))
+        # the job's lineage rule (one parent per lineage within a job) also holds against the groups it has already
+        # committed: their parents, those parents' ancestors and every descendant (their new children included)
+        blocked: set[str] = set()
+        for i in range(len(job.parents)):
+            if job.slot_done[i]:
+                kept = self.pool.by_id.get(job.parents[i]['id'])
+                blocked |= self.pool.lineage(kept) if kept is not None else {job.parents[i]['id']}
+        parents = self.pool.select(len(need), blocked=blocked)
         if len(parents) < len(need):
             return False                       # not enough selectable parents right now: wait, as for a new job
         for i, p in zip(need, parents):
@@ -788,8 +811,10 @@ class MomoRunner:
         job.programs = len(job.parents) * self.cfg.children
         job.ext, job.drawn_at = self.ext_id(job.job_id), time.time()
         job.started = False
+        known = frozenset(self.pool._codes)
         for i in need:
             job.slot_started[i] = None
+            job.slot_drawn[i], job.slot_known[i] = job.drawn_at, known
         self.outstanding += 1
         self.inflight[job.job_id] = job
         self.wait_slots += [(job, i) for i in need]
@@ -890,6 +915,14 @@ class MomoRunner:
                     JOB_ID.reset(token)
                 results = await _expand_within(task, self.cfg.job_timeout)
                 self.pool.check_results(results, [p['id'] for p in parents])
+                if slot is not None:
+                    # commit 'group': a group is charged `children` programs and adds that many visits, so it must
+                    # hold exactly that many children (invalid ones included); anything else is a failed attempt
+                    short = [(pr.parent_id, len(pr.children)) for pr in results
+                             if len(pr.children) != self.cfg.children]
+                    if short:
+                        raise ValueError(f'group result has {short[0][1]} children for parent {short[0][0]}, '
+                                         f'expected {self.cfg.children}')
             except Exception as exc:
                 if unit is not None:
                     unit.job_version(bid)          # forget the attempt
@@ -944,7 +977,10 @@ class MomoRunner:
         a, parent = job.adapters[i], job.parents[i]
         pid = parent['id']
         self.pool.check_results([pr], [pid])
-        known = set(self.pool._codes)
+        # Novelty against the pool's codes as of this slot's DRAW (not of this commit): two groups that find the
+        # same new program both win, as two parents of one job did under commit 'job'; a group is not a loss because
+        # a faster group committed the same code a moment earlier. The pool itself still keeps one copy (dedup).
+        known = job.slot_known[i] if job.slot_known and job.slot_known[i] is not None else set(self.pool._codes)
         pv = parent.get('value')
         tree = self.pool.tree.get(pid, '?')
         added = self.pool.commit([pr], writer_model=a.model, job_id=job.job_id)
@@ -961,8 +997,13 @@ class MomoRunner:
         timing = getattr(pr, 'timing', None) or {}
         stamp = lambda key: round(float(timing[key]), 3) if isinstance(timing.get(key), (int, float)) else None
         started = job.slot_started[i]
+        drawn = job.slot_drawn[i] if job.slot_drawn and job.slot_drawn[i] else job.drawn_at
         rec = dict(parent=pid, tree=tree, model=a.model, adapter=a.name, writer=job.writers[i], win=int(win),
-                   t_drawn=round(job.drawn_at, 3), t_started=round(started, 3) if started else None,
+                   t_drawn=round(drawn, 3), t_started=round(started, 3) if started else None,
+                   # how long the drawn slot waited for room (the age of its pick when it started), and how deep the
+                   # parent sits in its lineage (number of ancestors)
+                   start_wait_seconds=round(started - drawn, 3) if started else None,
+                   parent_depth=len(parent.get('parents') or []),
                    valid=len(valid), children=len(pr.children), added=len(added), version=version,
                    batch=bid if a.name in self.train else None, grading=grading_record([pr]),
                    **{key: stamp(key) for key in TIMING_KEYS}, t_committed=round(now, 3))
@@ -976,6 +1017,7 @@ class MomoRunner:
                        parent_value=float(pv) if pv is not None else None,
                        child_values=[c.value for c in pr.children],
                        added_states=[[s['id'], s['value']] for s in added], best=self.pool._value(self.pool.best()),
+                       best_depth=len(self.pool.best().get('parents') or []),
                        completed_programs=self.completed_programs, job_ext=job.ext, **rec['grading'])
             with open(self.cfg.groups_path, 'a') as f:
                 f.write(json.dumps(row) + '\n')
@@ -1252,7 +1294,7 @@ class MomoRunner:
                 raise self.fatal
             if self.v7:
                 self._start_waiting_v7()       # room freed or a backoff ended: waiting jobs first, as drawn
-            while self.outstanding < self.cfg.max_outstanding and self._room() and self._dispatch_one():
+            while self._may_draw() and self._room() and self._dispatch_one():
                 pass
             wait = self._backoff_wait()
             if self.waiting and len(self.waiting) == self.outstanding and wait is None:
@@ -1273,6 +1315,20 @@ class MomoRunner:
             except asyncio.TimeoutError:
                 pass
 
+    def _may_draw(self) -> bool:
+        """May another job be drawn now? commit 'job': fewer than max_outstanding jobs waiting or in flight.
+        commit 'group': counted in PARENT SLOTS, because a job with seven groups committed and one slow group still
+        running must not stop new draws while the other models sit idle: draw while (a) fewer than
+        max_waiting_slots drawn slots wait for room (few picks ever age in a queue) and (b) waiting + running slots
+        are below the models' total capacity (sum of slots x parents_per_job) + max_waiting_slots; max_outstanding
+        only bounds the open job records."""
+        if not self.group:
+            return self.outstanding < self.cfg.max_outstanding
+        w = self.cfg.max_waiting_slots
+        capacity = sum(self.slots.get(m, 1) for m in self.exp) * self.cfg.parents_per_job
+        return (len(self.wait_slots) < w and self.running_slots + len(self.wait_slots) < capacity + w
+                and self.outstanding < self.cfg.max_outstanding)
+
     # ------------------------------------------------------------------ updates (MOMO-train)
     def _maybe_update(self, model: str):
         """Start the model's update when it has K pending jobs, none runs, and budget is left to sample the result."""
@@ -1284,6 +1340,7 @@ class MomoRunner:
         self.published[model] = False  # v3: the model keeps sampling its old weights while it trains
         if self.cfg.pause_on_update and not self.cfg.train_frozen:
             self.open[model].clear()   # v5: its queued jobs wait and start on the new weights
+        self.update_started_at_group[model] = st.get('groups', 0)   # (summary: the frozen tail)
         task = asyncio.create_task(self._update_task(model))
         self.updating[model] = task
         self.unpublished_since[model] = time.monotonic()
@@ -1460,6 +1517,9 @@ class MomoRunner:
         self.failures += 1
         now = time.monotonic()
         sig = error_signature(exc)
+        if started > self.last_fail_at[model] or sig != self.burst_sig.get(model):
+            self.failure_bursts += 1     # (commit 'group': a burst = the model's attempts already in flight at its
+        self.burst_sig[model] = sig      # last failure that fail with the same error; it counts once)
         if started > self.last_fail_at[model]:
             # A fresh attempt (started after the model's last failure), not another job of the same burst.
             self.fail_streak[model] += 1
@@ -1472,7 +1532,10 @@ class MomoRunner:
         logger.warning('job %s (%s) failed: %s; %s backs off %.0f s (streak %d, same error x%d)', job.job_id,
                        name or job.adapter.name, sig, model, max(0.0, self.backoff_until[model] - now),
                        self.fail_streak[model], same)
-        if self.failures > self.cfg.max_failures:
+        if self.group and self.failure_bursts > self.cfg.max_failures:
+            self.fatal = RuntimeError(f'{self.failure_bursts} failure bursts ({self.failures} failed group attempts; '
+                                      f'max_failures {self.cfg.max_failures}); last: {sig}')
+        elif not self.group and self.failures > self.cfg.max_failures:
             self.fatal = RuntimeError(f'{self.failures} failed jobs (max_failures {self.cfg.max_failures}); last: {sig}')
         elif same >= self.cfg.max_identical_failures:
             self.fatal = RuntimeError(f'model {model}: {same} consecutive identical failures, stopping: {sig}')
@@ -1567,6 +1630,8 @@ class MomoRunner:
                                      **(dict(sched=self.sched, model_parents=self.model_parents,
                                              adapter_parents=self.adapter_parents) if self.v7 else {}),
                                      **(dict(commit='group', groups_done=self.groups_done,
+                                             failure_bursts=self.failure_bursts,
+                                             update_started_at_group=self.update_started_at_group,
                                              open_jobs=[dict(job=j.job_id, phase=j.phase, slots=list(j.slot_rec))
                                                         for j in self.open_jobs.values()])
                                         if self.group else {}),
@@ -1628,6 +1693,8 @@ class MomoRunner:
         other slots are drawn again before any new job (_refill_v7), so every job still ends with its full set of
         groups and one row, and no group is counted twice or lost."""
         self.groups_done = int(d.get('groups_done', 0))
+        self.failure_bursts = int(d.get('failure_bursts', 0))
+        self.update_started_at_group = {m: int(v) for m, v in (d.get('update_started_at_group') or {}).items()}
         for o in d.get('open_jobs') or []:
             recs = [dict(x) if x else None for x in o['slots']]
             if not any(recs):
@@ -1638,6 +1705,7 @@ class MomoRunner:
                       phase=o.get('phase') or 'C')
             job.slot_done, job.slot_rec = [x is not None for x in recs], recs
             job.slot_started = [None] * len(recs)
+            job.slot_drawn, job.slot_known = [None] * len(recs), [None] * len(recs)
             self.open_jobs[job.job_id] = job
             if all(job.slot_done):         # stopped between its last group's commit and its row: write the row now
                 self._finish_job_group(job)
@@ -1776,7 +1844,13 @@ class MomoRunner:
         return dict(best_value=self.pool._value(best), best_id=best['id'], best_writer=self.pool.writer.get(best['id']),
                     completed_programs=self.completed_programs, failed_jobs=self.failures,
                     jobs_done=self.jobs_done, max_pending_seen=self.max_pending_seen, records=self.sel.to_dict(),
-                    table=self.sel.table(), **(dict(commit='group', groups_done=self.groups_done) if self.group else {}),
+                    table=self.sel.table(),
+                    **(dict(commit='group', groups_done=self.groups_done, failure_bursts=self.failure_bursts,
+                            # MOMO-train: updates stop starting once the whole budget is drawn (as v6 / v7), so each
+                            # adapter's last groups train nobody: groups it committed after its last update began
+                            **(dict(frozen_tail={m: st.get('groups', 0) - self.update_started_at_group.get(m, 0)
+                                                 for m, st in self.train.items()}) if self.train_on else {}))
+                       if self.group else {}),
                     model_jobs=dict(self.model_jobs),
                     **(dict(model_parents=dict(self.model_parents), adapter_parents=dict(self.adapter_parents),
                             tree_schedule=self.sched) if self.v7 else {}),

@@ -158,12 +158,13 @@ class Pool:
         out.sort(key=lambda x: (x[0], x[1]), reverse=True)
         return out
 
-    def select(self, k: int) -> list[dict]:
+    def select(self, k: int, blocked: set[str] | None = None) -> list[dict]:
         """k parents: elite_per_job top-value states first, then PUCT; skip states at the pending cap; at most one
-        parent per lineage within the job. Does NOT reserve (call reserve())."""
+        parent per lineage within the job. Does NOT reserve (call reserve()). blocked: state ids that may not be
+        picked (the lineages of parents the job already has: MOMO v8 refilling a job's slots after --resume)."""
         free = lambda s: self.pending.get(s['id'], 0) < self.pending_cap
         scored = self.scores()
-        picked, blocked = [], set()
+        picked, blocked = [], set(blocked or ())
         if self.elite_per_job > 0:
             by_value = sorted((e for e in scored if e[2]['id'] not in self.initial_ids
                                and (e[2].get('code') or '').strip()), key=lambda e: e[1], reverse=True)
