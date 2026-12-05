@@ -96,3 +96,33 @@ def test_rank_zero_publishes_checkpoint_plan_and_other_ranks_apply_it(tmp_path, 
         module.Host.sync_run(host)
     assert json.loads(published['gs://test/run/checkpoint-plan.json']) == plan
     assert [(run.name, p) for run, p in applied] == [('host-0', plan), ('host-3', plan)]
+
+
+def test_log_writeback_uploads_only_changed_files(tmp_path, monkeypatch):
+    uploads, fail = [], [False]
+    class GCS:
+        def __init__(self, *args):
+            pass
+        def transfer(self, command, label, **kwargs):
+            if label == 'logs-writeback':
+                if fail[0]:
+                    raise RuntimeError('transfer failed')
+                uploads.append(sorted(Path(p).name for p in command[1:-1]))
+    monkeypatch.setattr(module, 'GCS', GCS)
+    for name in ('a.log', 'b.jsonl', 'runtime-1.json'):
+        (tmp_path / name).write_text(name)
+    host = SimpleNamespace(rank=3, trainer_leader=0, run=tmp_path, log=tmp_path / 'host.jsonl',
+                           config=SimpleNamespace(run_gcs='gs://test/run', cache=None))
+    host.run_sync_lock, host.stopping = threading.Lock(), threading.Event()
+    host._sync_run = lambda: module.Host._sync_run(host)
+    module.Host.sync_run(host)
+    assert uploads == [['a.log', 'b.jsonl', 'runtime-1.json']]
+    module.Host.sync_run(host)                     # nothing changed: no upload at all
+    assert len(uploads) == 1
+    (tmp_path / 'a.log').write_text('a.log grew')
+    fail[0] = True                                  # a failed upload must be retried next time
+    with pytest.raises(RuntimeError):
+        module.Host.sync_run(host)
+    fail[0] = False
+    module.Host.sync_run(host)
+    assert uploads[-1] == ['a.log']
