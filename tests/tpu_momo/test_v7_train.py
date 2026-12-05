@@ -219,7 +219,7 @@ def unit(world, net, tmp_path, name, lock, *, model='gemma', run='run', source=T
         await asyncio.sleep(w.optim)
         w.log.append(('save_done', name, step))
         return {'state_path': f'tinker://{mid}/weights/{step:06d}',
-                'sampler_path': f'tinker://{mid}/sampler_weights/{step:06d}'}
+                'sampler_path': f'tinker://{mid}/{step:06d}'}   # export-mode form (no sampler_weights segment)
     exp._open_training_client, exp._prepare, exp._enqueue_fb, exp._consume_fb = open_client, prepare, enqueue, consume
     exp._trainer_optim, exp._save_state = optim, save_state
     if not deferred:
@@ -984,3 +984,13 @@ def test_v6_train_and_v7_gen_specs_behave_exactly_as_before(block):
     assert not {'train', 'train_mode', 'incarnation'} & set(ck)
     assert json.loads((Path(v6['out_dir']) / 'checkpoint.json').read_text())['train_mode'] == 'v6'
     assert all('adapter' not in u for u in jsonl(Path(v6['out_dir']) / 'updates.jsonl'))
+
+
+def test_sampler_path_parser_accepts_both_trainer_forms():
+    # export mode (TUNIX_SAMPLER_PUBLISH=export) returns tinker://<model>/<id>; the classic save returns
+    # tinker://<model>/sampler_weights/<id>. The 2026-12-05 v5p smoke died on the first form.
+    assert backends._parse_sampler_path('tinker://model_68bc8087/000013') == ('model_68bc8087', '000013')
+    assert backends._parse_sampler_path('tinker://m/sampler_weights/000013') == ('m', '000013')
+    for bad in ('tinker://m/weights/000013', 'tinker://m', 'tinker://m/a/b/c', 'tinker:///000013'):
+        with pytest.raises(ValueError):
+            backends._parse_sampler_path(bad)

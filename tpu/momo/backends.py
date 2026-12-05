@@ -1230,11 +1230,13 @@ class AdapterTrainExpander(TrainableFarmExpander):
 
 
 def _parse_sampler_path(path: str) -> tuple[str, str]:
-    """tinker://<model_id>/sampler_weights/<checkpoint_id> -> (model_id, checkpoint_id)."""
+    """tinker://<model_id>/sampler_weights/<checkpoint_id> or tinker://<model_id>/<checkpoint_id> (what the trainer
+    returns with TUNIX_SAMPLER_PUBLISH=export; the API's load path accepts both) -> (model_id, checkpoint_id)."""
     rest = path.split('://', 1)[-1].strip('/').split('/')
-    if len(rest) < 3 or rest[-2] != 'sampler_weights':
-        raise ValueError(f'not a sampler path: {path!r}')
-    return rest[0], rest[-1]
+    if len(rest) == 3 and rest[1] == 'sampler_weights' or len(rest) == 2:
+        if all(rest):
+            return rest[0], rest[-1]
+    raise ValueError(f'not a sampler path: {path!r}')
 
 
 def _write_json(path: str, obj) -> None:
