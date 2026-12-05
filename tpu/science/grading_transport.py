@@ -45,7 +45,9 @@ import uuid
 import httpx
 
 from tpu.swarm.ray_train.request_protocol import Config, Contract, Lost, Refused, State, Ticket, drive
-from tpu.science.core_pool import RAY_CPUS_PER_CORE  # physical-core grades book both threads
+from tpu.science import core_pool as _core_pool
+# (circuit grader 2bb4ee34: its core_pool has no physical-core grades; only the Kakeya / AHC families use this)
+RAY_CPUS_PER_CORE = getattr(_core_pool, 'RAY_CPUS_PER_CORE', 2)  # physical-core grades book both threads
 
 INFRA_MARKERS = ('infrastructure', 'admission timed out', 'before the candidate started', 'without a result file',
                  'WorkerCrashedError', 'RayActorError', 'NodeDiedError', 'OwnerDiedError', 'ObjectLostError',

@@ -33,11 +33,7 @@ def main():
     from .cgroup_limits import envelope,metrics
     request=json.loads(Path(args.request).read_text())
     root=Path(request['root']); resource_contract=request.get('resource_contract')
-    ahc = request['task'] == 'ahc'
-    if ahc:
-        from .ahc_resources import validate
-        validate(resource_contract)
-    elif resource_contract is not None:
+    if resource_contract is not None:
         from .routing_resources import validate_request
         validate_request(resource_contract)
         if request['task'] != 'routing': raise ValueError('parallel resources require routing')
@@ -62,26 +58,16 @@ def main():
             result=evaluate(source,root=root/'.science/routing-task',work=request['work'],
                 python=sys.executable,cargo_home=root/'.science/cargo',rustup_home=root/'.science/rustup',
                 target_cache=root/'.science/router-target',routing_suite=request.get('routing_suite','full'))
-        elif ahc:
-            from .ahc import evaluate
-            result=evaluate(source,toolchain=root/'.science/ahc-toolchain',work=request['work'],
-                value=resource_contract,suite_name=request.get('suite','search'),cpus=request['cpus'],
-                cache=request['cache'],replica=request.get('replica'),physical=bool(request.get('physical')))
         else:raise ValueError('unknown science task')
     except Exception as exc:
         result=invalid(f'{type(exc).__name__}: {exc}')
-        if ahc:
-            # ahc.evaluate returns every candidate failure as a grade; anything raised is not the candidate's.
-            result['failure_class']='infrastructure'
-            import traceback
-            result['exception_traceback']=traceback.format_exc()
-        elif resource_contract:
+        if resource_contract:
             from .routing_resources import RoutingInfrastructureError
             if isinstance(exc, RoutingInfrastructureError):
                 result['failure_class']='infrastructure'
             import traceback
             result['exception_traceback']=traceback.format_exc()
-    if resource_contract and not ahc:
+    if resource_contract:
         from .routing_parallel import cpu_seconds, partial_metrics
         if result['correctness'] != 1:
             result['metrics'].update(partial_metrics(request['work'],

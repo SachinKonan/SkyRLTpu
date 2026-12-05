@@ -252,7 +252,9 @@ def main():
     if host_sized:
         # Grading sized by this host (e.g. a della CPU worker): slots follow its CPUs and job memory.
         from tpu.science import core_pool
-        config = config.for_host(len(os.sched_getaffinity(0)), memory_limit(), core_pool.threads_per_core())
+        # (circuit grader 2bb4ee34: no threads_per_core in its core_pool; 1 = for_host's default, slots by CPUs)
+        config = config.for_host(len(os.sched_getaffinity(0)), memory_limit(),
+                                 getattr(core_pool, 'threads_per_core', lambda: 1)())
     moved = moved_ports(config)
     if moved != (None, None):
         config = config.with_ports(*moved)  # several farms on one host (e.g. a shared Slurm node)

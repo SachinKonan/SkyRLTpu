@@ -66,26 +66,11 @@ def run(argv, *, limits, log, readonly=(), writable=(), env=None, cwd='/work'):
 
 
 def python_mounts(python):
-    """Read-only (source, target) mounts that let ``python`` start inside the sandbox: its prefixes, and every
-    symlinked directory on the way from the interpreter path to its real file (uv venvs link bin/python through
-    the minor-version link ~/.local/share/uv/python/cpython-3.12-<platform> -> cpython-3.12.16-<platform>; the
-    prefixes alone are the resolved directory, so the link the sandbox has to exec through would not exist)."""
     python=Path(python).absolute()
     import json
     paths=json.loads(subprocess.check_output([str(python),'-c',
         'import sys,json;print(json.dumps([sys.prefix,sys.base_prefix]))'],text=True))
-    mounts=[(p,p) for p in dict.fromkeys(paths)]
-    hop,seen=python,set()
-    while str(hop) not in seen:
-        seen.add(str(hop))
-        for parent in hop.parents:
-            if parent.is_symlink() and (parent.resolve(),parent) not in mounts:
-                mounts.append((parent.resolve(),parent))
-        if not hop.is_symlink():
-            break
-        target=Path(os.readlink(hop))
-        hop=target if target.is_absolute() else hop.parent/target
-    return mounts
+    return [(p,p) for p in dict.fromkeys(paths)]
 
 
 class Session:
