@@ -12,14 +12,18 @@ log = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def sampling_phase(url=None, *, bootstrap=False, expected_n=None, metrics=None):
+async def sampling_phase(url=None, *, bootstrap=False, expected_n=None, metrics=None, phase_id=None, strict=False):
+    """begin / heartbeat / end one sampling phase on the ingress at ``url``. ``phase_id`` (default: a fresh
+    uuid) lets an external driver (tpu.momo) recognise and end its own phase after a restart. ``strict``: a
+    failed or refused begin raises (after the matching end) instead of falling back to local engines; a
+    remote-only ingress has none, so an external driver must not run its job on an unopened phase."""
     url = url or os.environ.get('SKYRL_BORROWING_URL', '')
     if not url:
         yield
         return
     # A no-LoRA client samples the base model: own the farms without an adapter.
     bootstrap = bootstrap or os.environ.get('SKYRL_BORROWING_BASE_MODEL') == '1'
-    phase = uuid.uuid4().hex
+    phase = phase_id or uuid.uuid4().hex
     prepare = float(os.environ.get('SKYRL_BORROWING_PREPARE_TIMEOUT', '130'))
     release = float(os.environ.get('SKYRL_BORROWING_RELEASE_TIMEOUT', '20'))
     interval = float(os.environ.get('SKYRL_BORROWING_HEARTBEAT_SECONDS', '30'))
@@ -41,7 +45,22 @@ async def sampling_phase(url=None, *, bootstrap=False, expected_n=None, metrics=
                     json={'phase_id': phase, 'bootstrap': bootstrap, 'expected_n': expected_n}, timeout=prepare)
                 response.raise_for_status()
             except httpx.HTTPError as exc:
+                if strict:
+                    detail = exc.response.text[:200] if isinstance(exc, httpx.HTTPStatusError) else str(exc)
+                    raise RuntimeError(f'sampling phase {phase} not opened: {type(exc).__name__}: {detail}') from exc
                 log.warning('External inference preparation unavailable (%s); using local engines', type(exc).__name__)
+            else:
+                if strict:
+                    # A 200 can still mean "no phase" ({'enabled': False}, {'ready': False, 'reason': 'no committed
+                    # adapter'}): require the ingress to report OUR phase as the open one (farms may still be
+                    # unready; they are acquired after begin).
+                    try:
+                        opened = response.json().get('phase')
+                    except ValueError:
+                        opened = None
+                    if opened != phase:
+                        raise RuntimeError(f'sampling phase {phase} not opened: ingress answered '
+                                           f'{response.text[:200]}')
             yield
         finally:
             heartbeat.cancel()

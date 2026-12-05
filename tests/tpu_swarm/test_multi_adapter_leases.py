@@ -59,9 +59,12 @@ async def lease_farm(tmp_path, monkeypatch, max_loras=3):
         catalog.register(ip, ip)
     weights = {ip: {} for ip in ips}          # engine -> {adapter name: archive sha256}
     served = []
+    hooks = SimpleNamespace(generate_gate=None, load_gate=None, engine_calls=[], fail_unload=set())
 
     async def generate(payload):
         served.append(payload['model'])
+        if hooks.generate_gate is not None and payload.get('hold'):
+            await hooks.generate_gate.wait()
         return payload
 
     async def transport(request):
@@ -70,8 +73,17 @@ async def lease_farm(tmp_path, monkeypatch, max_loras=3):
             return httpx.Response(200, json={'status': 'ok'})
         if request.url.path == '/skyrl/v1/adapter_status':
             return httpx.Response(200, json={'adapters': weights[ip]})
+        if request.url.path == '/skyrl/v1/unload_lora_adapter':       # vllm_tpu_server: unload, no load
+            hooks.engine_calls.append(('unload', ip, request.url.params['lora_name']))
+            if ip in hooks.fail_unload:
+                return httpx.Response(500, json={})
+            weights[ip].pop(request.url.params['lora_name'], None)
+            return httpx.Response(200, json={'status': 'ok'})
         identity = hashlib.sha256(await request.aread()).hexdigest()
         previous = request.url.params.get('previous_lora_name')
+        hooks.engine_calls.append(('load', ip, request.url.params['lora_name']))
+        if hooks.load_gate is not None:
+            await hooks.load_gate.wait()
         if previous:
             weights[ip].pop(previous, None)   # vllm_tpu_server unloads the replaced adapter
         weights[ip][request.url.params['lora_name']] = identity
@@ -79,7 +91,9 @@ async def lease_farm(tmp_path, monkeypatch, max_loras=3):
 
     cls = serving.Ingress.func_or_class.__mro__[1]
     gateway = cls(cfg, SimpleNamespace(generate=Remote(generate), tokenize=Remote(generate)),
-                  SimpleNamespace(commit=Remote(catalog.commit), snapshot=Remote(catalog.snapshot)), ips)
+                  SimpleNamespace(commit=Remote(catalog.commit), snapshot=Remote(catalog.snapshot),
+                                  retire=Remote(catalog.retire)), ips)
+    gateway.test_hooks, gateway.test_catalog = hooks, catalog
     await gateway.http.aclose()
     gateway.http = httpx.AsyncClient(transport=httpx.MockTransport(transport))
     monkeypatch.setattr(serving.serve, 'get_replica_context', lambda: SimpleNamespace(servable_object=gateway))
@@ -200,4 +214,172 @@ def test_single_adapter_client_on_a_three_slot_farm(tmp_path, monkeypatch):
                 assert status['adapters'] == {again: SHA[key]} and status['state'] == 'ready'
                 seen[-1] = again
                 assert (await client.post('/release_lease', json={'lease_id': lease['lease_id']})).json()['released']
+    asyncio.run(run())
+
+
+def test_group_contract_accepts_any_adapter_of_the_lease_and_no_other(tmp_path, monkeypatch):
+    async def run():
+        async with lease_farm(tmp_path, monkeypatch) as (client, gateway, weights, served):
+            lease = (await client.post('/acquire_lease', json={'owner_run': 'model-ingress'})).json()
+            headers = {'X-Lease-ID': lease['lease_id']}
+            names = {key: f'borrow-{lease["lease_id"]}-{SHA[key]}' for key in TARS}
+            for key in TARS:
+                assert (await upload(client, headers, names[key], TARS[key])).status_code == 200
+            for i, key in enumerate(TARS):               # the last upload is s4: s1 and s3 are NOT lease['adapter_name']
+                ok = await client.post('/skyrl/v1/generation/submit', headers=headers, json={
+                    'request_id': f'{i:032x}', 'payload': {'model': names[key], 'prompt': [1]},
+                    'contract': {'model': names[key], 'adapter': names[key]}})
+                assert ok.status_code == 202, ok.text
+            bad = await client.post('/skyrl/v1/generation/submit', headers=headers, json={
+                'request_id': 'f' * 32, 'payload': {'model': names['s1'], 'prompt': [1]},
+                'contract': {'model': names['s1'], 'adapter': 'borrow-someone-else'}})
+            assert bad.status_code == 409 and 'contract mismatch: adapter' in bad.text
+    asyncio.run(run())
+
+
+# ------------------------------------------------------------------------------------------------ make-before-break
+async def until(predicate, timeout=8):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        assert asyncio.get_running_loop().time() < deadline, 'condition not reached in time'
+        await asyncio.sleep(.01)
+
+
+async def four_slot_lease(client):
+    lease = (await client.post('/acquire_lease', json={'owner_run': 'model-ingress'})).json()
+    headers = {'X-Lease-ID': lease['lease_id']}
+    names = {key: f'borrow-{lease["lease_id"]}-{SHA[key]}' for key in TARS}
+    for key in TARS:
+        assert (await upload(client, headers, names[key], TARS[key])).status_code == 200
+    return lease, headers, names
+
+
+NEW = b'trained s1 version 1 ' * 60
+NEW_SHA = hashlib.sha256(NEW).hexdigest()
+
+
+def test_hot_load_into_the_spare_slot_neither_pauses_nor_drains(tmp_path, monkeypatch):
+    """X-Hot-Swap: 1 on a farm with a spare slot: the adapter is loaded while a group runs and while new groups of
+    the lease's other adapters are admitted; the lease is 'ready' throughout and the old version keeps serving."""
+    async def run():
+        async with lease_farm(tmp_path, monkeypatch, max_loras=4) as (client, gateway, weights, served):
+            hooks = gateway.test_hooks
+            gateway.compatibility = dict(sha256='c' * 64, contract=None)
+            assert (await gateway.capabilities())['hot_swap'] is True
+            lease, headers, names = await four_slot_lease(client)
+            new = f'borrow-{lease["lease_id"]}-{NEW_SHA}'
+            hooks.generate_gate, hooks.load_gate = asyncio.Event(), asyncio.Event()
+            running = asyncio.create_task(client.post('/v1/completions', json={'model': names['s1'], 'hold': 1},
+                                                      headers=headers))
+            await until(lambda: gateway.active == 1)
+            loading = asyncio.create_task(client.post(
+                '/skyrl/v1/upload_lora_adapter', params={'lora_name': new}, content=NEW,
+                headers={**headers, 'X-Adapter-SHA256': NEW_SHA, 'X-Hot-Swap': '1'}))
+            await until(lambda: sum(1 for kind, _, name in hooks.engine_calls if (kind, name) == ('load', new)) == 4)
+            # the engines are loading it: admission is open, the lease is ready, a sibling group runs to the end
+            status = (await client.get('/status')).json()
+            assert status['state'] == 'ready' and status['updating'] is False and status['active'] == 1
+            assert status['adapters'] == {names[k]: SHA[k] for k in TARS}, 'not attested before every engine has it'
+            peer = await client.post('/v1/completions', json={'model': names['s3']}, headers=headers)
+            assert peer.status_code == 200 and not running.done() and not loading.done()
+            renewed = await client.post('/acquire_lease', json={'lease_id': lease['lease_id'],
+                                                                'owner_run': 'model-ingress'})
+            assert renewed.status_code == 200 and renewed.json()['state'] == 'ready'
+            assert (await client.post('/v1/completions', json={'model': new}, headers=headers)).status_code == 409
+            hooks.load_gate.set()
+            receipt = (await asyncio.wait_for(loading, 5)).json()
+            assert receipt['hot_swap'] is True and len(receipt['loaded']) == 4 and receipt['sha256'] == NEW_SHA
+            status = (await client.get('/status')).json()
+            assert status['state'] == 'ready' and status['ready_engines'] == 4 and not running.done()
+            assert status['adapters'] == {**{names[k]: SHA[k] for k in TARS}, new: NEW_SHA}, 'four adapters: the spare'
+            # the new and the old version are both served now
+            assert (await client.post('/v1/completions', json={'model': new}, headers=headers)).status_code == 200
+            assert (await client.post('/v1/completions', json={'model': names['s1']}, headers=headers)).status_code == 200
+            # a fifth adapter does not fit, hot or not; a repeated hot load of the same archive is a no-op
+            extra = b'fifth adapter'
+            refused = await client.post('/skyrl/v1/upload_lora_adapter', content=extra,
+                                        params={'lora_name': 'borrow-x-' + hashlib.sha256(extra).hexdigest()},
+                                        headers={**headers, 'X-Hot-Swap': '1'})
+            assert refused.status_code == 409
+            calls = len(hooks.engine_calls)
+            again = await client.post('/skyrl/v1/upload_lora_adapter', params={'lora_name': new}, content=NEW,
+                                      headers={**headers, 'X-Adapter-SHA256': NEW_SHA, 'X-Hot-Swap': '1'})
+            assert again.status_code == 200 and len(hooks.engine_calls) == calls
+            hooks.generate_gate.set()
+            assert (await asyncio.wait_for(running, 5)).status_code == 200
+    asyncio.run(run())
+
+
+def test_unload_frees_the_slot_once_the_adapter_has_no_request_in_flight(tmp_path, monkeypatch):
+    async def run():
+        async with lease_farm(tmp_path, monkeypatch, max_loras=4) as (client, gateway, weights, served):
+            hooks = gateway.test_hooks
+            lease, headers, names = await four_slot_lease(client)
+            new = f'borrow-{lease["lease_id"]}-{NEW_SHA}'
+            hot = {**headers, 'X-Adapter-SHA256': NEW_SHA, 'X-Hot-Swap': '1'}
+            assert (await client.post('/skyrl/v1/upload_lora_adapter', params={'lora_name': new}, content=NEW,
+                                      headers=hot)).status_code == 200
+            hooks.generate_gate = asyncio.Event()
+            running = asyncio.create_task(client.post('/v1/completions', json={'model': names['s1'], 'hold': 1},
+                                                      headers=headers))
+            sibling = asyncio.create_task(client.post('/v1/completions', json={'model': names['s3'], 'hold': 1},
+                                                      headers=headers))
+            await until(lambda: gateway.active == 2)
+            unload = lambda name, h=headers: client.post('/skyrl/v1/unload_lora_adapter', params={'lora_name': name},
+                                                         headers=h)
+            busy = await unload(names['s1'])
+            assert busy.status_code == 409 and 'in flight' in busy.text, 'its group in flight is never cut off'
+            assert (await unload(names['s1'], {'X-Lease-ID': 'stale'})).status_code == 409
+            assert names['s1'] in (await client.get('/status')).json()['adapters']
+            hooks.generate_gate.set()
+            assert (await asyncio.wait_for(running, 5)).status_code == 200
+            hooks.generate_gate = asyncio.Event()
+            await asyncio.wait_for(sibling, 5)
+            sibling = asyncio.create_task(client.post('/v1/completions', json={'model': names['s3'], 'hold': 1},
+                                                      headers=headers))
+            await until(lambda: gateway.active == 1)
+            # one engine fails the unload: not acknowledged, the adapter is no longer served, and a repeat finishes
+            hooks.fail_unload.add('10.0.0.3')
+            assert (await unload(names['s1'])).status_code == 503
+            assert (await client.post('/v1/completions', json={'model': names['s1']}, headers=headers)).status_code == 409
+            hooks.fail_unload.clear()
+            done = await unload(names['s1'])
+            assert done.status_code == 200 and done.json()['unloaded'] == names['s1']
+            assert not sibling.done(), 'unloaded while a sibling group runs: no drain'
+            status = (await client.get('/status')).json()
+            assert status['state'] == 'ready' and status['ready_engines'] == 4 and status['updating'] is False
+            assert status['adapters'] == {names['s3']: SHA['s3'], names['s4']: SHA['s4'], new: NEW_SHA}
+            assert sorted(status['committed_adapters']) == sorted([names['s3'], names['s4'], new])
+            assert all(names['s1'] not in w and len(w) == 3 for w in weights.values())
+            assert names['s1'] not in gateway.test_catalog.snapshot()['versions']
+            assert (await client.post('/v1/completions', json={'model': names['s1']}, headers=headers)).status_code == 409
+            assert (await unload(names['s1'])).status_code == 200, 'idempotent'
+            # the freed slot takes the next replacement
+            later = b'trained s3 version 1 ' * 60
+            later_sha = hashlib.sha256(later).hexdigest()
+            later_name = f'borrow-{lease["lease_id"]}-{later_sha}'
+            assert (await client.post('/skyrl/v1/upload_lora_adapter', params={'lora_name': later_name},
+                                      content=later, headers={**headers, 'X-Adapter-SHA256': later_sha,
+                                                              'X-Hot-Swap': '1'})).status_code == 200
+            assert len((await client.get('/status')).json()['adapters']) == 4 and not sibling.done()
+            hooks.generate_gate.set()
+            assert (await asyncio.wait_for(sibling, 5)).status_code == 200
+    asyncio.run(run())
+
+
+def test_single_slot_farm_has_no_hot_swap(tmp_path, monkeypatch):
+    async def run():
+        async with lease_farm(tmp_path, monkeypatch, max_loras=1) as (client, gateway, weights, served):
+            gateway.compatibility = dict(sha256='c' * 64, contract=None)
+            assert (await gateway.capabilities())['hot_swap'] is False
+            lease = (await client.post('/acquire_lease', json={'owner_run': 'a'})).json()
+            headers = {'X-Lease-ID': lease['lease_id']}
+            assert (await upload(client, headers, 'borrow-one', TARS['s1'])).status_code == 200
+            assert (await client.post('/skyrl/v1/unload_lora_adapter', params={'lora_name': 'borrow-one'},
+                                      headers=headers)).status_code == 409
+            # X-Hot-Swap is ignored here: the second adapter replaces the first, as before
+            two = await client.post('/skyrl/v1/upload_lora_adapter', params={'lora_name': 'borrow-two'},
+                                    content=TARS['s3'], headers={**headers, 'X-Hot-Swap': '1'})
+            assert two.status_code == 200 and 'hot_swap' not in two.json()
+            assert (await client.get('/status')).json()['adapters'] == {'borrow-two': SHA['s3']}
     asyncio.run(run())

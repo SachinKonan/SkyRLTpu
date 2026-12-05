@@ -131,6 +131,15 @@ def infrastructure_error(exc):
     return 'infrastructure', f'{type(exc).__name__}: {str(exc)[:800]}'
 
 
+def grading_node_ips(families, nodes=None):
+    """IPs of the live Ray nodes that carry a grading token of one of ``families`` (a trainer's hosts)."""
+    if nodes is None:
+        import ray
+        nodes = ray.nodes()
+    keys = {f'grading_{name}' for name in families}
+    return sorted(n['NodeManagerAddress'] for n in nodes if n.get('Alive') and keys & set(n.get('Resources') or {}))
+
+
 class GradingService:
     def __init__(self, config, ips, report=lambda *a, **k: None, *, warmup=True):
         self.config = config

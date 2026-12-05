@@ -212,6 +212,21 @@ def test_every_onprem_phase1_trainer_profile_builds_and_validates(problem, model
         from tpu.science.package_training import science_tasks
         local = dataclasses.replace(config, grading=dataclasses.replace(config.grading, farm_only=False))
         assert local.inference.remote_only and local.science_host_setup is None and science_tasks(local) == ["ahc"]
+        # 12-05 (v8): a MOMO-train trainer (serve_trainer_only, own AHC boxes) serves its boxes to the shared grading
+        # list like a farm: Ray grading_ahc tokens on its hosts + the farm GradingService. farm_only / client-owning
+        # trainers are unchanged (no AHC token, no service).
+        from tpu.swarm.ray_train.bootstrap import workload_resources
+        from tpu.swarm.ray_train.grading_service import grading_node_ips
+        assert not config.trainer_serves_grading and "grading_ahc" not in workload_resources(config, 0)
+        assert not local.trainer_serves_grading and "grading_ahc" not in workload_resources(local, 0)
+        momo = dataclasses.replace(local, serve_trainer_only=True)
+        assert momo.trainer_serves_grading and workload_resources(momo, 0)["grading_ahc"] == 1
+        assert not dataclasses.replace(config, serve_trainer_only=True).trainer_serves_grading  # farm_only
+        nodes = [dict(Alive=True, NodeManagerAddress="10.0.0.2", Resources={"grading_ahc": 1.0}),
+                 dict(Alive=True, NodeManagerAddress="10.0.0.1", Resources={"grading_ahc": 1.0, "TPU": 4.0}),
+                 dict(Alive=False, NodeManagerAddress="10.0.0.3", Resources={"grading_ahc": 1.0}),
+                 dict(Alive=True, NodeManagerAddress="10.0.0.4", Resources={"TPU": 4.0})]
+        assert grading_node_ips(momo.grading_families, nodes) == ["10.0.0.1", "10.0.0.2"]
         assert config.grading_families["ahc"]["cpus"] == 33 and client["SCIENCE_AHC_SLOTS"] == "32"
         from tpu.science.training_env import ahc_contract_from_env
         assert ahc_contract_from_env(client)["program_cpus"] == 33
