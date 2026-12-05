@@ -222,3 +222,69 @@ def test_spec_takes_k_own_k_off_and_resume_refuses_another_strength(block, capsy
         cli.build(cli.load_spec(write(single, 'single.json')), dry_run=True, resume=True)
     runner, _ = cli.build(cli.load_spec(write(s)), dry_run=True, resume=True)
     runner.out_dir_lock.close()
+
+
+# ---------------------------------------------------------------- off_prior: the off-model prior mean (MOMO v8)
+
+def test_off_prior_model_uses_the_guest_models_own_home_rate():
+    s = selector(k_own=10.0, k_off=4.0, off_prior='model')
+    g, m, i = (s.by_name[f'{x}-s1-a12'] for x in MODELS)
+    # on a MUSE tree: the guests start at rho x THEIR home rate (v6), Muse at its own
+    assert s.mu0('muse-s2', i) == pytest.approx(0.5 * 0.5865)
+    assert s.mu0('muse-s2', g) == pytest.approx(0.5 * 0.4863)
+    assert s.mu0('muse-s2', m) == pytest.approx(0.3014)
+    assert s.mu0('gemma-s1', m) == pytest.approx(0.5 * 0.3014) and s.mu0('gemma-s1', g) == pytest.approx(0.4863)
+    assert s.mu0('not-a-tree', i) == pytest.approx(0.5 * 0.5865)
+    for tree, ad, k, mu in [('muse-s2', i, 4.0, 0.5 * 0.5865), ('muse-s2', g, 4.0, 0.5 * 0.4863),
+                            ('muse-s2', m, 10.0, 0.3014)]:
+        a, b = s.posterior(tree, ad)                       # fresh cells: strengths unchanged, the new means
+        assert a + b == pytest.approx(k) and a / (a + b) == pytest.approx(mu)
+    # the default ('owner', v7): rho x the TREE owner's rate for every guest
+    v7 = selector(k_own=10.0, k_off=4.0)
+    assert v7.off_prior == 'owner' and v7.mu0('muse-s2', i) == v7.mu0('muse-s2', g) == pytest.approx(0.5 * 0.3014)
+    assert v7.mu0('muse-s2', m) == s.mu0('muse-s2', m), 'own-model cells are the same in both'
+    # the pooled term is still the mean of the cell means (3 own trees, 6 guest trees at the guest's own rate)
+    assert s.pooled(i)[0] == pytest.approx((3 * 0.5865 + 6 * 0.5 * 0.5865) / 9)
+    with pytest.raises(ValueError, match='off_prior'):
+        selector(off_prior='writer')
+
+
+def test_off_prior_default_is_bit_identical_and_a_mismatch_is_refused_on_resume():
+    assert play(selector(seed=3, off_prior='owner')) == play(V7Reference(adapters(), 4.0, 0.5, 0.9, 1.0, seed=3))
+    assert 'off_prior' not in selector().to_dict(), "'owner' keeps the v7 checkpoint form"
+    assert play(selector(seed=3, off_prior='model'))[0] != play(selector(seed=3))[0]
+    a = selector(seed=2, k_own=10.0, k_off=4.0, off_prior='model')
+    play(a, steps=40)
+    d = json.loads(json.dumps(a.to_dict()))
+    assert d['off_prior'] == 'model'
+    b = selector(seed=2, k_own=10.0, k_off=4.0, off_prior='model')
+    b.load(d)
+    assert b.rec == a.rec
+    with pytest.raises(ValueError, match=r"another \['off_prior'\]"):
+        selector(k_own=10.0, k_off=4.0).load(d)            # a v8 checkpoint into an 'owner' spec
+    old = json.loads(json.dumps(selector(k_own=10.0, k_off=4.0).to_dict()))
+    with pytest.raises(ValueError, match='off_prior'):
+        selector(k_own=10.0, k_off=4.0, off_prior='model').load(old)   # and the other way round
+
+
+def test_spec_off_prior(block):
+    spec, write = block
+    s = nw_spec(spec)
+    s['selection']['off_prior'] = 'model'
+    assert cli.main([write(s), '--validate-only', '--static']) == 0
+    runner, _ = cli.build(cli.load_spec(write(s)), dry_run=True)
+    assert runner.sel.off_prior == 'model'
+    runner.out_dir_lock.close()
+    assert cli.main([write(s), '--dry-run']) == 0
+    other = json.loads(json.dumps(s))
+    other['selection'].pop('off_prior')
+    with pytest.raises(cli.SpecError, match='resume'):
+        cli.build(cli.load_spec(write(other, 'other.json')), dry_run=True, resume=True)
+    bad = json.loads(json.dumps(s))
+    bad['selection']['off_prior'] = 'writer'
+    with pytest.raises(cli.SpecError, match='off_prior'):
+        cli.load_spec(write(bad, 'bad.json'))
+    table = json.loads(json.dumps(spec))
+    table['selection']['off_prior'] = 'model'
+    with pytest.raises(cli.SpecError, match='unknown keys'):
+        cli.load_spec(write(table, 'table.json'))

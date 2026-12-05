@@ -143,6 +143,8 @@ class TreeAdapterSelector:
     (tree t, adapter a) is a Beta posterior:
 
         mu0(t, a) = p0[owner(t)] * (1 if model(a) == owner(t) else rho)      # p0 = selection.home_prior
+        (off_prior 'model', MOMO v8: an adapter of ANOTHER model starts at rho * p0[model(a)], its own model's
+         home rate, as v6's table did; 'owner', the default, is the line above. Own-model cells are the same.)
         (adapters of one model start equal on every tree: no own-seed bias)
         sharing across trees, per adapter a, with the (faded) counts w, n of all its cells:
             W_a = sum_t w[t, a]      N_a = sum_t n[t, a]      mbar_a = mean_t mu0(t, a)
@@ -169,7 +171,8 @@ class TreeAdapterSelector:
 
     def __init__(self, adapters: list[Adapter], home_prior: dict[str, float], tree_owner: dict[str, str], *,
                  rho: float = 0.5, k: float = 4.0, gamma: float = 0.9, pool_share: float = 1.0,
-                 seed: int | None = None, k_own: float | None = None, k_off: float | None = None):
+                 seed: int | None = None, k_own: float | None = None, k_off: float | None = None,
+                 off_prior: str = 'owner'):
         self.adapters = list(adapters)
         self.by_name = {a.name: a for a in self.adapters}
         self.models = sorted({a.model for a in adapters})
@@ -192,6 +195,9 @@ class TreeAdapterSelector:
         self.rho, self.k, self.gamma, self.pool_share = float(rho), float(k), float(gamma), float(pool_share)
         self.k_own, self.k_off = float(k_own), float(k_off)   # (both = k unless given)
         self.split_k = self.k_own != self.k_off or self.k_own != self.k
+        if off_prior not in ('owner', 'model'):
+            raise ValueError("off_prior must be 'owner' or 'model'")
+        self.off_prior = off_prior
         self.rng = random.Random(seed)
         self.rec: dict[tuple[str, str], list[float]] = {}     # (tree, adapter name) -> faded [wins, trials]
         self.raw: dict[tuple[str, str], list[int]] = {}       # the same, unfaded (reporting only)
@@ -200,8 +206,8 @@ class TreeAdapterSelector:
     def mu0(self, tree: str, adapter: Adapter) -> float:
         """A tree this block does not know (no owner) counts as another model's tree for every adapter."""
         owner = self.tree_owner.get(tree)
-        if owner is None:
-            return self.rho * self.p[adapter.model]
+        if owner is None or (self.off_prior == 'model' and adapter.model != owner):
+            return self.rho * self.p[adapter.model]      # off_prior 'model': the guest model's OWN home rate (v6)
         return self.p[owner] * (1.0 if adapter.model == owner else self.rho)
 
     def strength(self, tree: str, adapter: Adapter) -> float:
@@ -263,6 +269,7 @@ class TreeAdapterSelector:
                     home_prior=self.p, rho=self.rho, gamma=self.gamma, pool_share=self.pool_share,
                     # one strength: the v7 form ('k'); k_own / k_off given and different from it: those two
                     **(dict(k_own=self.k_own, k_off=self.k_off) if self.split_k else dict(k=self.k)),
+                    **(dict(off_prior=self.off_prior) if self.off_prior != 'owner' else {}),   # ('owner': v7 form)
                     tree_owner=self.tree_owner, adapters=[[a.name, a.model, a.ref] for a in self.adapters])
 
     @staticmethod
@@ -279,6 +286,8 @@ class TreeAdapterSelector:
                 if d.get(key) != mine[key]]
         if self._strengths(d) != (self.k_own, self.k_off):
             diff.append('k (k_own / k_off)')
+        if d.get('off_prior', 'owner') != self.off_prior:
+            diff.append('off_prior')
         if diff:
             raise ValueError(f'checkpoint was written with another {diff}; the spec must match to resume')
         self.rec = {tuple(key.split('|', 1)): [float(x) for x in v] for key, v in d['cells'].items()}
