@@ -212,16 +212,15 @@ class _GenClock:
 
 
 async def _rollout_parent(spec: ModelSpec, env_type, sampling_client, parent: dict, n: int, step_idx: int):
-    out = await _rollout_parent_untimed(spec, env_type, clock := _GenClock(sampling_client), parent, n, step_idx,
-                                        t_dispatch := time.time())
+    clock, t_dispatch = _GenClock(sampling_client), time.time()
+    out = await _rollout_parent_untimed(spec, env_type, clock, parent, n, step_idx)
     # jobs.jsonl per-parent timestamps: group submitted / last child generated / last grade landed (the rollout
     # returns once every child is graded)
     out.timing = dict(t_dispatch=t_dispatch, t_gen_done=clock.last_done, t_graded=time.time())
     return out
 
 
-async def _rollout_parent_untimed(spec: ModelSpec, env_type, sampling_client, parent: dict, n: int, step_idx: int,
-                                  _t_dispatch: float | None = None):
+async def _rollout_parent_untimed(spec: ModelSpec, env_type, sampling_client, parent: dict, n: int, step_idx: int):
     from ttt_discover.tinker_utils.dataset_builder import DatasetConfig, SingleProblemDataset
     from ttt_discover.tinker_utils import renderers
     from ttt_discover.tinker_utils.misc_utils import get_tokenizer

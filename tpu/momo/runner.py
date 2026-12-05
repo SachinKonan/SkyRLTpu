@@ -96,6 +96,28 @@ MOMO-train; everything above is unchanged for the other selectors):
     Waiting jobs are NOT persisted: like jobs in flight they are refunded at the stop and drawn again on --resume
     (the only re-draw there is; phases A/B: same parents, phase C: selected again).
 
+MOMO v8, commit 'group' (RunConfig.commit, spec `commit`; default 'job' = everything above, unchanged). v7 selector,
+no tree_schedule:
+    a job is still the DISPATCH and BUDGET unit (parents_per_job slots x children, one jobs.jsonl row), but no longer
+    the commit unit. Every parent slot runs as its own expand (one group; id '<job ext>.p<slot>') and COMMITS the
+    moment its children are all graded (_commit_group): Pool.commit of that one result (top-k children, n / T / m /
+    tree_T, dedup: unchanged semantics), the selector's win / loss for its (tree, adapter), the parent's pending
+    mark released, its room on the adapter / model freed, completed_programs + children. Every later draw (the elite
+    slot and PUCT read the live pool) sees it, also draws of jobs that start while this job's slower groups still
+    run. A failed slot is retried in place, alone. groups.jsonl gets one row per committed group (job, slot, parent,
+    tree, model, adapter, win, child values, the states added, timestamps, t_committed), in commit order: the pool's
+    history can be replayed from it. The job's row is written when its last group has committed, with the job-commit
+    row's fields plus t_committed per parent (`commit`: 'group').
+    v7-train: a group reaches its adapter's training at its OWN commit (TPU: commit_job of the slot's id; Inkling:
+    the slot's id joins the pending batches), not at the job's. The current-version rule is unchanged and is
+    evaluated at that earlier moment, so fewer groups go stale waiting for a job's slowest group.
+    checkpoint: every checkpoint_every x parents_per_job committed groups (and at the stop): groups_done and the
+    jobs with some but not all groups committed (per slot: the committed group's record). --resume: committed groups
+    stay (pool, selector, budget); such a job comes back first and only its UNCOMMITTED slots are drawn again
+    (parents selected from the live pool, one Thompson draw each: exactly what v7 does on --resume for a job that
+    had not committed; nothing drawn before the stop is kept for them), under the job's id; jobs with no committed
+    group are refunded and drawn again as in v7. A checkpoint of one commit mode is refused by the other.
+
 MOMO v7-train (train_mode 'v7' with the tree_adapter_ts selector; everything above is unchanged without it):
     the training unit is the ADAPTER, not the model. A trainable model's expander is an AdapterSetExpander: one unit
     expander per adapter (TPU: backends.AdapterTrainExpander, all adapters of a model on ONE trainer; Inkling: one
@@ -248,6 +270,10 @@ class Job:
     drawn_at: float = field(default_factory=time.time)   # v7: parents + adapters fixed (dispatched_at: batches started)
     wait_seconds: float = 0.0            # v7: draw -> dispatch (waiting for room / a model's backoff)
     batch_ext: dict = field(default_factory=dict)   # v7-train: trainable adapter name -> its batch's id
+    # commit 'group' (MOMO v8): per parent slot, whether its group is committed and that group's record (what the
+    # job's row and the checkpoint need of it); None in commit 'job'
+    slot_done: list | None = None
+    slot_rec: list | None = None
 
 
 class _Hooks:
@@ -316,6 +342,10 @@ class RunConfig:
     tree_schedule: dict | None = None    # {warmup_steps, keep_value, keep_gain, phase_b_steps, parents_per_step}
     max_parents_per_adapter: int = 0     # parents in flight per adapter (0 = 2 x parents_per_job)
     adapter_caps: dict = field(default_factory=dict)   # adapter name -> its own cap (model-level ingress adapters)
+    # MOMO v8 (module docstring, "commit 'group'"): 'job' = a job commits when its last group is back (v6 / v7);
+    # 'group' = every parent group commits as soon as it is graded. v7 selector without a tree_schedule only.
+    commit: str = 'job'
+    groups_path: str | None = None       # commit 'group': groups.jsonl, one row per committed group
 
 
 def error_signature(exc: BaseException) -> str:
@@ -476,6 +506,16 @@ class MomoRunner:
         self.out_adapter = {a.name: 0 for a in selector.adapters}
         self.model_parents: dict[str, int] = {}  # committed parents per model / adapter (summary)
         self.adapter_parents: dict[str, int] = {}
+        # MOMO v8: per-group commit
+        if cfg.commit not in ('job', 'group'):
+            raise ValueError(f"commit must be 'job' or 'group', got {cfg.commit!r}")
+        self.group = cfg.commit == 'group'
+        if self.group and (not self.v7 or cfg.tree_schedule is not None):
+            raise ValueError("commit 'group' needs the tree_adapter_ts selector without a tree_schedule (merged pool "
+                             'from job 1)')
+        self.groups_done = 0                     # committed parent groups (checkpointed)
+        self.open_jobs: dict[str, Job] = {}      # jobs with some but not all groups committed (checkpointed)
+        self.refill: list[Job] = []              # --resume: such jobs, whose uncommitted slots are drawn again first
 
     def ext_id(self, job_id: str) -> str:
         base = f'{self.incarnation}:{job_id}'
@@ -647,10 +687,16 @@ class MomoRunner:
     def _fits_v7(self, job: Job) -> bool:
         """Every adapter of the job and every model has room for its parents now (a model in backoff has none)."""
         free, ppj = self._free_v7(), self.cfg.parents_per_job
-        need_a = collections.Counter(a.name for a in job.adapters)
-        need_m = collections.Counter(a.model for a in job.adapters)
+        todo = self._todo(job)
+        need_a = collections.Counter(job.adapters[i].name for i in todo)
+        need_m = collections.Counter(job.adapters[i].model for i in todo)
         return all(free[n] >= c for n, c in need_a.items()) and \
             all(self.slots.get(m, 1) * ppj - self.out_model[m] >= c for m, c in need_m.items())
+
+    @staticmethod
+    def _todo(job: Job) -> list[int]:
+        """The job's parent slots still to run: all of them, or (commit 'group') the ones not committed yet."""
+        return [i for i in range(len(job.parents)) if job.slot_done is None or not job.slot_done[i]]
 
     def _start_waiting_v7(self) -> None:
         """Start every waiting job that fits now, oldest first (a job that does not fit never blocks a later one)."""
@@ -664,6 +710,8 @@ class MomoRunner:
         once when its adapters have room, else it waits as drawn (module docstring)."""
         if self._capacity_v7() <= 0:           # nothing could start anyway: do not select parents early
             return False
+        if self.refill:                        # commit 'group', after --resume: finish the partial jobs first
+            return self._refill_v7()
         parents, phase, plan = self._next_parents_v7(k)
         if not parents:
             return False
@@ -675,6 +723,8 @@ class MomoRunner:
         self._seq += 1
         job = Job(f'j{self._seq:05d}', None, parents, [self.pool.writer.get(p['id'], '?') for p in parents], programs,
                   adapters=adapters, phase=phase, plan=plan)
+        if self.group:
+            job.slot_done, job.slot_rec = [False] * len(parents), [None] * len(parents)
         job.ext = self.ext_id(job.job_id)
         self.outstanding += 1
         self.inflight[job.job_id] = job
@@ -688,16 +738,44 @@ class MomoRunner:
                         len(self.waiting))
         return True
 
+    def _refill_v7(self) -> bool:
+        """commit 'group', --resume: the oldest job that stopped with some groups committed gets its uncommitted
+        slots drawn again (parents selected from the live pool, one Thompson draw each: what v7 does on --resume
+        for every job that had not committed) and is queued like a new job. Its committed groups are not touched."""
+        job = self.refill[0]
+        need = self._todo(job)
+        parents = self.pool.select(len(need))
+        if len(parents) < len(need):
+            return False                       # not enough selectable parents right now: wait, as for a new job
+        for i, p in zip(need, parents):
+            job.parents[i], job.writers[i] = p, self.pool.writer.get(p['id'], '?')
+            job.adapters[i] = self.sel.choose(self.pool.tree.get(p['id'], '?'))
+        self.refill.pop(0)
+        self.pool.reserve([p['id'] for p in parents])
+        self.max_pending_seen = max(self.max_pending_seen, max(self.pool.pending.values()))
+        self.charged += len(need) * self.cfg.children
+        job.programs = len(job.parents) * self.cfg.children
+        job.ext, job.drawn_at = self.ext_id(job.job_id), time.time()
+        self.outstanding += 1
+        self.inflight[job.job_id] = job
+        self.waiting.append(job)
+        logger.info('resume %s: %d of its %d groups are committed, %d drawn again', job.job_id,
+                    len(job.parents) - len(need), len(job.parents), len(need))
+        self._start_waiting_v7()
+        return True
+
     def _start_v7(self, job: Job) -> None:
-        for a in job.adapters:
-            self.out_adapter[a.name] += 1
-            self.out_model[a.model] += 1
+        todo = self._todo(job)
+        for i in todo:
+            self.out_adapter[job.adapters[i].name] += 1
+            self.out_model[job.adapters[i].model] += 1
         job.dispatched_at = time.time()
         job.wait_seconds = job.dispatched_at - job.drawn_at
         logger.info('dispatch %s phase %s%s after %.0f s: %s', job.job_id, job.phase,
                     f' tree {job.plan[0]}' if job.plan else '', job.wait_seconds,
-                    dict(collections.Counter(a.name for a in job.adapters)))
-        task = asyncio.create_task(self._job_v7(job), name=f'momo-{job.job_id}')
+                    dict(collections.Counter(job.adapters[i].name for i in todo)))
+        task = asyncio.create_task(self._job_group(job) if self.group else self._job_v7(job),
+                                   name=f'momo-{job.job_id}')
         self.job_tasks.add(task)
         task.add_done_callback(self.job_tasks.discard)
 
@@ -738,9 +816,11 @@ class MomoRunner:
             self.plan_inflight.discard(job.plan)
             self.changed.set()
 
-    async def _batch_v7(self, job: Job, adapter: Adapter, parents: list[dict]) -> list[ParentResult]:
+    async def _batch_v7(self, job: Job, adapter: Adapter, parents: list[dict], slot: int | None = None,
+                        ids: dict | None = None) -> list[ParentResult]:
         """One adapter's parents of a job: expand, retried in place after the model's backoff until it succeeds or
-        the run stops."""
+        the run stops. commit 'group': one parent slot (`slot`), with its own id '<job ext>.p<slot>' (the id of
+        the attempt that succeeded is left in ids[slot])."""
         model = adapter.model
         unit = self.unit_exp.get(adapter.name) if self.v7t else None
         attempt = 0
@@ -753,7 +833,8 @@ class MomoRunner:
             started = time.monotonic()
             # v7-train: a retried batch of a trainable adapter gets a new id (the failed attempt's groups may sit in
             # the Inkling shim's store under the old one)
-            bid = f'{job.ext}~r{attempt}' if unit is not None and attempt else job.ext
+            base = job.ext if slot is None else f'{job.ext}.p{slot}'
+            bid = f'{base}~r{attempt}' if unit is not None and attempt else base
             try:
                 token = JOB_ID.set(bid)
                 try:
@@ -771,9 +852,160 @@ class MomoRunner:
                 self.changed.set()
                 continue
             self.fail_streak[model], self.same_error[model] = 0, ('', 0)
-            if unit is not None:
+            if slot is not None:
+                ids[slot] = bid
+            elif unit is not None:
                 job.batch_ext[adapter.name] = bid
             return results
+
+    # ------------------------------------------------------------------ MOMO v8: commit 'group'
+    async def _job_group(self, job: Job):
+        """commit 'group': every parent slot of the job is its own expand (one group); each commits the moment it is
+        back (_commit_group). The job only writes its row when its last group has committed."""
+        todo = self._todo(job)
+        tasks = [asyncio.ensure_future(self._slot_group(job, i)) for i in todo]
+        try:
+            try:
+                await asyncio.gather(*tasks)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:       # a slot gave up because the run is stopping (fatal is set)
+                logger.warning('job %s not finished: %s', job.job_id, exc)
+                return
+            try:
+                self._finish_job_group(job)
+            except Exception as exc:
+                logger.exception('job %s: bookkeeping failed', job.job_id)
+                if not self.fatal:
+                    self.fatal = RuntimeError(f'job {job.job_id}: its row could not be written: {exc!r}')
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for i in todo:                 # (a committed group gave its room and its parent's mark back at once)
+                if not job.slot_done[i]:
+                    self.out_adapter[job.adapters[i].name] -= 1
+                    self.out_model[job.adapters[i].model] -= 1
+                    self.pool.release([job.parents[i]['id']])
+            if self.inflight.pop(job.job_id, None) is not None:
+                self.outstanding -= 1
+            self.changed.set()
+
+    async def _slot_group(self, job: Job, i: int) -> None:
+        ids: dict = {}
+        results = await self._batch_v7(job, job.adapters[i], [job.parents[i]], slot=i, ids=ids)
+        try:                               # (no await from here to the end of the commit)
+            self._commit_group(job, i, results[0], ids[i])
+        except Exception as exc:
+            # the group was graded, so this is a bookkeeping failure -> stop the run (nothing is refunded)
+            logger.exception('job %s group %d: bookkeeping failed', job.job_id, i)
+            if not self.fatal:
+                self.fatal = RuntimeError(f'job {job.job_id} group {i}: results could not be committed: {exc!r}')
+            raise
+
+    def _commit_group(self, job: Job, i: int, pr: ParentResult, bid: str) -> None:
+        """Commit ONE parent group (its children are all graded): pool (Pool.commit of this one result: top-k
+        children, n / T / m / tree_T, dedup), the selector's win / loss for (tree, adapter), the parent's pending
+        mark and the group's room. From here on every draw sees it."""
+        a, parent = job.adapters[i], job.parents[i]
+        pid = parent['id']
+        self.pool.check_results([pr], [pid])
+        known = set(self.pool._codes)
+        pv = parent.get('value')
+        tree = self.pool.tree.get(pid, '?')
+        added = self.pool.commit([pr], writer_model=a.model, job_id=job.job_id)
+        valid = [c.value for c in pr.children if c.value is not None]
+        new = [c.value for c in pr.children if c.value is not None and not (c.code and c.code in known)]
+        win = bool(new) and pv is not None and max(new) > float(pv) + self.cfg.eps
+        self.sel.record(tree, a, win)
+        self.model_parents[a.model] = self.model_parents.get(a.model, 0) + 1
+        self.adapter_parents[a.name] = self.adapter_parents.get(a.name, 0) + 1
+        self.completed_programs += self.cfg.children
+        self.groups_done += 1
+        version, touched = self._commit_train_group(a, pr, bid)
+        now = time.time()
+        timing = getattr(pr, 'timing', None) or {}
+        stamp = lambda key: round(float(timing[key]), 3) if isinstance(timing.get(key), (int, float)) else None
+        rec = dict(parent=pid, tree=tree, model=a.model, adapter=a.name, writer=job.writers[i], win=int(win),
+                   valid=len(valid), children=len(pr.children), added=len(added), version=version,
+                   batch=bid if a.name in self.train else None, grading=grading_record([pr]),
+                   **{key: stamp(key) for key in TIMING_KEYS}, t_committed=round(now, 3))
+        job.slot_rec[i], job.slot_done[i] = rec, True
+        self.open_jobs[job.job_id] = job
+        self.pool.release([pid])
+        self.out_adapter[a.name] -= 1
+        self.out_model[a.model] -= 1
+        if self.cfg.groups_path:
+            row = dict(group=self.groups_done, job=job.job_id, slot=i, **{k: v for k, v in rec.items() if k != 'grading'},
+                       parent_value=float(pv) if pv is not None else None,
+                       child_values=[c.value for c in pr.children],
+                       added_states=[[s['id'], s['value']] for s in added], best=self.pool._value(self.pool.best()),
+                       completed_programs=self.completed_programs, job_ext=job.ext, **rec['grading'])
+            with open(self.cfg.groups_path, 'a') as f:
+                f.write(json.dumps(row) + '\n')
+        every = self.cfg.checkpoint_every * self.cfg.parents_per_job
+        if self.cfg.checkpoint_path and self.groups_done % every == 0:
+            self.checkpoint()
+        for name in touched:
+            self._maybe_update(name)
+        self.changed.set()
+
+    def _commit_train_group(self, a: Adapter, pr: ParentResult, bid: str) -> tuple[int | None, list[str]]:
+        """v7-train, at a group's commit (_commit_train_v7 for one group): the adapter that generated it may train
+        on it now. Returns (the adapter version that generated it, None = frozen adapter; the units touched)."""
+        if a.name not in self.train:
+            return None, []
+        st, unit = self.train[a.name], self.unit_exp[a.name]
+        st['groups'] = st.get('groups', 0) + 1
+        v = unit.job_version(bid)
+        if unit.streams_groups:            # TPU: the unit held the graded group; it drops an older version's itself
+            unit.commit_job(bid)
+            return getattr(pr, 'v6_version', v), [a.name]
+        if v is not None and v == unit.version and (a.name not in self.updating or self.published.get(a.name)):
+            st['pending'].append(bid)
+            st['spread'][bid] = int(_has_spread(pr))
+        else:
+            st['stale'] = st.get('stale', 0) + 1
+        return v, [a.name]
+
+    def _finish_job_group(self, job: Job) -> None:
+        """commit 'group': the job's last group has committed. Its jobs.jsonl row (the job-commit row's fields, from
+        the groups' records) and the per-job counters; the pool and the selector already have every group."""
+        recs = job.slot_rec
+        self.open_jobs.pop(job.job_id, None)
+        self.jobs_done += 1
+        models = sorted({r['model'] for r in recs})
+        tag = '+'.join(models)
+        self.model_jobs[tag] = self.model_jobs.get(tag, 0) + 1
+        for m in models:
+            self._health(m, sum(r['valid'] for r in recs if r['model'] == m),
+                         sum(r['children'] for r in recs if r['model'] == m))
+        if not self.cfg.log_path:
+            return
+        now = time.time()
+        row = dict(job=job.job_id, adapter='+'.join(sorted({r['adapter'] for r in recs})), model=tag,
+                   parents=[r['parent'] for r in recs], writers=[r['writer'] for r in recs],
+                   wins=sum(r['win'] for r in recs), added=sum(r['added'] for r in recs),
+                   valid=sum(r['valid'] for r in recs), children=sum(r['children'] for r in recs),
+                   valid_per_parent=[r['valid'] for r in recs], children_per_parent=[r['children'] for r in recs],
+                   best=self.pool._value(self.pool.best()), seconds=round(now - job.dispatched_at, 1),
+                   completed_programs=self.completed_programs, wait_seconds=round(job.wait_seconds, 1),
+                   phase=job.phase, tree=None, tree_step=None, trees=[r['tree'] for r in recs],
+                   models=[r['model'] for r in recs], adapters=[r['adapter'] for r in recs],
+                   win_per_parent=[r['win'] for r in recs], commit='group')
+        if any(r['grading'] for r in recs):
+            g = [r['grading'] or {} for r in recs]
+            row.update(grading_per_parent=[(x.get('grading_per_parent') or [{}])[0] for x in g],
+                       best_child_farm=[(x.get('best_child_farm') or [None])[0] for x in g],
+                       best_child_host_class=[(x.get('best_child_host_class') or [None])[0] for x in g])
+        if any(r.get(key) is not None for r in recs for key in TIMING_KEYS):
+            row.update({key: [r.get(key) for r in recs] for key in TIMING_KEYS})
+        row.update(t_committed=[r['t_committed'] for r in recs], t_commit=round(now, 3))
+        if self.v7t:
+            row.update(versions=[r['version'] for r in recs], batch_ids=[r['batch'] for r in recs], job_ext=job.ext)
+        with open(self.cfg.log_path, 'a') as f:
+            f.write(json.dumps(row) + '\n')
 
     def _finish_v7(self, job: Job, results: list[ParentResult]):
         """Commit one v7 job (all its batches are back and passed Pool.check_results)."""
@@ -1296,6 +1528,10 @@ class MomoRunner:
                                      model_jobs=self.model_jobs,
                                      **(dict(sched=self.sched, model_parents=self.model_parents,
                                              adapter_parents=self.adapter_parents) if self.v7 else {}),
+                                     **(dict(commit='group', groups_done=self.groups_done,
+                                             open_jobs=[dict(job=j.job_id, phase=j.phase, slots=list(j.slot_rec))
+                                                        for j in self.open_jobs.values()])
+                                        if self.group else {}),
                                      **(dict(train=self.train, train_frozen=self.cfg.train_frozen,
                                              train_every_jobs=self.cfg.train_every_jobs, incarnation=self.incarnation,
                                              train_mode=self.cfg.train_mode)
@@ -1319,8 +1555,13 @@ class MomoRunner:
         # Job ids continue after every id dispatched before the checkpoint (jobs finish out of order, so jobs_done
         # can be below an id already committed to the pool).
         r._seq = max(r._seq, int(d.get('dispatched_seq', 0)))
+        if d.get('commit', 'job') != cfg.commit:
+            raise ValueError(f"checkpoint was written with commit {d.get('commit', 'job')!r}, this run has commit "
+                             f'{cfg.commit!r}; the spec must match to resume')
         if r.v7:
             r._restore_v7(d)
+        if r.group:
+            r._restore_groups(d)
         if d.get('train_mode') == 'v7' and not r.v7t:
             raise ValueError('checkpoint is from a MOMO v7-train run (per-adapter versions and updates): resume it '
                              "with its train block (train.mode 'v7')")
@@ -1342,6 +1583,27 @@ class MomoRunner:
             self.sched = saved
         self.model_parents = dict(d.get('model_parents') or {})
         self.adapter_parents = dict(d.get('adapter_parents') or {})
+
+    def _restore_groups(self, d: dict):
+        """commit 'group': the groups committed before the stop are in the pool, the selector and the budget
+        (completed_programs). A job that stopped with only some of its groups committed comes back with those; its
+        other slots are drawn again before any new job (_refill_v7), so every job still ends with its full set of
+        groups and one row, and no group is counted twice or lost."""
+        self.groups_done = int(d.get('groups_done', 0))
+        for o in d.get('open_jobs') or []:
+            recs = [dict(x) if x else None for x in o['slots']]
+            if not any(recs):
+                continue
+            job = Job(o['job'], None, [({'id': x['parent']} if x else None) for x in recs],
+                      [(x['writer'] if x else None) for x in recs], len(recs) * self.cfg.children,
+                      adapters=[(self.sel.by_name[x['adapter']] if x else None) for x in recs],
+                      phase=o.get('phase') or 'C')
+            job.slot_done, job.slot_rec = [x is not None for x in recs], recs
+            self.open_jobs[job.job_id] = job
+            if all(job.slot_done):         # stopped between its last group's commit and its row: write the row now
+                self._finish_job_group(job)
+            else:
+                self.refill.append(job)
 
     def _restore_train(self, d: dict):
         """Per trainable model: update index, adapter state (expander.restore_train_state) and the committed jobs
@@ -1452,8 +1714,9 @@ class MomoRunner:
                 t.cancel()
             await asyncio.gather(*list(self.job_tasks), return_exceptions=True)
             for job in list(self.inflight.values()):     # dispatched but never taken by a worker (still queued)
-                self.pool.release([p['id'] for p in job.parents])
-                self.charged -= job.programs
+                todo = self._todo(job)                   # (commit 'group': a resumed job's committed slots are kept)
+                self.pool.release([job.parents[i]['id'] for i in todo])
+                self.charged -= len(todo) * self.cfg.children if self.group else job.programs
                 self.outstanding -= 1
             self.inflight.clear()
             self.waiting.clear()               # (v7 waiting jobs were in inflight: released and refunded above)
@@ -1468,7 +1731,7 @@ class MomoRunner:
         return dict(best_value=self.pool._value(best), best_id=best['id'], best_writer=self.pool.writer.get(best['id']),
                     completed_programs=self.completed_programs, failed_jobs=self.failures,
                     jobs_done=self.jobs_done, max_pending_seen=self.max_pending_seen, records=self.sel.to_dict(),
-                    table=self.sel.table(),
+                    table=self.sel.table(), **(dict(commit='group', groups_done=self.groups_done) if self.group else {}),
                     model_jobs=dict(self.model_jobs),
                     **(dict(model_parents=dict(self.model_parents), adapter_parents=dict(self.adapter_parents),
                             tree_schedule=self.sched) if self.v7 else {}),

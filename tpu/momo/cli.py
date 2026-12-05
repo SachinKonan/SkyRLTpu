@@ -22,6 +22,9 @@ Block spec (JSON; unknown keys are rejected):
      "pool_share": 1.0},                       # weight of an adapter's evidence pooled over all trees (0 = none)
   "tree_schedule": {"warmup_steps": 3, "keep_value": 3, "keep_gain": 1,     # v7 only (optional; absent = merged
                     "phase_b_steps": 2, "parents_per_step": 16},            # pool from job 1): phases A / cut / B / C
+  "commit": "group",                           # v7 without tree_schedule only (MOMO v8; default "job"): every parent
+                                               # group commits as soon as it is graded (pool, selector, pending
+                                               # mark), not when its job's last group is back; runner docstring
   "max_parents_per_adapter": 16,               # v7 only: parents in flight per adapter (default 2 x parents_per_job);
                                                # a model holds at most slots x parents_per_job. v7 refuses
                                                # max_waiting_per_model and max_block_seconds, and trains only with
@@ -155,7 +158,7 @@ TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'selection',
             'max_waiting_per_model', 'max_block_seconds', 'health',
             'checkpoint_every', 'max_failures', 'job_timeout_seconds', 'failure_backoff_seconds',
             'max_identical_failures', 'grading_model', 'trees', 'models', 'adapters', 'train', 'tree_schedule',
-            'max_parents_per_adapter'}
+            'max_parents_per_adapter', 'commit'}
 REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters', 'selection', 'eps'}
 SELECTION_KEYS = {'rule', 'home_prior', 'rho', 'k_own', 'k_off'}
 SELECTION_KEYS_V7 = {'rule', 'home_prior', 'rho', 'k', 'k_own', 'k_off', 'gamma', 'pool_share'}
@@ -538,7 +541,12 @@ def adapter_caps(spec: dict) -> dict[str, int]:
 
 def _check_v7(spec: dict, v7: bool) -> None:
     """MOMO v7 keys: only with selection.rule tree_adapter_ts; that rule runs frozen adapters, capacity in parents."""
+    if spec.get('commit', 'job') not in ('job', 'group'):
+        raise SpecError("commit must be 'job' (a job commits when its last group is back) or 'group' (every parent "
+                        'group commits as soon as it is graded)')
     if not v7:
+        if spec.get('commit', 'job') != 'job':
+            raise SpecError("commit 'group' needs selection.rule 'tree_adapter_ts'")
         for k in ('tree_schedule', 'max_parents_per_adapter'):
             if k in spec:
                 raise SpecError(f"{k} needs selection.rule 'tree_adapter_ts'")
@@ -546,6 +554,8 @@ def _check_v7(spec: dict, v7: bool) -> None:
             if 'max_parents_per_adapter' in mc:
                 raise SpecError(f"models.{m}.max_parents_per_adapter needs selection.rule 'tree_adapter_ts'")
         return
+    if spec.get('commit', 'job') == 'group' and 'tree_schedule' in spec:
+        raise SpecError("commit 'group' runs the merged pool from job 1: remove tree_schedule")
     v7t = v7_train(spec)
     for k in ('max_waiting_per_model', 'max_block_seconds') + (() if v7t else ('train',)):
         if k in spec:
@@ -612,7 +622,7 @@ def check_writers(pool: Pool, spec: dict) -> None:
         raise SpecError(f'adapter models {sorted(stray)} match no writer tag in the trees ({sorted(tags)})')
 
 
-def _trim_log(log_path: Path, keep: int) -> int:
+def _trim_log(log_path: Path, keep: int, orphans: str = 'jobs.orphaned.jsonl') -> int:
     """Keep the first `keep` rows of jobs.jsonl (rows are written in completion order, one per job counted in
     jobs_done, before the checkpoint that counts it); move the rest to jobs.orphaned.jsonl. Returns rows moved."""
     if not log_path.exists():
@@ -620,7 +630,7 @@ def _trim_log(log_path: Path, keep: int) -> int:
     rows = log_path.read_text().splitlines(keepends=True)
     if len(rows) <= keep:
         return 0
-    with open(log_path.with_name('jobs.orphaned.jsonl'), 'a') as f:
+    with open(log_path.with_name(orphans), 'a') as f:
         f.writelines(rows[keep:])
     tmp = log_path.with_name(log_path.name + '.tmp')
     tmp.write_text(''.join(rows[:keep]))
@@ -938,6 +948,8 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                     tree_schedule=dict(spec['tree_schedule']) if 'tree_schedule' in spec else None,
                     max_parents_per_adapter=int(spec.get('max_parents_per_adapter', 0)),
                     adapter_caps=adapter_caps(spec) if v7 else {},
+                    commit=str(spec.get('commit', 'job')),
+                    groups_path=str(out / 'groups.jsonl') if spec.get('commit') == 'group' else None,
                     max_waiting_per_model=int(spec.get('max_waiting_per_model', 1)), max_failures=int(spec.get('max_failures', 50)),
                     checkpoint_every=int(spec.get('checkpoint_every', 4)), checkpoint_path=str(out / 'checkpoint.json'),
                     log_path=str(out / 'jobs.jsonl'), job_timeout=float(spec.get('job_timeout_seconds', 3 * 3600)) or None,
@@ -1092,6 +1104,11 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
         moved = _trim_log(Path(cfg.log_path), runner.jobs_done)
         if moved:
             logger.warning('--resume: %d jobs.jsonl rows after the checkpoint moved to jobs.orphaned.jsonl', moved)
+        if cfg.groups_path:
+            moved = _trim_log(Path(cfg.groups_path), runner.groups_done, orphans='groups.orphaned.jsonl')
+            if moved:
+                logger.warning('--resume: %d groups.jsonl rows after the checkpoint moved to groups.orphaned.jsonl',
+                               moved)
         if runner.train_on:
             moved = _trim_updates(Path(cfg.updates_path), [u for st in runner.train.values() for u in st['updates']])
             if moved:
@@ -1101,6 +1118,8 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
         if resume:
             logger.warning('--resume: no checkpoint at %s, starting fresh', cfg.checkpoint_path)
             _trim_log(Path(cfg.log_path), 0)
+            if cfg.groups_path:
+                _trim_log(Path(cfg.groups_path), 0, orphans='groups.orphaned.jsonl')
         elif Path(cfg.log_path).exists() or Path(cfg.checkpoint_path).exists():
             raise SpecError(f'{out} holds a previous run: use --resume or a fresh out_dir')
         if not dry_run:
@@ -1259,6 +1278,7 @@ def main(argv=None) -> int:
               + (', v7 per-parent Thompson over (tree, adapter)'
                  + (f", tree schedule: phase A {tree_schedule_jobs(spec)[0]} jobs, B {tree_schedule_jobs(spec)[1]}, "
                     f"C {b['jobs'] - sum(tree_schedule_jobs(spec))}" if 'tree_schedule' in spec else '')
+                 + (', commit per group' if spec.get('commit') == 'group' else '')
                  if spec['selection'].get('rule') == 'tree_adapter_ts' else ''))
         return 0
     runner, cfg = build(spec, dry_run=args.dry_run, resume=args.resume)
