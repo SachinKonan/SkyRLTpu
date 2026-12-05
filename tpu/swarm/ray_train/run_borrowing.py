@@ -9,19 +9,6 @@ import time
 from .borrowing import Borrower, BorrowingProtocolError, archive_digest
 
 
-SWAP_CANCEL_GRACE_SECONDS = 120.0
-
-
-def swap_drain_seconds() -> float:
-    """How long a leased farm's groups in flight may run on before a per-adapter hot swap cancels them
-    (SKYRL_ADAPTER_SWAP_DRAIN_SECONDS, default 900; 0 or less = wait without limit)."""
-    import os
-    try:
-        return float(os.environ.get('SKYRL_ADAPTER_SWAP_DRAIN_SECONDS', '900'))
-    except ValueError:
-        return 900.0
-
-
 class RunBorrower(Borrower):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -150,35 +137,12 @@ class RunBorrower(Borrower):
                     # Hot swap of a multi-adapter lease (an adapter it holds was replaced): no new group is sent
                     # here (preparing), and the groups in flight finish first. The farm waits for them too before
                     # it loads an adapter, but its 'updating' window refuses requests and the upload below has a
-                    # short timeout, so the wait is done here. It is BOUNDED (swap_drain_seconds): the groups still
-                    # running then are the model's OTHER adapters' (the ingress cancelled the replaced adapter's at
-                    # the replace), and a farm cannot load an adapter while any group runs, so they are cancelled
-                    # on this farm only and the ingress scheduler generates them again, whole, on a farm that
-                    # serves (one infra retry each; their client just waits longer). A farm that cannot be told
-                    # is given up (lease lost, leased again with the new set).
+                    # short timeout, so the wait is done here, unbounded (the groups' own protocol bounds them).
                     lease.ready = lease.attested = False
                     self._event('adapter_swap_draining', service=lease.url, active=lease.active)
-                    drained = lambda: lease.active == 0 or lease.lost.is_set() or self.phase != phase
-
-                    async def drain():
-                        async with self.changed:
-                            await self.changed.wait_for(drained)
-                    limit = swap_drain_seconds()
-                    try:
-                        await asyncio.wait_for(drain(), limit if limit > 0 else None)
-                    except (TimeoutError, asyncio.TimeoutError):
-                        reason = f'adapter swap: groups still running after {limit:.0f} s'
-                        self._event('adapter_swap_drain_timeout', service=lease.url, active=lease.active,
-                                    seconds=limit)
-                        cancelled = await self.cancel_remote_work(reason)
-                        self._event('adapter_swap_groups_cancelled', service=lease.url, cancelled=cancelled)
-                        if cancelled is None:
-                            raise BorrowingProtocolError('adapter swap drain timed out and the farm could not be '
-                                                         'told to cancel') from None
-                        try:
-                            await asyncio.wait_for(drain(), SWAP_CANCEL_GRACE_SECONDS)
-                        except (TimeoutError, asyncio.TimeoutError):
-                            raise BorrowingProtocolError('adapter swap: cancelled groups did not unwind') from None
+                    async with self.changed:
+                        await self.changed.wait_for(lambda: lease.active == 0 or lease.lost.is_set()
+                                                    or self.phase != phase)
                     if lease.lost.is_set() or self.phase != phase:
                         raise BorrowingProtocolError('reservation lost during the adapter swap')
                     if isinstance(self.phase_archive, dict) and self.phase_archive is not archive:
