@@ -426,7 +426,9 @@ class Trainer:
 
                     async def step(*a, _orig=orig_step, _cap=cap, **k):
                         try:
-                            return await _orig(*a, **k)
+                            res = await _orig(*a, **k)
+                            _cap.metrics = getattr(res, 'metrics', None) or {}   # grading record (5th element)
+                            return res
                         except Exception as e:  # noqa: BLE001
                             if getattr(e, 'drop_candidate', False):
                                 _cap.dropped = True     # do_group_rollout drops it from the group
@@ -461,12 +463,17 @@ class Trainer:
             children = []
             for cap in b.caps:                     # one per child, in sampling order; always n
                 st = cap.state
+                # 5th element (momo-v7): where the child was graded (farm / host class / CPU model), {} if unknown;
+                # MOMO reads elements 0-3 by index, so older clients are unaffected (same as inkling_sample faacf0e9).
+                m = getattr(cap, 'metrics', None) or {}
+                g = {kk: str(m['science/' + kk]) for kk in ('grading_farm', 'grading_host_class', 'grading_cpu_model')
+                     if m.get('science/' + kk) not in (None, '')}
                 if cap.dropped:
-                    children.append((None, None, None, '[dropped: grading infrastructure]'))
+                    children.append((None, None, None, '[dropped: grading infrastructure]', g))
                 elif st is not None:
-                    children.append((st.code, st.value, st.construction, st.observation))
+                    children.append((st.code, st.value, st.construction, st.observation, g))
                 else:                              # invalid / unparsable program (graded, no state)
-                    children.append((None, None, None, None))
+                    children.append((None, None, None, None, g))
             return group, children
 
         task = asyncio.ensure_future(asyncio.gather(*(one_parent(i, p) for i, p in enumerate(parent_states))))
