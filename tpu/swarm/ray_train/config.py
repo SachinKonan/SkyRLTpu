@@ -221,6 +221,9 @@ class Trainer:
 
 
 SERVING_RUNTIMES = {"v0.23": "serving", "v0.32": "serving-v032"}   # runtime -> environment under <root>/envs
+# Most adapters one lease may keep resident on a farm (inference.max_loras of a lease farm; default 1). The
+# 2026-11-22 v4 Qwen engine test covered 8 (parity within the batch floor, -2 % tok/s, -17 % KV).
+MAX_LEASE_LORAS = 8
 
 
 @dataclass(frozen=True)
@@ -1330,7 +1333,10 @@ class Config:
             raise ValueError("arena concurrency and token limit must be positive integers")
         if self.inference.serving_runtime not in SERVING_RUNTIMES:
             raise ValueError(f"serving_runtime must be one of {sorted(SERVING_RUNTIMES)}")
-        if self.inference.serving_runtime != "v0.23" and self.inference.max_loras != 1:
+        if (self.inference.serving_runtime != "v0.23" and self.inference.max_loras != 1
+                and not (self.inference.require_lease or self.inference.remote_only)):
+            # Several resident adapters on v0.32 only where one lease owns them all: a lease farm (multi-adapter
+            # lease, serving.py) or the remote-only ingress that leases such farms (MOMO model-level ingress).
             raise ValueError("serving_runtime v0.32 is validated with one LoRA slot")
         if type(self.inference.native_thinking_budget) is not bool:
             raise ValueError("native_thinking_budget must be a boolean")
@@ -1522,8 +1528,10 @@ class Config:
         if type(self.inference.require_lease) is not bool:
             raise ValueError("inference.require_lease must be a boolean")
         if self.inference.require_lease and (not self.inference_only or self.inference.routing != "ingress"
-                                           or self.inference.max_loras != 1 or self.arena_models):
-            raise ValueError("leases require a single-adapter inference-only farm through ingress")
+                                           or self.arena_models):
+            raise ValueError("leases require an inference-only farm through ingress")
+        if (self.inference.require_lease or self.inference.remote_only) and self.inference.max_loras > MAX_LEASE_LORAS:
+            raise ValueError(f"lease farms hold at most {MAX_LEASE_LORAS} adapters (inference.max_loras)")
         if type(self.inference.max_adapter_upload_bytes) is not int or self.inference.max_adapter_upload_bytes < 1:
             raise ValueError("max_adapter_upload_bytes must be a positive integer")
         if self.inference.max_sequences < 1 or self.inference.restart_limit < 0:
