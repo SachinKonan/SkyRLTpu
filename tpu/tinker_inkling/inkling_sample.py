@@ -292,10 +292,15 @@ async def inkling_sample(parent_states: list[dict], sampler_path: str, api_key: 
         ob, stop = await probe.initial_observation()
         k = _pick_key(sampler_path, api_key)      # per parent: spreads one call's 8 parents over the keys
         _inflight_add(k, n)
+        t0, ok = time.time(), False
         try:
             seqs = await (await completer_for(k)).sample_group(ob, stop, n)
+            ok = True
         finally:
             _inflight_add(k, -n)
+            # 12-05: per-group timing for slot sizing (p50/p90 per key under live load)
+            print(f'{time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())} sample timing key={k} n={n} '
+                  f's={time.time() - t0:.0f} ok={ok} load={sum(_global_inflight().values())}', file=sys.stderr, flush=True)
 
         async def grade(seq):
             cap = _Capture()
