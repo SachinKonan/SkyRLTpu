@@ -25,6 +25,15 @@ It does not wait for a first farm, and its ingress takes no admission lease
 (external_pool_admission_lease off): farms are leased only inside the sampling
 phases the driver opens (/skyrl/v1/borrowing/begin ... end), i.e. only while the
 driver has jobs for this adapter.
+
+``--driver ingress --adapter-tars A B C`` is the MODEL-level ingress (tpu.momo
+models.<m>.ingress 'model'): one ingress for all of a model's adapters. Its
+inference.max_loras becomes the number of tars, it commits every tar
+(``frozen-<sha16>`` each), leases only farms that advertise that many LoRA
+slots, publishes ALL the adapters on each farm it leases and serves a farm
+only once all of them are attested there. Requests name their adapter; the
+ingress balances them over its farms. The ready file lists the adapters
+(``adapters``: lora name, sha256, tar).
 """
 import argparse
 import json
@@ -160,6 +169,8 @@ def child_environment(config, root, args, gcs):
         # borrows farms with it; phases are adapter phases, not base-model ones.
         env['TTD_FROZEN_ADAPTER_TAR'] = str(args.adapter_tar)
         env.pop('SKYRL_BORROWING_BASE_MODEL', None)  # a profile value would force base-model phases
+    elif getattr(args, 'adapter_tars', None):
+        env.pop('SKYRL_BORROWING_BASE_MODEL', None)  # model-level ingress: adapter phases, the driver names each
     else:
         env['SKYRL_BORROWING_BASE_MODEL'] = '1'
     env.pop('TINKER_BASE_URL', None)
@@ -215,6 +226,11 @@ class Run:
             # The external driver opens a sampling phase only while it has jobs for this adapter: hold no farm
             # outside one (no admission lease), so an adapter MOMO is not using leaves its farms to others.
             raw['inference']['external_pool_admission_lease'] = False
+        tars = getattr(self.args, 'adapter_tars', None)
+        if tars:
+            # Model-level ingress: every tar stays committed here and resident on each leased farm.
+            raw['inference']['max_loras'] = max(len(tars), raw['inference'].get('max_loras', 1))
+            self.report('model_ingress', adapters=len(tars), max_loras=raw['inference']['max_loras'])
         if self.args.farm_target:
             # Ingress-only, like the group cap: farms this run may lease at once.
             raw['inference']['external_pool_target_leases'] = self.args.farm_target
@@ -517,13 +533,14 @@ class Run:
                 continue
             self.report('stray_child_killed', child_pid=pid)
 
-    def upload_adapter(self, deadline_seconds=1800.0):
+    def upload_adapter(self, deadline_seconds=1800.0, tar=None):
         """--driver ingress: commit the frozen adapter to this ingress as the frozen client does
         (ttt_discover.rl.ensemble._frozen_adapter_client): lora name frozen-<sha16>, transport errors and 5xx
         retry up to 30 min, any 4xx fails. Re-uploading the same adapter later (by the driver) is accepted."""
         import hashlib
+        tar = tar or self.args.adapter_tar
         h = hashlib.sha256()
-        with open(self.args.adapter_tar, 'rb') as f:   # no hashlib.file_digest: the controller env may be < 3.11
+        with open(tar, 'rb') as f:   # no hashlib.file_digest: the controller env may be < 3.11
             for block in iter(lambda: f.read(1 << 20), b''):
                 h.update(block)
         digest = h.hexdigest()
@@ -531,7 +548,7 @@ class Run:
         deadline, delay = time.monotonic() + deadline_seconds, 5.0
         while True:
             try:
-                with open(self.args.adapter_tar, 'rb') as stream:
+                with open(tar, 'rb') as stream:
                     response = httpx.post(self.url + '/skyrl/v1/upload_lora_adapter', params={'lora_name': name},
                                           headers={'X-Adapter-SHA256': digest, 'Content-Type': 'application/x-tar'},
                                           content=stream, timeout=1800.0)
@@ -551,14 +568,18 @@ class Run:
         receipt = response.json()
         if receipt.get('sha256') != digest or receipt.get('lora_name') != name:
             raise RuntimeError(f'ingress acknowledged {receipt!r}, expected {name} / {digest}')
-        self.report('adapter_committed', lora_name=name, sha256=digest, adapter_tar=str(self.args.adapter_tar))
+        self.report('adapter_committed', lora_name=name, sha256=digest, adapter_tar=str(tar))
         return name, digest
 
     def ingress_only(self):
         """--driver ingress: publish the ready ingress for an external driver and hold it until SIGTERM."""
         lora_name = digest = None
+        adapters = []
         if self.args.adapter_tar:
             lora_name, digest = self.upload_adapter()
+        for tar in getattr(self.args, 'adapter_tars', None) or []:
+            name, sha = self.upload_adapter(tar=tar)
+            adapters.append(dict(lora_name=name, sha256=sha, adapter_tar=str(tar)))
         env = child_environment(self.config, self.root, self.args, self.gcs)
         env_path = self.run / 'ingress-client-env.json'
         tmp = env_path.with_suffix('.tmp')
@@ -570,6 +591,8 @@ class Run:
                      port=self.config.ports.inference, lora_name=lora_name, sha256=digest,
                      adapter_tar=str(self.args.adapter_tar) if self.args.adapter_tar else None,
                      client_env=str(env_path), pid=os.getpid(), time=time.time())
+        if adapters:
+            ready['adapters'] = adapters
         tmp = self.ready_path.with_suffix('.tmp')
         tmp.write_text(json.dumps(ready, indent=1))
         os.replace(tmp, self.ready_path)
@@ -647,6 +670,9 @@ def main():
     parser.add_argument('--num-epochs', type=int, help='Total client steps (overrides the profile NUM_EPOCHS)')
     parser.add_argument('--adapter-tar', type=Path,
                         help='Frozen saved adapter (HF-PEFT tar from npz_to_peft.py) instead of the base model')
+    parser.add_argument('--adapter-tars', type=Path, nargs='+',
+                        help='--driver ingress only: the MODEL-level ingress. All these saved adapters stay '
+                             'committed and resident on every leased farm (farm inference.max_loras >= their number)')
     parser.add_argument('--yield-to-trainers', action='store_true',
                         help='Low priority: use only spare farms of this model and hand them back to any trainer '
                              'generating below its share (reads trainer state from the discovery registry)')
@@ -669,6 +695,10 @@ def main():
     parser.add_argument('--simpletes-spec', type=Path, help='SimpleTES spec JSON (--driver simpletes)')
     parser.add_argument('--simpletes-root', type=Path, help='Tree providing tpu/simpletes and third_party/simpletes')
     args = parser.parse_args()
+    if args.adapter_tars and (args.driver != 'ingress' or args.adapter_tar):
+        parser.error('--adapter-tars needs --driver ingress and excludes --adapter-tar')
+    if args.adapter_tars and len({p.resolve() for p in args.adapter_tars}) != len(args.adapter_tars):
+        parser.error('--adapter-tars lists a tar twice')
     if args.driver == 'simpletes' and not (args.simpletes_spec and args.simpletes_root):
         parser.error('--driver simpletes needs --simpletes-spec and --simpletes-root')
     sys.exit(Run(args).main())

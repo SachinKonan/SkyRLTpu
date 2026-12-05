@@ -57,6 +57,9 @@ class Lease:
     token: str = field(repr=False)
     adapter: str = ''
     digest: str | None = None
+    # Multi-adapter lease (model-level ingress, farm max_loras > 1): the client's adapter name -> (name on the
+    # farm, archive sha256) of every adapter published under this lease. Empty for a single-adapter lease.
+    adapters: dict = field(default_factory=dict)
     valid_until: float = 0
     ready: bool = False
     attested: bool = False
@@ -186,7 +189,12 @@ class Borrower:
         if body.get('expected_engines') != engines:
             raise BorrowingProtocolError('unexpected farm size')
         if lease.digest is not None:
-            if (body.get('adapter_sha256') != lease.digest
+            if lease.adapters:
+                # Every adapter of the lease, by the farm's own per-lease record (name -> archive sha256).
+                offered = body.get('adapters')
+                if not isinstance(offered, dict) or any(offered.get(name) != sha for name, sha in lease.adapters.values()):
+                    raise BorrowingProtocolError('adapter identity mismatch')
+            elif (body.get('adapter_sha256') != lease.digest
                     or body.get('adapter_name') != lease.adapter):
                 raise BorrowingProtocolError('adapter identity mismatch')
             if body.get('state') not in ('ready', 'degraded'):
@@ -237,6 +245,18 @@ class Borrower:
 
     def _contract_accepted(self, sha):
         return bool(self.required_contract) and sha == self.required_contract
+
+    def _lora_slots_needed(self):
+        """LoRA slots a farm must advertise to be leased: a remote-only ingress's own inference.max_loras (the
+        model-level ingress publishes that many adapters per farm); 1 for every other client."""
+        return self.settings.max_loras if self.settings.remote_only else 1
+
+    def _serves(self, lease, model):
+        """The name to request on the leased farm for the client's ``model``, or None when the lease's phase does
+        not serve it."""
+        if lease.adapters:
+            return lease.adapters[model][0] if model in lease.adapters else None
+        return lease.adapter if model == self.model else None
 
     def _contract_claim(self, sha):
         return self.required_contract
@@ -354,6 +374,14 @@ class Borrower:
                     offered = (descriptor.get('capabilities') or {}).get('compatibility_sha256')
                     if not offered or not self._contract_accepted(offered):
                         self._event('incompatible_runtime', service=url)
+                        continue
+                slots = self._lora_slots_needed()
+                if slots > 1:
+                    # A model-level ingress keeps all its adapters on every farm: lease only farms that advertise
+                    # that many LoRA slots (capabilities.max_loras; an old farm advertises 1 or nothing).
+                    advertised = (descriptor.get('capabilities') or {}).get('max_loras')
+                    if type(advertised) is not int or advertised < slots:
+                        self._event('insufficient_lora_slots', service=url, advertised=advertised, needed=slots)
                         continue
             except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
                 continue
@@ -504,7 +532,7 @@ class Borrower:
 
     async def generate(self, payload, local_active, local_engines, *, prefer_remote=False):
         lease = self.lease
-        if (not lease or not self._eligible(lease) or payload.get('model') != self.model
+        if (not lease or not self._eligible(lease) or self._serves(lease, payload.get('model')) is None
                 or type(payload.get('n', 1)) is not int or not 1 <= payload.get('n', 1) <= lease.max_n
                 or lease.active >= lease.max_requests
                 or (not prefer_remote and lease.active / lease.engines > local_active / max(1, local_engines))):
@@ -514,7 +542,7 @@ class Borrower:
         self.requests_in_flight[request_id] = lease
         request = watcher = None
         try:
-            body = dict(payload, model=lease.adapter)
+            body = dict(payload, model=self._serves(lease, payload.get('model')))
             request = asyncio.create_task(
                 self._polled_generation(lease, body, request_id, key=group_key(payload)) if lease.generation_poll
                 else self._direct_generation(lease, body))
@@ -600,7 +628,8 @@ class Borrower:
 
     def _generation_contract(self, lease, body):
         """What this group must be generated with; the farm refuses a mismatch."""
-        contract = dict(model=body.get('model'), adapter=lease.adapter if lease.digest else None,
+        contract = dict(model=body.get('model'),
+                        adapter=(body.get('model') if lease.adapters else lease.adapter) if lease.digest else None,
                         compatibility_sha256=getattr(self, 'offered_contract', None) or self.required_contract,
                         renderer_date=os.environ.get('TTD_RENDERER_DATE') or None)
         return {k: v for k, v in contract.items() if v is not None}
