@@ -354,3 +354,68 @@ def test_adapter_cap_equal_to_the_model_capacity_lets_one_adapter_take_it_all(tm
     # without the per-adapter value the spec-wide default (2 x parents_per_job) would throttle it
     r2, _, _ = group_run(tmp_path, 2, slots=slots, name='d')
     assert set(r2._free_v7().values()) == {2 * ppj}
+
+
+# ---------------------------------------------------------------- capacity may change across --resume
+
+def test_resume_with_other_slots_caps_and_max_outstanding(tmp_path):
+    """Inkling starts at 2 slots and may go to 4: slots, the per-adapter caps and max_outstanding come from the spec
+    at every start and are not in the checkpoint, so a resume with other values is accepted and accounts exactly."""
+    hook, slow = hold_first_call()
+    caps2 = {f'{m}-s{s}-a12': (2 if m == 'inkling' else 4) * 8 for m in MODELS for s in (1, 2, 3)}
+    r, log, cfg = group_run(tmp_path, 8, hook=hook, slots=4, max_out=3, adapter_caps=caps2)
+    r.slots['inkling'] = 2
+    T0 = r.pool.T
+
+    async def first():
+        task = asyncio.create_task(r.run())
+        await until(lambda: r.jobs_done >= 2 and 'j00001' in r.open_jobs)
+        assert max(r.out_model.values()) <= 4 * 8 and r.out_model['inkling'] <= 2 * 8
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(first())
+    ck = json.loads(Path(cfg.checkpoint_path).read_text())
+    assert not {'slots', 'max_outstanding', 'adapter_caps', 'max_parents_per_adapter'} & set(ck)
+    done1 = ck['groups_done']
+    # resume: inkling 2 -> 4 slots, every per-adapter cap = its model's capacity, more jobs outstanding
+    caps4 = {name: 6 * 8 if not name.startswith('inkling') else 4 * 8 for name in caps2}
+    r2, log2, cfg2 = group_run(tmp_path, 8, resume=True, slots=6, max_out=18, adapter_caps=caps4)
+    r2.slots['inkling'] = 4
+    assert r2.cfg.max_outstanding == 18 and r2._free_v7()['inkling-s1-a12'] == 32 and r2._free_v7()['gemma-s1-a12'] == 48
+    assert all(v == 0 for v in r2.out_model.values()) and not r2.pool.pending and r2.charged == done1 * CH
+    cli._trim_log(Path(cfg2.groups_path), r2.groups_done, orphans='groups.orphaned.jsonl')
+    cli._trim_log(Path(cfg2.log_path), r2.jobs_done)
+    peak = {}
+    real = r2._start_v7
+
+    def watch(job):
+        real(job)
+        for m, v in r2.out_model.items():
+            peak[m] = max(peak.get(m, 0), v)
+    r2._start_v7 = watch
+    out = asyncio.run(asyncio.wait_for(r2.run(), 30))
+    assert out['completed_programs'] == cfg2.budget_programs and out['groups_done'] == 64
+    groups = groups_of(cfg2)
+    assert len({(g['job'], g['slot']) for g in groups}) == 64 == len(groups) and len(rows_of(cfg2)) == 8
+    assert r2.pool.T - T0 == 64 * CH and all(v == 0 for v in r2.out_model.values()) and not r2.pool.pending
+    assert peak['inkling'] <= 4 * 8 and max(peak.values()) <= 6 * 8, 'the new caps are the ones enforced'
+
+
+def test_cli_resume_accepts_changed_capacity_fields(block, tmp_path):
+    spec, write = block
+    s = v7_spec(spec)
+    s.pop('tree_schedule')
+    s.update(commit='group', max_outstanding=6)
+    s['budget'] = {'jobs': 6, 'parents_per_job': 8, 'children': 4}
+    assert cli.main([write(s), '--dry-run']) == 0
+    out = Path(s['out_dir'])
+    n_rows = len(jsonl(out / 'jobs.jsonl'))
+    more = json.loads(json.dumps(s))
+    more['budget']['jobs'] = 6
+    for m in more['models']:
+        more['models'][m]['slots'] = 5                      # 2 -> 5 slots
+    more.update(max_outstanding=12, max_parents_per_adapter=40)
+    runner, cfg = cli.build(cli.load_spec(write(more, 'more.json')), dry_run=True, resume=True)
+    assert runner.slots == {m: 5 for m in more['models']} and cfg.max_outstanding == 12
+    assert cfg.max_parents_per_adapter == 40 and runner.jobs_done == n_rows == 6
+    runner.out_dir_lock.close()
