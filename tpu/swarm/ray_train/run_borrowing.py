@@ -18,6 +18,7 @@ class RunBorrower(Borrower):
         self.closed = False
         self.phase_archive = None
         self.phase_expected_n = 1
+        self.syncing = None          # make-before-break: the task loading a replaced adapter's new version
 
     def retry_preparation(self):
         """Retry discovery/loss during a phase without delaying local requests."""
@@ -115,16 +116,165 @@ class RunBorrower(Borrower):
                 self.preparing = asyncio.create_task(self._prepare(phase, model, archive))
             return self.snapshot()
 
-    def replace_phase_archive(self, archives, model):
-        """Model-level ingress hot swap: the open phase now publishes ``archives`` ({adapter name: tar}). A lease
-        held here swaps at once (the member is ineligible while ``preparing``); a publication already running picks
-        the new set up when it finishes (_prepare). Returns True when a swap was started here."""
+    def replace_phase_archive(self, archives, model, spare=False):
+        """Model-level ingress hot swap: the open phase now publishes ``archives`` ({adapter name: tar}).
+
+        spare (the ingress, and so the farm, has a LoRA slot beyond the adapters, and the farm advertised
+        capabilities.hot_swap): MAKE-BEFORE-BREAK. The lease keeps serving, nothing waits; _sync_adapters loads
+        what is missing next to what is there and unloads a replaced version once its groups are done. Returns True
+        when that was started here.
+        Otherwise the lease swaps in place (the member is ineligible while ``preparing``: _prepare lets its groups
+        finish, then replaces the adapter). A publication already running picks the new set up when it finishes, in
+        both cases."""
         self.phase_archive, self.model = archives, model
         lease = self.lease
         if (self.closed or not self.phase or self.preparing is not None or lease is None or lease.lost.is_set()):
             return False
+        if spare and lease.attested and self._make_before_break(lease, archives):
+            self._start_sync()
+            return True
         self.preparing = asyncio.create_task(self._prepare(self.phase, model, archives))
         return True
+
+    def _make_before_break(self, lease, archive):
+        """This lease swaps adapters without a drain: the farm loads / unloads one adapter while it serves the
+        others (capabilities.hot_swap) and the ingress keeps a LoRA slot beyond the phase's adapters."""
+        return bool(lease.hot_swap and isinstance(archive, dict) and self._lora_slots_needed() > len(archive))
+
+    def _start_sync(self):
+        if self.syncing is None and self.lease is not None and self.phase:
+            self.syncing = asyncio.create_task(self._sync_adapters(self.lease, self.phase))
+
+    def needs_sync(self):
+        """make-before-break: the attested lease lacks an adapter the phase names, or still holds a replaced one
+        (and no sync is running)."""
+        lease, archive = self.lease, self.phase_archive
+        if not (self.phase and lease and lease.attested and not lease.lost.is_set() and lease.adapters
+                and self.preparing is None and self.syncing is None and self._make_before_break(lease, archive)):
+            return False
+        return bool(lease.retiring or set(archive) != set(lease.adapters))
+
+    def _adapter_unwanted(self, name):
+        """Hook: no request naming the (replaced) adapter ``name`` still waits for a farm (FarmBorrower asks its
+        parent; a single borrower has no queue of its own)."""
+        return True
+
+    def _adapter_served(self, name):
+        """Hook: this lease now serves ``name`` (FarmBorrower tells its parent)."""
+
+    async def _upload_hot(self, lease, name, path):
+        """Load one adapter on the leased farm, marked X-Hot-Swap: the farm neither pauses admission nor waits for
+        its groups. Returns (name on the farm, sha256, receipt)."""
+        digest = await asyncio.to_thread(archive_digest, path)
+        farm_name = 'borrow-' + lease.lease_id + '-' + digest
+
+        async def chunks():
+            with open(path, 'rb') as stream:
+                while chunk := await asyncio.to_thread(stream.read, 1024**2):
+                    yield chunk
+
+        response = await self.http.post(
+            lease.url + '/skyrl/v1/upload_lora_adapter', params={'lora_name': farm_name}, content=chunks(),
+            headers={**lease.headers, 'X-Adapter-SHA256': digest, 'X-Hot-Swap': '1'},
+            timeout=self.settings.external_pool_prepare_timeout)
+        response.raise_for_status()
+        receipt = response.json()
+        if (receipt.get('sha256') != digest or receipt.get('lora_name') != farm_name
+                or receipt.get('hot_swap') is not True
+                or len(set(receipt.get('loaded', []))) != self._farm_engines(lease)):
+            raise BorrowingProtocolError('incomplete adapter upload acknowledgement')
+        return farm_name, digest, receipt
+
+    async def _unload_retiring(self, lease, name):
+        """Ask the farm to unload the replaced adapter ``name`` (already out of lease.adapters, so no group is
+        sent to it). True when it is gone; False when the farm still runs a request of it (it serves again and is
+        asked later). The farm's answer is idempotent, so an unanswered call is simply repeated."""
+        farm_name = lease.retiring[name][0]
+        response = await self.http.post(lease.url + '/skyrl/v1/unload_lora_adapter', params={'lora_name': farm_name},
+                                        headers=lease.headers, timeout=self.settings.external_pool_prepare_timeout)
+        if response.status_code == 409 and 'in flight' in response.text:
+            lease.adapters[name] = lease.retiring.pop(name)
+            return False
+        response.raise_for_status()
+        if response.json().get('unloaded') != farm_name:
+            raise BorrowingProtocolError('adapter unload not acknowledged')
+        del lease.retiring[name]
+        self._event('adapter_unloaded', service=lease.url, adapter=name, held=len(lease.adapters))
+        return True
+
+    async def _sync_adapters(self, lease, phase):
+        """MAKE-BEFORE-BREAK on one leased farm (farm LoRA slots = the phase's adapters + a spare). The lease stays
+        eligible throughout and nothing is drained, paused or cancelled:
+
+          1. a replaced adapter (held, no longer named by the phase) keeps serving its groups in flight; once none
+             runs on this lease and none waits for a farm, it leaves lease.adapters and the farm unloads it: its
+             slot is free again;
+          2. an adapter the phase names that the lease lacks is loaded into a free slot (X-Hot-Swap: the farm does
+             not pause) and is served here from the farm's acknowledgement on;
+          3. with no free slot (the spare still holds a replaced version whose groups run) a load WAITS for step 1:
+             a later replacement of any adapter queues behind the occupied spare.
+
+        Failed calls are retried; after three failures in a row the lease is given up (leased again with the
+        current set)."""
+        failures, waiting = 0, None
+        slots = self._lora_slots_needed()
+        try:
+            while self.lease is lease and not lease.lost.is_set() and self.phase == phase:
+                archive = self.phase_archive
+                if not isinstance(archive, dict):
+                    return
+                try:
+                    for name in sorted(n for n in lease.adapters if n not in archive):
+                        if not lease.active_by.get(name) and self._adapter_unwanted(name):
+                            lease.retiring[name] = lease.adapters.pop(name)
+                    busy = False
+                    for name in sorted(lease.retiring):
+                        busy = not await self._unload_retiring(lease, name) or busy
+                    stale = sorted(n for n in lease.adapters if n not in archive)
+                    missing = [n for n in archive if n not in lease.adapters]
+                    if not missing and not stale and not lease.retiring:
+                        return
+                    if missing and len(lease.adapters) + len(lease.retiring) < slots:
+                        name, started = missing[0], time.monotonic()
+                        farm_name, digest, receipt = await self._upload_hot(lease, name, archive[name])
+                        lease.adapters[name] = (farm_name, digest)
+                        failures, waiting = 0, None
+                        self._event('adapter_published', service=lease.url, adapter=name, sha256=digest,
+                                    published=len(lease.adapters), of=len(archive), hot_swap=True,
+                                    seconds=round(time.monotonic() - started, 1))
+                        self._adapter_served(name)
+                        continue
+                    failures = 0
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    failures += 1
+                    self._event('adapter_sync_failed', service=lease.url, reason=type(exc).__name__,
+                                failures=failures)
+                    if failures >= 3:
+                        raise
+                    await asyncio.sleep(2)
+                    continue
+                state = (tuple(missing), tuple(stale))
+                if missing and state != waiting:
+                    waiting = state
+                    self._event('adapter_swap_waiting_slot', service=lease.url, adapter=missing[0],
+                                busy={n: lease.active_by.get(n, 0) for n in stale})
+                # Woken by every request that ends on this lease; the poll covers requests waiting for a farm,
+                # the farm still unwinding a request (busy) and a phase / archive change.
+                async with self.changed:
+                    try:
+                        await asyncio.wait_for(self.changed.wait(), 2.0 if busy else 0.5)
+                    except (TimeoutError, asyncio.TimeoutError):
+                        pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if self.lease is lease:
+                self._lose(lease, 'adapter sync failed')
+            self._event('unavailable', reason=type(exc).__name__)
+        finally:
+            self.syncing = None
 
     async def _prepare(self, phase, model, archive):
         try:
@@ -152,6 +302,8 @@ class RunBorrower(Borrower):
                 current = self.phase_archive
                 if (isinstance(archive, dict) and isinstance(current, dict) and current is not archive
                         and self.phase == phase and not lease.lost.is_set()):
+                    if lease.attested and self._make_before_break(lease, current):
+                        return                              # it serves already: _sync_adapters loads the rest
                     archive = current                       # the phase's adapters changed during the publication
                     continue
                 return
@@ -234,11 +386,12 @@ class RunBorrower(Borrower):
         import hashlib
         digests = {name: await asyncio.to_thread(archive_digest, path) for name, path in archives.items()}
         wanted = {name: ('borrow-' + lease.lease_id + '-' + digest, digest) for name, digest in digests.items()}
-        if lease.adapters == wanted and lease.attested:
-            return True
         stale = sorted(name for name, held in lease.adapters.items() if wanted.get(name) != held)
         missing = [name for name in archives if lease.adapters.get(name) != wanted[name]]
-        if (lease.digest is not None and not lease.adapters) or len(stale) > len(missing):
+        slots = max(self._lora_slots_needed(), len(archives))
+        if not missing and lease.attested and len(lease.adapters) <= slots:
+            return True    # (a replaced version may still sit in the spare slot: _sync_adapters unloads it later)
+        if (lease.digest is not None and not lease.adapters) or len(lease.adapters) - len(stale) + len(missing) > slots:
             raise BorrowingProtocolError('adapter set changed under a multi-adapter lease')
         lease.ready = lease.attested = False
         lease.adapter = ''
@@ -283,6 +436,10 @@ class RunBorrower(Borrower):
         if pending and pending is not asyncio.current_task():
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
+        syncing = self.syncing
+        if syncing and syncing is not asyncio.current_task():
+            syncing.cancel()
+            await asyncio.gather(syncing, return_exceptions=True)
         async with self.lock:
             if phase is not None and phase != self.phase:
                 return False

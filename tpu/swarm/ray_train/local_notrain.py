@@ -34,6 +34,16 @@ slots, publishes ALL the adapters on each farm it leases and serves a farm
 only once all of them are attested there. Requests name their adapter; the
 ingress balances them over its farms. The ready file lists the adapters
 (``adapters``: lora name, sha256, tar).
+
+``--adapter-spare-slots 1`` (tpu.momo MOMO-train): inference.max_loras = tars + 1,
+so only farms with that many LoRA slots (farm profile inference.max_loras = the
+model's adapters + 1) are leased. A new version of one adapter (an upload with
+previous_lora_name) is then swapped MAKE-BEFORE-BREAK: every leased farm loads
+it into the spare slot while it keeps serving everything, serves new groups of
+it from the load on, and unloads the old version once its groups in flight are
+done; nothing is drained and no farm leaves the pool. A second replacement that
+finds the spare slot occupied waits for it. Without a spare slot the swap is in
+place: each farm lets ALL its groups finish first.
 """
 import argparse
 import json
@@ -229,8 +239,12 @@ class Run:
         tars = getattr(self.args, 'adapter_tars', None)
         if tars:
             # Model-level ingress: every tar stays committed here and resident on each leased farm.
-            raw['inference']['max_loras'] = max(len(tars), raw['inference'].get('max_loras', 1))
-            self.report('model_ingress', adapters=len(tars), max_loras=raw['inference']['max_loras'])
+            # --adapter-spare-slots N: N more slots than adapters, here and (so) on every farm it leases; with one
+            # spare a replaced adapter is swapped make-before-break (serving.Ingress.replace_adapter_hot).
+            spare = int(getattr(self.args, 'adapter_spare_slots', 0) or 0)
+            raw['inference']['max_loras'] = max(len(tars) + spare, raw['inference'].get('max_loras', 1))
+            self.report('model_ingress', adapters=len(tars), spare_slots=spare,
+                        max_loras=raw['inference']['max_loras'])
         if self.args.farm_target:
             # Ingress-only, like the group cap: farms this run may lease at once.
             raw['inference']['external_pool_target_leases'] = self.args.farm_target
@@ -673,6 +687,9 @@ def main():
     parser.add_argument('--adapter-tars', type=Path, nargs='+',
                         help='--driver ingress only: the MODEL-level ingress. All these saved adapters stay '
                              'committed and resident on every leased farm (farm inference.max_loras >= their number)')
+    parser.add_argument('--adapter-spare-slots', type=int, default=0,
+                        help='with --adapter-tars: LoRA slots beyond the tars (farms must advertise tars + this). 1 = '
+                             'a replaced adapter (tpu.momo MOMO-train) loads next to the old one, with no drain')
     parser.add_argument('--yield-to-trainers', action='store_true',
                         help='Low priority: use only spare farms of this model and hand them back to any trainer '
                              'generating below its share (reads trainer state from the discovery registry)')
@@ -697,6 +714,8 @@ def main():
     args = parser.parse_args()
     if args.adapter_tars and (args.driver != 'ingress' or args.adapter_tar):
         parser.error('--adapter-tars needs --driver ingress and excludes --adapter-tar')
+    if args.adapter_spare_slots and (not args.adapter_tars or args.adapter_spare_slots < 0):
+        parser.error('--adapter-spare-slots needs --adapter-tars and a positive number')
     if args.adapter_tars and len({p.resolve() for p in args.adapter_tars}) != len(args.adapter_tars):
         parser.error('--adapter-tars lists a tar twice')
     if args.driver == 'simpletes' and not (args.simpletes_spec and args.simpletes_root):

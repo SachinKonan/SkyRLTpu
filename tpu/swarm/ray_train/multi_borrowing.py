@@ -123,6 +123,14 @@ class FarmBorrower(RunBorrower):
         super()._event(event, **fields)
         if event == 'ready':
             self.parent._on_ready(self)
+            self.parent.served.set()
+
+    def _adapter_served(self, name):
+        self.parent.served.set()
+        self.parent.wake.set()
+
+    def _adapter_unwanted(self, name):
+        return self.parent.undispatched(name) == 0
 
 
 class MultiRunBorrower:
@@ -149,6 +157,7 @@ class MultiRunBorrower:
         self.ending = 0  # end() calls in progress (reopen_phase never races one)
         self.lock = asyncio.Lock()
         self.wake = asyncio.Event()
+        self.served = asyncio.Event()        # set when a member starts serving a (new) adapter
         self.reconcile_task = None
         self.run_deadline = 0
         self.run_watchdog = None
@@ -156,6 +165,9 @@ class MultiRunBorrower:
         # Set by the ingress: () -> groups queued or running remotely, and () -> groups completed.
         self.demand = None
         self.completed = None
+        # Set by the ingress: (adapter name) -> its generation requests on the ingress, queued or running
+        # (make-before-break: a replaced adapter stays loaded while one of them still waits for a farm).
+        self.pending_for = None
         self.phase_completed_at_begin = 0
         self.phases_begun = 0
         # Set by the ingress: GenerationJournal (restart reclaim, transition log) and
@@ -259,10 +271,21 @@ class MultiRunBorrower:
             lease = member.lease
             if not lease:
                 continue
+            archive = self.phase_archive if isinstance(self.phase_archive, dict) else None
+            current = lambda name: archive is None or name in archive
             leases.append(dict(url=member.url, ready=lease.ready, attested=lease.attested,
                                preparing=member.preparing is not None, lost=lease.lost.is_set(),
                                draining=lease.draining, active=lease.active,
-                               adapters=sorted(lease.adapters),
+                               # adapters: the CURRENT versions this farm serves. draining_adapters: replaced
+                               # versions still loaded there (make-before-break) -> their groups in flight on it.
+                               # loading_adapters: current versions it does not hold yet.
+                               adapters=sorted(n for n in lease.adapters if current(n)),
+                               draining_adapters={n: lease.active_by.get(n, 0)
+                                                  for n in sorted({*lease.adapters, *lease.retiring})
+                                                  if n in lease.retiring or not current(n)},
+                               loading_adapters=sorted(n for n in (archive or {}) if n not in lease.adapters)
+                               if lease.adapters else [],
+                               make_before_break=member._make_before_break(lease, archive),
                                valid_for=max(0, round(member._deadline(lease) - time.monotonic(), 1))))
         return dict(phase=self.phase, ready=bool(eligible), service=first.url if first else None,
                     adapter_sha256=first.digest if first else None,
@@ -440,6 +463,8 @@ class MultiRunBorrower:
             member.touch_run()
             if self.phase is not None and member.phase == self.phase and member.url not in self.yielding:
                 member.retry_preparation()
+                if member.needs_sync():        # make-before-break: load a new version / unload a replaced one
+                    member._start_sync()
         await self._yield_held()
         await self._release_surplus()
         order = list(self.order)
@@ -506,14 +531,18 @@ class MultiRunBorrower:
             self.wake.set()
             return self.snapshot()
 
-    def replace_adapter(self, previous, version, archive, *, model):
+    def replace_adapter(self, previous, version, archive, *, model, spare=False):
         """Model-level ingress, per-adapter hot swap (serving.Ingress.replace_adapter_hot): the committed adapter
         ``previous`` became ``version`` (archive path). The open phase keeps its id; from now on it publishes the
-        new set. Every member holding a lease in the phase swaps at once (RunBorrower.replace_phase_archive): it
-        leaves the scheduler's farm list, lets its groups in flight finish, uploads ``version`` over ``previous``
-        on its farm and rejoins when the farm attests the new set. A farm leased later gets the new set from the
-        start. Outside a phase nothing is done: the next begin publishes the committed set (a lease still held swaps
-        then). Returns the number of members that started swapping."""
+        new set. A farm leased later gets the new set from the start. Outside a phase nothing is done: the next
+        begin publishes the committed set. Returns the number of members that started loading / swapping.
+
+        spare (make-before-break): every member loads ``version`` next to what it serves and stays eligible
+        (RunBorrower._sync_adapters); ``previous`` stays loaded there for its groups in flight and is unloaded as
+        soon as they are done, which frees the spare slot. A request is routed to a farm that serves the adapter it
+        names (generate).
+        No spare (or a farm without capabilities.hot_swap): the member swaps in place (leaves the scheduler's farm list, lets its groups in
+        flight finish, uploads ``version`` over ``previous``, rejoins when the farm attests the new set)."""
         if self.phase is None or not isinstance(self.phase_archive, dict):
             return 0
         archives = {name: path for name, path in self.phase_archive.items() if name != previous}
@@ -522,10 +551,66 @@ class MultiRunBorrower:
         swapping = 0
         for member in self.members.values():
             if member.phase == self.phase:
-                swapping += bool(member.replace_phase_archive(archives, model))
+                swapping += bool(member.replace_phase_archive(archives, model, spare))
         self.wake.set()
-        self._event('adapter_replaced', phase=self.phase, previous=previous, adapter=version, swapping=swapping)
+        self._event('adapter_replaced', phase=self.phase, previous=previous, adapter=version, swapping=swapping,
+                    make_before_break=bool(spare))
         return swapping
+
+    def serving(self, name):
+        """Eligible members whose lease serves the client adapter ``name`` now."""
+        return [m for m in self.eligible_members()
+                if m.url not in self.yielding and m._serves(m.lease, name) is not None]
+
+    def undispatched(self, name):
+        """Requests naming ``name`` that the ingress holds and no farm runs yet (queued, or between two farms)."""
+        if self.pending_for is None:
+            return 0
+        running = sum(m.lease.active_by.get(name, 0) for m in self.members.values() if m.lease)
+        return max(0, self.pending_for(name) - running)
+
+    # How long a group whose adapter the scheduler's farm does not hold waits here for a farm that does (it keeps
+    # the scheduler slot it was given, and nothing queues behind it) before it goes back to the queue's head.
+    ROUTE_WAIT_SECONDS = 20.0
+
+    async def _route(self, member, named):
+        """Make-before-break: the farm the scheduler picked may not hold the adapter this group names (a new
+        version it is still loading, or a replaced one it never had or already unloaded). Return a farm that does
+        and has room; None after ROUTE_WAIT_SECONDS without one (the group is handed back uncharged). A replaced
+        adapter that no leased farm holds any more is refused (409), exactly as a retired one is on admission."""
+        deadline, phase = time.monotonic() + self.ROUTE_WAIT_SECONDS, self.phase
+        while True:
+            if member.lease and member._eligible(member.lease) and member._serves(member.lease, named) is not None:
+                return member
+            others = [m for m in self.serving(named) if m.lease.active < m.lease.max_requests]
+            if others:
+                return min(others, key=lambda m: m.lease.active / max(1, m.lease.max_requests))
+            held = any(m.lease and not m.lease.lost.is_set() and named in m.lease.adapters
+                       for m in self.members.values())
+            if not held and isinstance(self.phase_archive, dict) and named not in self.phase_archive:
+                raise RemoteRequestRejected(409, f'adapter {named} was replaced and is no longer loaded on any farm')
+            if time.monotonic() >= deadline or self.phase != phase or self.closed:
+                return None
+            self.served.clear()
+            try:
+                await asyncio.wait_for(self.served.wait(), 0.25)
+            except (TimeoutError, asyncio.TimeoutError):
+                pass
+
+    async def wait_served(self, name, timeout):
+        """True as soon as one eligible farm serves ``name``. False after ``timeout`` seconds, at the phase's end,
+        or when no farm is leased any more (nothing is loading it: a farm leased later gets it with its set)."""
+        deadline, phase = time.monotonic() + timeout, self.phase
+        while not self.serving(name):
+            if (time.monotonic() >= deadline or self.phase != phase or self.closed
+                    or not any(m.phase == phase for m in self.held())):
+                return False
+            self.served.clear()
+            try:
+                await asyncio.wait_for(self.served.wait(), min(2.0, max(0.05, deadline - time.monotonic())))
+            except (TimeoutError, asyncio.TimeoutError):
+                pass
+        return True
 
     async def cancel_remote_work(self, reason):
         """cancel_inflight_on_commit: every held farm cancels the work admitted under our lease. Returns
@@ -660,6 +745,12 @@ class MultiRunBorrower:
         member = self._choose(farm)
         if member is None:
             return None
+        named = payload.get('model')
+        if member.lease.adapters and member._serves(member.lease, named) is None:
+            member = await self._route(member, named)
+            if member is None:
+                from .hybrid_scheduler import REFUSED
+                return REFUSED
         try:
             result = await member.generate(payload, 0, 0, prefer_remote=True)
             if isinstance(result, dict) and self.journal is not None:

@@ -60,6 +60,14 @@ class Lease:
     # Multi-adapter lease (model-level ingress, farm max_loras > 1): the client's adapter name -> (name on the
     # farm, archive sha256) of every adapter published under this lease. Empty for a single-adapter lease.
     adapters: dict = field(default_factory=dict)
+    # Requests in flight under this lease per client adapter name (make-before-break: a replaced adapter is
+    # unloaded only once none of its groups runs here).
+    active_by: dict = field(default_factory=dict)
+    # Make-before-break: replaced adapters whose unload was sent to the farm and is not acknowledged yet (client
+    # name -> (name on the farm, sha256)); they still take a LoRA slot there. hot_swap: the farm advertised that it
+    # loads / unloads one adapter without pausing the others (capabilities.hot_swap).
+    retiring: dict = field(default_factory=dict)
+    hot_swap: bool = False
     valid_until: float = 0
     ready: bool = False
     attested: bool = False
@@ -413,6 +421,7 @@ class Borrower:
                     or not isinstance(token, str) or not token):
                 raise BorrowingProtocolError('malformed reservation acknowledgement')
             lease = Lease(url, lease_id, token, digest=digest)
+            lease.hot_swap = (descriptor.get('capabilities') or {}).get('hot_swap') is True
             lease.generation_poll = body.get('generation_protocol') == 1
             self.lease = lease
             self._identity(lease, body)
@@ -538,6 +547,8 @@ class Borrower:
                 or (not prefer_remote and lease.active / lease.engines > local_active / max(1, local_engines))):
             return None  # Caller uses its unchanged local path.
         lease.active += 1
+        named = payload.get('model')
+        lease.active_by[named] = lease.active_by.get(named, 0) + 1
         request_id = uuid.uuid4().hex
         self.requests_in_flight[request_id] = lease
         request = watcher = None
@@ -598,6 +609,9 @@ class Borrower:
                 self.requests_in_flight.pop(request_id, None)
                 self.commit_cancelled.discard(request_id)
                 lease.active -= 1
+                lease.active_by[named] = lease.active_by.get(named, 1) - 1
+                if lease.active_by[named] <= 0:
+                    lease.active_by.pop(named, None)
                 self._notify_soon()
 
     def _notify_soon(self):

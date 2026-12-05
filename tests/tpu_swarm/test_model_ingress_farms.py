@@ -31,6 +31,14 @@ class MultiLoraFarm(MultiFarm):
         self.max_loras = {}            # host -> advertised LoRA slots (default 3)
         self.uploads = []              # (host, farm adapter name)
         self.replaced = []             # (host, previous farm name, new farm name)
+        self.cancel_events, self.cancel_calls, self.no_cancel = {}, [], set()
+        self.running = {}              # host -> {farm adapter name: /v1/completions in flight}
+        self.hot_uploads = []          # (host, farm name, previous, requests in flight on the host at that moment)
+        self.unloads = []              # (host, farm name, requests in flight on the host at that moment)
+        self.released = set()
+        self.release_short = -1        # groups with max_tokens <= this finish although the gate is closed
+        self.no_hot_swap = set()       # hosts running a farm bundle without the make-before-break endpoints
+        self.hot_gate = {}             # host -> Event a hot load on that host waits for
         self.completions = []          # (host, farm adapter name)
         self.upload_gate = {}          # host -> Event the host's LAST (third) upload waits for
         self.generation_gate = None
@@ -53,7 +61,20 @@ class MultiLoraFarm(MultiFarm):
             raise httpx.ConnectError('offline', request=request)
         if path == '/status' and 'X-Lease-ID' not in request.headers:
             return httpx.Response(200, json={'instance': self.incarnation, 'capabilities': {
-                'compatibility_sha256': self.capabilities[host], 'max_loras': self.max_loras.get(host, 3)}})
+                'compatibility_sha256': self.capabilities[host], 'max_loras': self.max_loras.get(host, 3),
+                'hot_swap': host not in self.no_hot_swap}})
+        if path.endswith('/unload_lora_adapter'):          # serving.unload_adapter of a multi-adapter lease farm
+            lease = self.owners[host]
+            assert request.headers['X-Lease-ID'] == lease['lease_id']
+            name, held = request.url.params['lora_name'], lease.setdefault('adapters', {})
+            if self.running.get(host, {}).get(name):
+                return httpx.Response(409, text='adapter has requests in flight; retry when they are done')
+            self.unloads.append((host, name, sum(self.running.get(host, {}).values())))
+            held.pop(name, None)
+            if lease.get('adapter_name') == name:
+                current = sorted(held)[-1]
+                lease.update(adapter_name=current, adapter_sha256=held[current])
+            return httpx.Response(200, json={'unloaded': name, 'adapters': sorted(held)})
         if path.endswith('/upload_lora_adapter'):
             lease = self.owners[host]
             assert request.headers['X-Lease-ID'] == lease['lease_id']
@@ -62,6 +83,14 @@ class MultiLoraFarm(MultiFarm):
             assert sha == request.headers['X-Adapter-SHA256'] and name == f'borrow-{lease["lease_id"]}-{sha}'
             held = lease.setdefault('adapters', {})
             previous = request.url.params.get('previous_lora_name')
+            hot = request.headers.get('X-Hot-Swap') == '1'     # serving.load_adapter_hot: no drain, no pause
+            if hot:
+                assert host not in self.no_hot_swap, 'X-Hot-Swap is sent only to farms that advertise hot_swap'
+                self.hot_uploads.append((host, name, previous, sum(self.running.get(host, {}).values())))
+                if host in self.hot_gate:
+                    await self.hot_gate[host].wait()
+                if previous and self.running.get(host, {}).get(previous):
+                    return httpx.Response(409, text='previous adapter has requests in flight; retry when they are done')
             if previous:                # explicit replacement (serving.upload_adapter of a multi-adapter lease farm)
                 if previous not in held and name not in held:
                     return httpx.Response(409, text='previous adapter is not committed')
@@ -74,7 +103,8 @@ class MultiLoraFarm(MultiFarm):
             held[name] = sha
             lease.update(adapter_name=name, adapter_sha256=sha)
             self.uploads.append((host, name))
-            return httpx.Response(200, json={'sha256': sha, 'lora_name': name, 'loaded': ['0', '1', '2', '3']})
+            return httpx.Response(200, json={'sha256': sha, 'lora_name': name, 'loaded': ['0', '1', '2', '3'],
+                                             **({'hot_swap': True} if hot else {})})
         if path == '/skyrl/v1/generation/submit':
             lease = self.owners[host]
             assert request.headers['X-Lease-ID'] == lease['lease_id']
@@ -103,11 +133,23 @@ class MultiLoraFarm(MultiFarm):
             payload = json.loads(request.content)
             assert payload['model'] in lease['adapters'], 'the farm serves only adapters loaded under this lease'
             self.completions.append((host, payload['model']))
-            if self.generation_gate:
-                await self.generation_gate.wait()
+            running = self.running.setdefault(host, {})
+            running[payload['model']] = running.get(payload['model'], 0) + 1
+            try:
+                return await self._complete(host, payload)
+            finally:
+                running[payload['model']] -= 1
+        return await super().__call__(request)
+
+    async def _complete(self, host, payload):
+        if True:
+            # (released: archive sha256s whose groups finish although the gate is closed)
+            while (self.generation_gate and not self.generation_gate.is_set()
+                   and payload['model'].rsplit('-', 1)[-1] not in self.released
+                   and payload.get('max_tokens', 0) > self.release_short):
+                await asyncio.sleep(.02)
             return httpx.Response(200, json={'choices': [{'index': i, 'text': payload['model'], 'token_ids': [3]}
                                                          for i in range(payload.get('n', 1))]})
-        return await super().__call__(request)
 
 
 @asynccontextmanager
@@ -133,6 +175,7 @@ async def model_ingress(tmp_path, monkeypatch, urls=('http://farm1', 'http://far
     gateway.scheduler.farms = gateway.borrower.eligible_pools
     scheduler = gateway.scheduler
     gateway.borrower.demand = lambda: len(scheduler.waiters) + scheduler.snapshot()['remote_active']
+    gateway.borrower.pending_for = gateway.requests_naming
     gateway.borrower.completed = lambda: sum(v for k, v in scheduler.completed.items() if k != 'local')
     monkeypatch.setattr(serving.serve, 'get_replica_context', lambda: SimpleNamespace(servable_object=gateway))
     app = inspect.getclosurevars(serving.Ingress.func_or_class.__init__).nonlocals['frozen_app_or_func']
@@ -350,7 +393,7 @@ def test_hot_swap_replaces_one_adapter_and_leaves_the_phase_and_the_other_adapte
             swapped = await replace(http, names['s1'])
             assert swapped.status_code == 200, swapped.text
             assert swapped.json() == dict(lora_name=NEW_NAME, loaded=[], sha256=NEW_SHA, hot_swap=True,
-                                          previous_lora_name=names['s1'])
+                                          previous_lora_name=names['s1'], make_before_break=False)
             status = (await http.get('/status')).json()
             assert status['borrowing']['phase'] == 'phase1' and not status['updating'], 'the phase stays open'
             assert status['committed_adapters'] == sorted([NEW_NAME, names['s3'], names['s4']])
@@ -478,4 +521,304 @@ def test_single_adapter_ingress_does_not_hot_swap(tmp_path, monkeypatch):
             assert r.status_code == 200 and 'hot_swap' not in r.json()
             status = (await http.get('/status')).json()
             assert status['borrowing']['phase'] is None and status['committed_adapters'] == [NEW_NAME]
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------- make-before-break (a spare LoRA slot)
+
+def spare_ingress(tmp_path, monkeypatch, **kw):
+    """A model ingress started with --adapter-spare-slots 1 (max_loras 4 for 3 adapters) on farms with 4 slots."""
+    return model_ingress(tmp_path, monkeypatch, max_loras=4, **kw)
+
+
+def farm_names(farm, host):
+    """{archive sha256 -> farm adapter name} of what ``host`` holds under its lease."""
+    return {sha: name for name, sha in farm.owners[host]['adapters'].items()}
+
+
+def test_make_before_break_loads_the_new_version_with_no_drain_and_no_pause(tmp_path, monkeypatch):
+    async def run():
+        async with spare_ingress(tmp_path, monkeypatch) as (http, gateway, farm, events, cfg):
+            farm.max_loras.update(farm1=4, farm2=4)
+            names = await commit_all(http)
+            status = (await http.get('/status')).json()
+            assert status['adapter_hot_swap'] is True and status['adapter_spare_slots'] == 1
+            await begin(http, gateway, cfg)
+            payload = lambda model, i=0: dict(model=model, prompt=[1, 2, i], n=2, max_tokens=4)
+            farm.generation_gate = asyncio.Event()
+            try:
+                # in flight when the new version arrives: three groups per farm, two of them (one per farm at most)
+                # on s1, the adapter that is replaced
+                keys = ['s3', 's4', 's1', 's3', 's4', 's1']
+                held = [asyncio.create_task(http.post('/v1/completions', json=payload(names[k], 10 + i)))
+                        for i, k in enumerate(keys)]
+                await until(lambda: len(farm.completions) == 6)
+                assert len(gateway.borrower.held()) == 2 and len(farm.uploads) == 6
+                acquires = dict(farm.acquires)
+                old_s1 = {h: farm_names(farm, h)[SHA['s1']] for h in ('farm1', 'farm2')}
+                busy_s1 = {h for h, model in farm.completions if model == old_s1.get(h)}
+
+                swapped = await asyncio.wait_for(replace(http, names['s1']), 10)
+                receipt = swapped.json()
+                assert swapped.status_code == 200 and receipt['make_before_break'] is True
+                # the replace answered once a farm served the new version: with NO request drained, cancelled or
+                # paused (every group in flight still runs, the OLD s1 ones too)
+                assert receipt['first_farm_serves'] is True and receipt['first_farm_seconds'] < 5
+                assert not any(t.done() for t in held), 'no request was cancelled, the old version\'s included'
+                assert len(gateway.borrower.eligible_pools()) == 2, 'no farm left the scheduler'
+                assert farm.cancel_calls == [] and farm.replaced == []
+                # the new version was loaded next to the old one on a farm WITH groups in flight (hot upload)
+                await until(lambda: len(farm.uploads) == 8)
+                assert all(prev is None and busy >= 1 for _, _, prev, busy in farm.hot_uploads), 'loaded under load'
+                assert {h for h, _, _, _ in farm.hot_uploads} == {'farm1', 'farm2'}
+                # a farm keeps the OLD version loaded while a group of it runs there (four adapters: the spare slot)
+                for host in busy_s1:
+                    assert set(farm.owners[host]['adapters'].values()) == {SHA['s1'], SHA['s3'], SHA['s4'], NEW_SHA}
+                assert busy_s1 and not any(h in busy_s1 for h, _, _ in farm.unloads)
+                st = (await http.get('/status')).json()
+                assert st['borrowing']['phase'] == 'phase1' and not st['updating']
+                assert st['committed_adapters'] == sorted([NEW_NAME, names['s3'], names['s4']])
+                # /status: per farm the current names, and the old name still draining there with its groups
+                assert st['adapter_draining'] == {names['s1']: 2}
+                for lease in st['leases']:
+                    host = lease['url'].rsplit('/', 1)[1]
+                    assert lease['adapters'] == sorted([NEW_NAME, names['s3'], names['s4']])
+                    assert lease['loading_adapters'] == [] and lease['make_before_break'] is True
+                    assert lease['draining_adapters'] == ({names['s1']: 1} if host in busy_s1 else {})
+                # new groups are admitted at once while the old ones still run: a sibling's and the new version's
+                peer = asyncio.create_task(http.post('/v1/completions', json=payload(names['s4'], 30)))
+                fresh = asyncio.create_task(http.post('/v1/completions', json=payload(NEW_NAME, 31)))
+                await until(lambda: len(farm.completions) == 8, 10)
+                assert farm.completions[6:] and {m.rsplit('-', 1)[1] for _, m in farm.completions[6:]} == \
+                    {SHA['s4'], NEW_SHA}
+                # a NEW request naming the old version is refused (its client moved on); the ones in flight go on
+                assert (await http.post('/v1/completions', json=payload(names['s1'], 32))).status_code == 409
+                assert not any(t.done() for t in held)
+                # the old version's groups finish (the siblings' still run): every farm unloads it, under load,
+                # and the spare slot is free again
+                farm.released.add(SHA['s1'])
+                old = await asyncio.wait_for(asyncio.gather(held[2], held[5]), 10)
+                assert all(r.status_code == 200 and r.json()['choices'][0]['text'].endswith(SHA['s1']) for r in old), \
+                    'old-version groups finished on the OLD version'
+                await until(lambda: {(h, n) for h, n, _ in farm.unloads} == set(old_s1.items()), 10)
+                assert all(busy >= 1 for _, _, busy in farm.unloads), 'unloaded while the siblings run'
+                for owner in farm.owners.values():
+                    assert set(owner['adapters'].values()) == {SHA['s3'], SHA['s4'], NEW_SHA}
+                await until(lambda: all(m.syncing is None for m in gateway.borrower.members.values()))
+                st = (await http.get('/status')).json()
+                assert st['adapter_draining'] == {} and all(l['draining_adapters'] == {} for l in st['leases'])
+                assert len(gateway.borrower.eligible_pools()) == 2 and not any(t.done() for t in held[:2] + held[3:5])
+                # after the unload the old name is refused exactly as before (409)
+                assert (await http.post('/v1/completions', json=payload(names['s1'], 33))).status_code == 409
+            finally:
+                farm.generation_gate.set()
+            done = await asyncio.wait_for(asyncio.gather(*held, peer, fresh), 15)
+            assert [r.status_code for r in done] == [200] * 8
+            for key, r in zip(keys, done[:6]):
+                assert r.json()['choices'][0]['text'].endswith(SHA[key])
+            assert done[7].json()['choices'][0]['text'].endswith(NEW_SHA)
+            assert farm.acquires == acquires and len(farm.uploads) == 8, 'same leases, one upload per farm'
+            first = [f for e, f in events if e == 'borrow_adapter_replaced'][0]
+            assert first['make_before_break'] is True and first['swapping'] == 2
+            assert farm.replaced == [] and farm.cancel_calls == []
+            assert not any(e in ('borrow_adapter_swap_draining', 'borrow_unavailable', 'borrow_heartbeat_failed')
+                           for e, _ in events)
+    asyncio.run(run())
+
+
+def test_second_replace_waits_for_the_spare_slot_without_draining(tmp_path, monkeypatch):
+    """The spare slot holds the old s1 and a group of it still runs when s3 is replaced too (a group of the old s3
+    runs as well): the new s3 waits for a slot. Nothing is drained, cancelled or paused meanwhile; when a replaced
+    version's last group is done it is unloaded, and the new s3 loads into the freed slot."""
+    async def run():
+        async with spare_ingress(tmp_path, monkeypatch, urls=('http://farm1',),
+                                 external_pool_target_leases=1) as (http, gateway, farm, events, cfg):
+            farm.max_loras.update(farm1=4)
+            names = await commit_all(http)
+            await begin(http, gateway, cfg)
+            payload = lambda model, i=0: dict(model=model, prompt=[1, 2, i], n=2, max_tokens=4)
+            farm.generation_gate = asyncio.Event()
+            newer = b'trained s3 version 1 ' * 60
+            newer_sha = hashlib.sha256(newer).hexdigest()
+            newer_name = f'frozen-{newer_sha[:16]}'
+            try:
+                held = [asyncio.create_task(http.post('/v1/completions', json=payload(names[k], 10 + i)))
+                        for i, k in enumerate(['s1', 's3'])]
+                await until(lambda: len(farm.completions) == 2)
+                first = await replace(http, names['s1'])
+                assert first.status_code == 200 and first.json()['first_farm_serves'] is True
+                assert len(farm.hot_uploads) == 1                         # the new s1, into the spare slot
+                # the second replace is committed at once and QUEUES: its answer waits for a farm to serve it
+                second = asyncio.create_task(replace(http, names['s3'], body=newer, name=newer_name))
+                await until(lambda: any(e == 'borrow_adapter_swap_waiting_slot' for e, _ in events), 10)
+                waiting = [f for e, f in events if e == 'borrow_adapter_swap_waiting_slot'][0]
+                assert waiting['busy'] == {names['s1']: 1, names['s3']: 1}, 'both replaced versions still run a group'
+                st = (await http.get('/status')).json()
+                assert st['committed_adapters'] == sorted([NEW_NAME, newer_name, names['s4']])
+                assert st['leases'][0]['loading_adapters'] == [newer_name]
+                assert st['leases'][0]['draining_adapters'] == {names['s1']: 1, names['s3']: 1}
+                assert st['leases'][0]['adapters'] == sorted([NEW_NAME, names['s4']])
+                assert farm.replaced == [] and farm.cancel_calls == [] and farm.unloads == []
+                assert not any(t.done() for t in held) and not second.done()
+                assert len(gateway.borrower.eligible_pools()) == 1, 'the farm keeps serving'
+                # groups of the other adapters are admitted meanwhile; the new s3's wait for the slot, not failed
+                peer = asyncio.create_task(http.post('/v1/completions', json=payload(names['s4'], 30)))
+                again = asyncio.create_task(http.post('/v1/completions', json=payload(NEW_NAME, 31)))
+                fresh = asyncio.create_task(http.post('/v1/completions', json=payload(newer_name, 32)))
+                await until(lambda: len(farm.completions) == 4, 10)
+                await asyncio.sleep(.5)
+                assert not fresh.done() and len(farm.completions) == 4 and len(farm.hot_uploads) == 1
+                # the old s1's group ends (the old s3's and the siblings' still run): old s1 is unloaded, the new
+                # s3 loads into the freed slot and is served; the old s3 goes when its own group is done
+                farm.released.add(SHA['s1'])
+                assert (await asyncio.wait_for(held[0], 10)).json()['choices'][0]['text'].endswith(SHA['s1'])
+                await until(lambda: len(farm.hot_uploads) == 2, 10)
+                assert [n.rsplit('-', 1)[1] for _, n, _ in farm.unloads] == [SHA['s1']], 'unload first, then load'
+                assert farm.hot_uploads[1][1].endswith(newer_sha) and farm.hot_uploads[1][3] >= 2, 'under load'
+                assert (await asyncio.wait_for(second, 10)).json()['first_farm_serves'] is True
+                farm.released.add(newer_sha)
+                assert (await asyncio.wait_for(fresh, 10)).json()['choices'][0]['text'].endswith(newer_sha)
+                assert not held[1].done() and not peer.done()
+                farm.released.add(SHA['s3'])
+                assert (await asyncio.wait_for(held[1], 10)).json()['choices'][0]['text'].endswith(SHA['s3'])
+                await until(lambda: len(farm.unloads) == 2, 10)
+                assert set(farm.owners['farm1']['adapters'].values()) == {NEW_SHA, newer_sha, SHA['s4']}
+            finally:
+                farm.generation_gate.set()
+            done = await asyncio.wait_for(asyncio.gather(*held, peer, again, fresh, second), 30)
+            assert [x.status_code for x in done] == [200] * 6
+            assert {n.rsplit('-', 1)[1] for _, n, _ in farm.unloads} == {SHA['s1'], SHA['s3']}
+            assert len(farm.hot_uploads) == 2 and farm.replaced == [] and farm.cancel_calls == []
+            assert farm.acquires == {'farm1': 1}
+            assert not any(e in ('borrow_adapter_swap_draining', 'borrow_unavailable') for e, _ in events)
+    asyncio.run(run())
+
+
+def test_farm_leased_after_a_make_before_break_replace_gets_the_current_set(tmp_path, monkeypatch):
+    async def run():
+        async with spare_ingress(tmp_path, monkeypatch) as (http, gateway, farm, events, cfg):
+            farm.max_loras.update(farm1=4, farm2=4)
+            names = await commit_all(http)
+            await begin(http, gateway, cfg)
+            payload = lambda model, i=0: dict(model=model, prompt=[1, 2, i], n=2, max_tokens=4)
+            farm.generation_gate = asyncio.Event()
+            try:
+                one = asyncio.create_task(http.post('/v1/completions', json=payload(names['s3'])))
+                await until(lambda: len(farm.completions) == 1)
+                first = gateway.borrower.held()[0].url.rsplit('/', 1)[1]
+                assert (await replace(http, names['s1'])).status_code == 200
+                tasks = [asyncio.create_task(http.post('/v1/completions', json=payload(m, i)))
+                         for i, m in enumerate([NEW_NAME, names['s3'], names['s4'], NEW_NAME, names['s3']], 1)]
+                await until(lambda: len(gateway.borrower.eligible_pools()) == 2, 15)
+                second = next(h for h in farm.owners if h != first)
+                assert {n.rsplit('-', 1)[1] for h, n in farm.uploads if h == second} == {NEW_SHA, SHA['s3'], SHA['s4']}
+                assert set(farm.owners[second]['adapters'].values()) == {NEW_SHA, SHA['s3'], SHA['s4']}
+                assert not any(h == second for h, _, _, _ in farm.hot_uploads), 'a fresh lease publishes the set'
+            finally:
+                farm.generation_gate.set()
+            results = await asyncio.wait_for(asyncio.gather(one, *tasks), 15)
+            assert all(r.status_code == 200 for r in results) and farm.replaced == []
+            # a phase begun later publishes the current set too
+            assert (await http.post('/skyrl/v1/borrowing/end', json={'phase_id': 'phase1'})).json()['ended']
+            await until(lambda: not gateway.borrower.held(), 10)
+            uploads = len(farm.uploads)
+            opened = await http.post('/skyrl/v1/borrowing/begin', json={'phase_id': 'phase2', 'expected_n': 2})
+            assert opened.status_code == 200
+            again = await asyncio.wait_for(http.post('/v1/completions', json=payload(NEW_NAME, 50)), 15)
+            assert again.status_code == 200 and again.json()['choices'][0]['text'].endswith(NEW_SHA)
+            assert {n.rsplit('-', 1)[1] for _, n in farm.uploads[uploads:]} == {NEW_SHA, SHA['s3'], SHA['s4']}
+    asyncio.run(run())
+
+
+def test_group_of_the_new_version_goes_to_a_farm_that_already_loaded_it(tmp_path, monkeypatch):
+    """farm2 is still loading the new version: it keeps serving its sibling groups, and every group naming the new
+    version is served by farm1 (which has it), whatever farm the scheduler picked."""
+    async def run():
+        async with spare_ingress(tmp_path, monkeypatch) as (http, gateway, farm, events, cfg):
+            farm.max_loras.update(farm1=4, farm2=4)
+            names = await commit_all(http)
+            await begin(http, gateway, cfg)
+            payload = lambda model, i=0: dict(model=model, prompt=[1, 2, i], n=2, max_tokens=4)
+            farm.generation_gate = asyncio.Event()
+            farm.hot_gate['farm2'] = asyncio.Event()
+            try:
+                held = [asyncio.create_task(http.post('/v1/completions', json=payload(names[k], 10 + i)))
+                        for i, k in enumerate(['s3', 's4', 's3', 's4', 's3', 's4'])]
+                await until(lambda: len(farm.completions) == 6)
+                swapped = await asyncio.wait_for(replace(http, names['s1']), 10)
+                assert swapped.json()['first_farm_serves'] is True
+                await until(lambda: SHA['s1'] not in farm.owners['farm1']['adapters'].values())   # (idle: unloaded)
+                loading = [l for l in (await http.get('/status')).json()['leases'] if l['loading_adapters']]
+                assert [l['url'] for l in loading] == ['http://farm2'] and loading[0]['ready'], 'farm2 still serves'
+                assert len(gateway.borrower.eligible_pools()) == 2
+                farm.released.add(NEW_SHA)
+                fresh = await asyncio.wait_for(asyncio.gather(
+                    *(http.post('/v1/completions', json=payload(NEW_NAME, 20 + i)) for i in range(2))), 15)
+                assert all(r.status_code == 200 and r.json()['choices'][0]['text'].endswith(NEW_SHA) for r in fresh)
+                assert {h for h, m in farm.completions if m.endswith(NEW_SHA)} == {'farm1'}
+                assert not any(t.done() for t in held), 'the siblings on both farms were not touched'
+                farm.hot_gate['farm2'].set()
+                await until(lambda: NEW_SHA in farm.owners['farm2']['adapters'].values()
+                            and SHA['s1'] not in farm.owners['farm2']['adapters'].values(), 10)
+            finally:
+                farm.hot_gate['farm2'].set()
+                farm.generation_gate.set()
+            assert all(r.status_code == 200 for r in await asyncio.wait_for(asyncio.gather(*held), 15))
+            assert not any(e in ('borrow_unavailable', 'remote_group_requeued') for e, _ in events)
+    asyncio.run(run())
+
+
+def test_replaced_versions_request_whose_caller_is_gone_is_cancelled_and_frees_the_spare(tmp_path, monkeypatch):
+    """tpu.momo kills an adapter's generations before it publishes: their HTTP callers are gone. Those requests are
+    cancelled at the replace (nobody takes their result), so the old version is unloaded at once; a request of the
+    old version whose caller still waits is NOT touched."""
+    async def run():
+        async with spare_ingress(tmp_path, monkeypatch, urls=('http://farm1',),
+                                 external_pool_target_leases=1) as (http, gateway, farm, events, cfg):
+            farm.max_loras.update(farm1=4)
+            names = await commit_all(http)
+            await begin(http, gateway, cfg)
+            payload = lambda model, i=0: dict(model=model, prompt=[1, 2, i], n=2, max_tokens=4)
+            farm.generation_gate = asyncio.Event()
+            try:
+                gone = asyncio.create_task(http.post('/v1/completions', json=payload(names['s1'], 1)))
+                peer = asyncio.create_task(http.post('/v1/completions', json=payload(names['s3'], 2)))
+                await until(lambda: len(farm.completions) == 2)
+                gone.cancel()
+                await asyncio.gather(gone, return_exceptions=True)
+                await until(lambda: len(gateway.abandoned) == 1)
+                assert gateway.requests_naming(names['s1']) == 1, 'the abandoned request still runs (drain accounting)'
+                swapped = await asyncio.wait_for(replace(http, names['s1']), 10)
+                assert swapped.status_code == 200 and swapped.json()['first_farm_serves'] is True
+                await until(lambda: len(farm.unloads) == 1, 10)
+                assert farm.unloads[0][1].endswith(SHA['s1']) and not peer.done()
+                assert set(farm.owners['farm1']['adapters'].values()) == {NEW_SHA, SHA['s3'], SHA['s4']}
+            finally:
+                farm.generation_gate.set()
+            assert (await asyncio.wait_for(peer, 10)).status_code == 200
+    asyncio.run(run())
+
+
+def test_farm_without_hot_swap_capability_swaps_in_place_as_before(tmp_path, monkeypatch):
+    """A farm on an older bundle (no capabilities.hot_swap) never gets X-Hot-Swap or an unload: it drains and
+    replaces in place, as without a spare slot."""
+    async def run():
+        async with spare_ingress(tmp_path, monkeypatch, urls=('http://farm1',),
+                                 external_pool_target_leases=1) as (http, gateway, farm, events, cfg):
+            farm.max_loras.update(farm1=4)
+            farm.no_hot_swap.add('farm1')
+            names = await commit_all(http)
+            await begin(http, gateway, cfg)
+            payload = lambda model, i=0: dict(model=model, prompt=[1, 2, i], n=2, max_tokens=4)
+            farm.generation_gate = asyncio.Event()
+            one = asyncio.create_task(http.post('/v1/completions', json=payload(names['s3'], 1)))
+            await until(lambda: len(farm.completions) == 1)
+            swapping = asyncio.create_task(replace(http, names['s1']))
+            await until(lambda: any(e == 'borrow_adapter_swap_draining' for e, _ in events), 10)
+            farm.generation_gate.set()
+            assert (await asyncio.wait_for(one, 10)).status_code == 200
+            assert (await asyncio.wait_for(swapping, 15)).status_code == 200   # (served, or the idle farm was released)
+            done = await asyncio.wait_for(http.post('/v1/completions', json=payload(NEW_NAME, 2)), 15)
+            assert done.status_code == 200 and done.json()['choices'][0]['text'].endswith(NEW_SHA)
+            assert farm.hot_uploads == [] and farm.unloads == [] and farm.acquires['farm1'] >= 1
     asyncio.run(run())
