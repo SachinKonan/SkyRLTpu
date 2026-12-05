@@ -195,7 +195,33 @@ def _to_children(captured, n_samples: int, grades: list | None = None) -> list[C
     return kids
 
 
+class _GenClock:
+    """Logging only: the sampling client as one parent rollout sees it, noting the wall-clock time each of its
+    sample_async calls returned (the last one = the group's last child finished generating). Every other attribute
+    is the client's; arguments, results and exceptions pass through untouched."""
+    def __init__(self, client):
+        self._client, self.last_done = client, None
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    async def sample_async(self, *args, **kwargs):
+        out = await self._client.sample_async(*args, **kwargs)
+        self.last_done = time.time()
+        return out
+
+
 async def _rollout_parent(spec: ModelSpec, env_type, sampling_client, parent: dict, n: int, step_idx: int):
+    out = await _rollout_parent_untimed(spec, env_type, clock := _GenClock(sampling_client), parent, n, step_idx,
+                                        t_dispatch := time.time())
+    # jobs.jsonl per-parent timestamps: group submitted / last child generated / last grade landed (the rollout
+    # returns once every child is graded)
+    out.timing = dict(t_dispatch=t_dispatch, t_gen_done=clock.last_done, t_graded=time.time())
+    return out
+
+
+async def _rollout_parent_untimed(spec: ModelSpec, env_type, sampling_client, parent: dict, n: int, step_idx: int,
+                                  _t_dispatch: float | None = None):
     from ttt_discover.tinker_utils.dataset_builder import DatasetConfig, SingleProblemDataset
     from ttt_discover.tinker_utils import renderers
     from ttt_discover.tinker_utils.misc_utils import get_tokenizer
@@ -1475,6 +1501,7 @@ class HttpTinkerExpander(Expander):
             self._versions[JOB_ID.get()] = self.version
             if self.send_adapter:
                 payload['adapter'] = self.train_adapter
+        t_dispatch = time.time()
         async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=30.0)) as http:
             r = await http.post(self.url, json=payload)
             r.raise_for_status()
@@ -1482,10 +1509,14 @@ class HttpTinkerExpander(Expander):
         rows = out['children']
         if len(rows) != len(parents):
             raise RuntimeError(f'inkling shim returned {len(rows)} rows for {len(parents)} parents')
+        # jobs.jsonl timestamps: the shim generates and grades the whole batch behind one call, so every parent of
+        # the batch has the call's times and no generation-done time
+        timing = dict(t_dispatch=t_dispatch, t_gen_done=None, t_graded=time.time())
         # a 5th element (shims from momo-v7gen on) = where the child was graded; older shims send 4
         return [ParentResult(p['id'], [ChildResult(code=c[0] or '', value=c[1], construction=c[2],
                                                    observation=c[3] or '',
-                                                   grading=grading_of(c[4]) if len(c) > 4 else None) for c in kids])
+                                                   grading=grading_of(c[4]) if len(c) > 4 else None) for c in kids],
+                             timing=dict(timing))
                 for p, kids in zip(parents, rows)]
 
     async def train(self, job_ids, hooks):

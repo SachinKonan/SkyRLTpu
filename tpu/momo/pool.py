@@ -50,6 +50,9 @@ class ParentResult:
     # MOMO-train: the parent's rollout group for the trainer (backends.TrainGroup), None when not captured. Not
     # used by the pool; the runner persists it per job (out_dir/groups/<job>.pkl) before the commit.
     trajectory: object = field(default=None, repr=False, compare=False)
+    # Logging only (jobs.jsonl): wall-clock epoch seconds of this parent's group, {t_dispatch, t_gen_done, t_graded}
+    # (a value is None when the expander cannot know it). Never read by the pool, the selector or a checkpoint.
+    timing: dict | None = field(default=None, repr=False, compare=False)
 
 
 class Pool:

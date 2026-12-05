@@ -342,6 +342,24 @@ def grading_record(results: list[ParentResult]) -> dict:
     return dict(grading_per_parent=counts, best_child_farm=farms, best_child_host_class=classes)
 
 
+TIMING_KEYS = ('t_dispatch', 't_gen_done', 't_graded')
+
+
+def timing_record(results: list[ParentResult]) -> dict:
+    """jobs.jsonl, logging only: per parent (aligned with `parents`) the wall-clock epoch seconds its group was
+    submitted (t_dispatch), its last child finished generating (t_gen_done) and its last grade landed (t_graded),
+    plus the job's commit time t_commit. A job commits when its slowest group is graded, so t_commit - t_graded[i]
+    is how long parent i's finished group waited (the straggler gap). None where an expander cannot know a time (the
+    Inkling shim: no t_gen_done). {} when no result carries timing (fake / older expanders): the row is then exactly
+    the earlier one."""
+    if not any(getattr(pr, 'timing', None) for pr in results):
+        return {}
+    def at(pr, key):
+        v = (getattr(pr, 'timing', None) or {}).get(key)
+        return round(float(v), 3) if isinstance(v, (int, float)) else None
+    return dict({key: [at(pr, key) for pr in results] for key in TIMING_KEYS}, t_commit=round(time.time(), 3))
+
+
 def _has_spread(pr: ParentResult) -> bool:
     """v6 (runner-collected models): the parent's children differ in value (None = invalid is one value), i.e. the
     group is not constant-reward and the shim can train on it."""
@@ -806,7 +824,7 @@ class MomoRunner:
                        wait_seconds=round(job.wait_seconds, 1), phase=job.phase, tree=job.plan[0] if job.plan else None,
                        tree_step=tree_step,
                        trees=trees, models=[a.model for a in job.adapters], adapters=[a.name for a in job.adapters],
-                       win_per_parent=win_per_parent, **grading_record(results))
+                       win_per_parent=win_per_parent, **grading_record(results), **timing_record(results))
             if versions is not None:           # v7-train: off-policy accounting
                 row.update(versions=versions, batches=dict(job.batch_ext), job_ext=job.ext)
             with open(self.cfg.log_path, 'a') as f:
@@ -1238,7 +1256,7 @@ class MomoRunner:
                        valid=sum(valid_per_parent), children=sum(children_per_parent),
                        valid_per_parent=valid_per_parent, children_per_parent=children_per_parent, best=self.pool._value(self.pool.best()),
                        seconds=round(time.time() - job.dispatched_at, 1), completed_programs=self.completed_programs,
-                       **grading_record(results))
+                       **grading_record(results), **timing_record(results))
             if model in self.train:
                 row['update'] = version                          # the adapter version that sampled this job
                 if not streams:            # (v6 TPU: training is per group, decided after the commit)
