@@ -201,3 +201,70 @@ def test_sampling_phase_uses_a_given_phase_id(monkeypatch):
             pass
     asyncio.run(run())
     assert seen == [('begin', 'momo-abc-3'), ('end', 'momo-abc-3')]
+
+
+# ---------------------------------------------------------------- model-level ingress (--adapter-tars)
+ARGV = ['local_notrain', '--config', 'c.json', '--registry', 'r.json', '--package', 'p', '--source', 's',
+        '--python', 'py', '--hf-home', 'h', '--snapshot', 'snap']
+
+
+def test_parser_adapter_tars_is_ingress_only(monkeypatch):
+    seen = {}
+
+    class FakeRun:
+        def __init__(self, args):
+            seen['args'] = args
+
+        def main(self):
+            return 0
+    monkeypatch.setattr(local_notrain, 'Run', FakeRun)
+    monkeypatch.setattr(sys, 'argv', ARGV + ['--driver', 'ingress', '--adapter-tars', 'a.tar', 'b.tar', 'c.tar'])
+    with pytest.raises(SystemExit) as exc:
+        local_notrain.main()
+    assert exc.value.code == 0 and [str(p) for p in seen['args'].adapter_tars] == ['a.tar', 'b.tar', 'c.tar']
+    assert seen['args'].adapter_tar is None
+    for bad in (['--adapter-tars', 'a.tar'],                                             # not the ingress driver
+                ['--driver', 'ingress', '--adapter-tars', 'a.tar', '--adapter-tar', 'b.tar'],
+                ['--driver', 'ingress', '--adapter-tars', 'a.tar', 'a.tar']):
+        monkeypatch.setattr(sys, 'argv', ARGV + bad)
+        with pytest.raises(SystemExit) as exc:
+            local_notrain.main()
+        assert exc.value.code == 2
+
+
+def test_model_ingress_config_takes_one_lora_slot_per_tar(tmp_path):
+    run = make_run(tmp_path)
+    run.args = SimpleNamespace(driver='ingress', adapter_tar=None, adapter_tars=['a', 'b', 'c'], farm_group_cap=None,
+                               farm_target=6)
+    run.config = SimpleNamespace(run_id='momo-muse-b2', to_dict=lambda: {'inference': {'max_loras': 1}},
+                                 inference=SimpleNamespace(external_pool_target_leases=2,
+                                                           external_pool_max_concurrent_requests=4))
+    raw = run.ingress_config()
+    assert raw['inference']['max_loras'] == 3 and raw['inference']['external_pool_target_leases'] == 6
+    assert raw['inference']['external_pool_admission_lease'] is False
+    run.args.adapter_tars = None                       # the per-adapter ingress is unchanged
+    assert run.ingress_config()['inference']['max_loras'] == 1
+
+
+def test_model_ingress_commits_every_tar_and_lists_them_in_the_ready_file(tmp_path, monkeypatch):
+    tars = []
+    for i in range(3):
+        tars.append(tmp_path / f'muse-s{i}.tar')
+        tars[-1].write_bytes(b'weights %d' % i)
+    run = make_run(tmp_path)
+    run.args = SimpleNamespace(driver='ingress', adapter_tar=None, adapter_tars=tars)
+    uploaded = []
+
+    def post(url, params=None, headers=None, **k):
+        uploaded.append(params['lora_name'])
+        return Resp(200, {'sha256': headers['X-Adapter-SHA256'], 'lora_name': params['lora_name']})
+    monkeypatch.setattr(httpx, 'post', post)
+    monkeypatch.setattr(local_notrain, 'child_environment', lambda *a, **k: {'X': '1'})
+    run.stopping.set()                                 # ingress_only returns after publishing
+    run.ingress_only()
+    info = json.loads((tmp_path / 'ingress-ready.json').read_text())
+    digests = [hashlib.sha256(t.read_bytes()).hexdigest() for t in tars]
+    assert uploaded == [f'frozen-{d[:16]}' for d in digests]
+    assert info['adapters'] == [dict(lora_name=f'frozen-{d[:16]}', sha256=d, adapter_tar=str(t))
+                                for d, t in zip(digests, tars)]
+    assert info['lora_name'] is None and info['adapter_tar'] is None and info['url'] == run.url

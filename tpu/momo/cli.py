@@ -37,11 +37,21 @@ Block spec (JSON; unknown keys are rejected):
   "trees":    [{"tree_id": "circuit-gemma-s1", "owner": "gemma", "path": ".../puct_sampler_step_000012.json"}],
   "models": {                                  # one entry per model tag used by adapters
      "gemma":    {"kind": "farm", "slots": 4, "client_env": ".../ingress-client-env.json", "overrides": {}},
+     "muse":     {"kind": "farm", "slots": 6, "client_env": ".../ingress-client-env.json",
+                  "ingress": "model",          # ONE model-level ingress for all of muse's adapters (local_notrain
+                                               # --driver ingress --adapter-tars; farms with inference.max_loras >=
+                                               # their number): every leased farm holds them all, requests name
+                                               # their adapter and the ingress balances them over its farms. Draws
+                                               # are unchanged. Default "adapter": one ingress per adapter (below).
+                  "ingress_ready": ".../runs/<model ingress run>/ingress-ready.json",   # or "ingress_url"
+                  "max_parents_per_adapter": 48},   # optional, v7: this model's adapters' cap (default: the model's
+                                               # slots x parents_per_job, i.e. only the model cap binds)
      "inkling":  {"kind": "tinker", "slots": 4, "shim_url": "http://127.0.0.1:8791"}
   },
   "adapters": [
      {"name": "gemma-s1-a12", "model": "gemma", "tar": ".../circuit-gemma-s1-a12.tar",
       "ingress_ready": ".../runs/<ingress run>/ingress-ready.json"}       # or "ingress_url": "http://127.0.0.1:PORT"
+     {"name": "muse-s1-a12", "model": "muse", "tar": ".../muse-s1-a12.tar"}   # model-level ingress: no ingress key
      {"name": "mini-s1-a12", "model": "inkling", "sampler_path": "tinker://...", "key_name": "TAI"}
   ],
   "train": {"every_jobs": 4,                   # MOMO-train (optional; absent = frozen MOMO as above): each trainable
@@ -153,7 +163,8 @@ TREE_KEYS = {'tree_id', 'owner', 'path'}
 TRAIN_SETTING_KEYS = {'trainer_url', 'ingress_url', 'state_path', 'learning_rate', 'loss_fn', 'adv_estimator',
                       'adv_estimator_beta', 'kl_penalty_coef', 'lora_rank', 'train_max_seq', 'start_step',
                       'backup_db', 'writeback_timeout'}
-MODEL_KEYS = {'farm': {'kind', 'slots', 'client_env', 'overrides'}, 'tinker': {'kind', 'slots', 'shim_url', 'train_url'},
+MODEL_KEYS = {'farm': {'kind', 'slots', 'client_env', 'overrides', 'ingress', 'ingress_ready', 'ingress_url',
+                       'max_parents_per_adapter'}, 'tinker': {'kind', 'slots', 'shim_url', 'train_url'},
               'farm_train': {'kind', 'slots', 'client_env', 'overrides'} | TRAIN_SETTING_KEYS}
 ADAPTER_KEYS = {'farm': {'name', 'model', 'tar', 'ingress_ready', 'ingress_url'},
                 'tinker': {'name', 'model', 'sampler_path', 'key_name'},
@@ -444,6 +455,20 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
                 raise SpecError(f"models.{m}: missing client_env {mc['client_env']}")
             if 'overrides' in mc and not isinstance(mc['overrides'], dict):
                 raise SpecError(f'models.{m}.overrides must be an object')
+            if mc.get('ingress', 'adapter') not in ('adapter', 'model'):
+                raise SpecError(f"models.{m}.ingress must be 'adapter' (one ingress per adapter) or 'model'")
+            if model_ingress(mc):
+                if ('ingress_ready' in mc) == ('ingress_url' in mc):
+                    raise SpecError(f"models.{m}: ingress 'model' needs exactly one of ingress_ready / ingress_url")
+                _no_tbd(mc.get('ingress_ready') or mc.get('ingress_url'), f'models.{m} ingress')
+                if runtime_files and 'ingress_ready' in mc and not Path(mc['ingress_ready']).is_file():
+                    raise SpecError(f"models.{m}: missing ingress_ready {mc['ingress_ready']} (model ingress not up?)")
+                if 'max_parents_per_adapter' in mc and not _pos_int(mc['max_parents_per_adapter']):
+                    raise SpecError(f'models.{m}.max_parents_per_adapter must be a positive integer')
+            else:
+                for k in ('ingress_ready', 'ingress_url', 'max_parents_per_adapter'):
+                    if k in mc:
+                        raise SpecError(f"models.{m}.{k} needs models.{m}.ingress 'model'")
         else:
             _no_tbd(mc['shim_url'], f'models.{m}.shim_url')
     names = set()
@@ -458,7 +483,13 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
         if a['name'] in names:
             raise SpecError(f"adapters[{i}]: duplicate name {a['name']}")
         names.add(a['name'])
-        if kind == 'farm' or (kind == 'farm_train' and v7t):   # (v7-train: each adapter keeps its own ingress)
+        if kind == 'farm' and model_ingress(spec['models'][m]):
+            if not Path(a['tar']).is_file():
+                raise SpecError(f"adapters[{i}]: missing adapter tar {a['tar']}")
+            if 'ingress_ready' in a or 'ingress_url' in a:
+                raise SpecError(f"adapters[{i}]: model {m} has a model-level ingress (models.{m}.ingress 'model'); "
+                                'remove the adapter\'s ingress_ready / ingress_url')
+        elif kind == 'farm' or (kind == 'farm_train' and v7t):   # (v7-train: each adapter keeps its own ingress)
             if not Path(a['tar']).is_file():
                 raise SpecError(f"adapters[{i}]: missing adapter tar {a['tar']}")
             if ('ingress_ready' in a) == ('ingress_url' in a):
@@ -485,12 +516,28 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
     return spec
 
 
+def model_ingress(mc: dict) -> bool:
+    """A farm model served by ONE model-level ingress for all its adapters (models.<m>.ingress 'model')."""
+    return mc.get('kind') == 'farm' and mc.get('ingress', 'adapter') == 'model'
+
+
+def adapter_caps(spec: dict) -> dict[str, int]:
+    """v7 per-adapter caps that differ from the spec-wide max_parents_per_adapter: the adapters of a model-level
+    ingress (any of its farms serves any of them) default to the model's whole slots x parents_per_job."""
+    ppj = spec['budget'].get('parents_per_job', 8)
+    return {a['name']: spec['models'][a['model']].get('max_parents_per_adapter', spec['models'][a['model']]['slots'] * ppj)
+            for a in spec['adapters'] if model_ingress(spec['models'][a['model']])}
+
+
 def _check_v7(spec: dict, v7: bool) -> None:
     """MOMO v7 keys: only with selection.rule tree_adapter_ts; that rule runs frozen adapters, capacity in parents."""
     if not v7:
         for k in ('tree_schedule', 'max_parents_per_adapter'):
             if k in spec:
                 raise SpecError(f"{k} needs selection.rule 'tree_adapter_ts'")
+        for m, mc in spec['models'].items():
+            if 'max_parents_per_adapter' in mc:
+                raise SpecError(f"models.{m}.max_parents_per_adapter needs selection.rule 'tree_adapter_ts'")
         return
     v7t = v7_train(spec)
     for k in ('max_waiting_per_model', 'max_block_seconds') + (() if v7t else ('train',)):
@@ -511,7 +558,11 @@ def _check_v7(spec: dict, v7: bool) -> None:
     if cap_a < ppj:
         raise SpecError(f'max_parents_per_adapter must be >= parents_per_job ({ppj}): all parents of a job may draw '
                         'one adapter, and a drawn job is never redrawn')
-    room = sum(min(mc['slots'] * ppj, cap_a * sum(1 for a in spec['adapters'] if a['model'] == m))
+    caps = adapter_caps(spec)
+    for m, mc in spec['models'].items():
+        if mc.get('max_parents_per_adapter', ppj) < ppj:
+            raise SpecError(f'models.{m}.max_parents_per_adapter must be >= parents_per_job ({ppj})')
+    room = sum(min(mc['slots'] * ppj, sum(caps.get(a['name'], cap_a) for a in spec['adapters'] if a['model'] == m))
                for m, mc in spec['models'].items())
     if room < ppj:
         raise SpecError(f'the models can hold {room} parents in flight, fewer than one job ({ppj})')
@@ -799,6 +850,28 @@ def _ingress_url(a: dict, status=None) -> str:
     return info['url']
 
 
+def _model_ingress_url(m: str, mc: dict, tars: dict[str, str], status=None) -> str:
+    """The model-level ingress of farm model `m`: alive (as an adapter ingress), and when its ready file lists the
+    adapters it committed (local_notrain --adapter-tars), every spec tar of the model must be one of them."""
+    if 'ingress_url' in mc:
+        check_ingress_alive(m, {'url': mc['ingress_url']}, status)
+        return mc['ingress_url']
+    info = json.loads(Path(mc['ingress_ready']).read_text())
+    check_ingress_alive(m, info, status)
+    if info.get('adapters'):
+        import hashlib
+        committed = {a.get('sha256') for a in info['adapters']}
+        for name, tar in tars.items():
+            h = hashlib.sha256()
+            with open(tar, 'rb') as f:
+                for block in iter(lambda: f.read(1 << 20), b''):
+                    h.update(block)
+            if h.hexdigest() not in committed:
+                raise SpecError(f"adapter {name}: tar {tar} is not one of the adapters committed on the {m} model "
+                                f"ingress {info['url']}")
+    return info['url']
+
+
 class FakeExpander(Expander):
     """--dry-run: deterministic children around the parent's value; ~20 % beat their parent, ~30 % invalid.
     trainable: train() only counts (MOMO-train per-model update / checkpoint path end to end on CPU)."""
@@ -857,6 +930,7 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                     max_outstanding=int(spec.get('max_outstanding', 40 if v7 else 16)),
                     tree_schedule=dict(spec['tree_schedule']) if 'tree_schedule' in spec else None,
                     max_parents_per_adapter=int(spec.get('max_parents_per_adapter', 0)),
+                    adapter_caps=adapter_caps(spec) if v7 else {},
                     max_waiting_per_model=int(spec.get('max_waiting_per_model', 1)), max_failures=int(spec.get('max_failures', 50)),
                     checkpoint_every=int(spec.get('checkpoint_every', 4)), checkpoint_path=str(out / 'checkpoint.json'),
                     log_path=str(out / 'jobs.jsonl'), job_timeout=float(spec.get('job_timeout_seconds', 3 * 3600)) or None,
@@ -909,8 +983,8 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
         expanders = {m: FakeExpander((spec.get('seed') or 0) + i, trainable=m in trainable)
                      for i, m in enumerate(sorted(spec['models']))}
     else:
-        from .backends import (AdapterTrainExpander, FarmExpander, HttpTinkerExpander, TrainableFarmExpander,
-                               TrainSettings)
+        from .backends import (AdapterTrainExpander, FarmExpander, HttpTinkerExpander, ModelIngressExpander,
+                               TrainableFarmExpander, TrainSettings)
         from .runner import AdapterSetExpander
         envs = load_client_envs(spec)
         penv, info, warnings = process_environment(spec, envs)
@@ -952,6 +1026,10 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                     check_ingress_alive(m, {'url': settings.ingress_url or settings.trainer_url})
                     name = next(a['name'] for a in spec['adapters'] if a['model'] == m)
                     expanders[m] = TrainableFarmExpander(ms, settings, name, phase_namespace=str(out.resolve()))
+                elif model_ingress(mc):
+                    tars = {a['name']: a['tar'] for a in spec['adapters'] if a['model'] == m}
+                    expanders[m] = ModelIngressExpander(ms, _model_ingress_url(m, mc, tars), tars,
+                                                        phase_namespace=str(out.resolve()))
                 else:
                     ingress_for = {a['name']: _ingress_url(a) for a in spec['adapters'] if a['model'] == m}
                     # Phase ids derive from the block's out_dir, so a resumed run recognises its own stale phases.

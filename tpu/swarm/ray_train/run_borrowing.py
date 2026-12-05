@@ -121,11 +121,17 @@ class RunBorrower(Borrower):
             lease = self.lease
             if not lease or lease.lost.is_set() or self.phase != phase:
                 return
-            async with asyncio.timeout(self.settings.external_pool_prepare_timeout):
-                if archive:
+            # A multi-adapter phase (archive: {adapter name: tar}) uploads its adapters one after another.
+            budget = self.settings.external_pool_prepare_timeout * (len(archive) if isinstance(archive, dict) else 1)
+            async with asyncio.timeout(budget):
+                if isinstance(archive, dict):
+                    if await self._publish_adapters(lease, archive):
+                        return
+                elif archive:
                     digest = await asyncio.to_thread(archive_digest, archive)
                     if lease.digest == digest and lease.attested:
                         return
+                    lease.adapters = {}
                     previous = lease.adapter if lease.digest is not None else None
                     # Suppress heartbeat attestation during a version transition,
                     # while continuing to renew ownership through compilation.
@@ -173,6 +179,44 @@ class RunBorrower(Borrower):
             self._event('unavailable', reason=type(exc).__name__)
         finally:
             self.preparing = None
+
+    async def _publish_adapters(self, lease, archives):
+        """Model-level ingress: publish EVERY adapter of the phase on the leased farm (farm max_loras >= their
+        number), sequentially, each under the farm name 'borrow-<lease>-<sha256>'. The lease stays unattested, so
+        it serves nothing, until the caller's /status check finds all of them on every engine. Returns True when
+        the lease already holds exactly these adapters, attested. A lease that held a different set is refused
+        (the caller loses it and a fresh lease starts clean): adapters are never swapped under a multi-adapter
+        lease."""
+        import hashlib
+        digests = {name: await asyncio.to_thread(archive_digest, path) for name, path in archives.items()}
+        wanted = {name: ('borrow-' + lease.lease_id + '-' + digest, digest) for name, digest in digests.items()}
+        if lease.adapters == wanted and lease.attested:
+            return True
+        if (lease.digest is not None and not lease.adapters) or not set(lease.adapters.items()) <= set(wanted.items()):
+            raise BorrowingProtocolError('adapter set changed under a multi-adapter lease')
+        lease.ready = lease.attested = False
+        lease.adapter = ''
+        lease.digest = hashlib.sha256('\n'.join(sorted(digests.values())).encode()).hexdigest()
+        for name, path in archives.items():
+            farm_name, digest = wanted[name]
+
+            async def chunks(path=path):
+                with open(path, 'rb') as stream:
+                    while chunk := await asyncio.to_thread(stream.read, 1024**2):
+                        yield chunk
+
+            response = await self.http.post(lease.url + '/skyrl/v1/upload_lora_adapter',
+                params={'lora_name': farm_name}, headers={**lease.headers, 'X-Adapter-SHA256': digest},
+                content=chunks(), timeout=self.settings.external_pool_prepare_timeout)
+            response.raise_for_status()
+            receipt = response.json()
+            if (receipt.get('sha256') != digest or receipt.get('lora_name') != farm_name
+                    or len(set(receipt.get('loaded', []))) != self._farm_engines(lease)):
+                raise BorrowingProtocolError('incomplete adapter upload acknowledgement')
+            lease.adapters[name] = wanted[name]
+            self._event('adapter_published', service=lease.url, adapter=name, sha256=digest,
+                        published=len(lease.adapters), of=len(wanted))
+        return False
 
     async def end(self, phase=None):
         """Stop this phase, retaining exclusive ownership across optimizer steps."""

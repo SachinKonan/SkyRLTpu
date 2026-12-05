@@ -262,6 +262,7 @@ class MultiRunBorrower:
             leases.append(dict(url=member.url, ready=lease.ready, attested=lease.attested,
                                preparing=member.preparing is not None, lost=lease.lost.is_set(),
                                draining=lease.draining, active=lease.active,
+                               adapters=sorted(lease.adapters),
                                valid_for=max(0, round(member._deadline(lease) - time.monotonic(), 1))))
         return dict(phase=self.phase, ready=bool(eligible), service=first.url if first else None,
                     adapter_sha256=first.digest if first else None,

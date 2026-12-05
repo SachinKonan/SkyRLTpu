@@ -202,7 +202,9 @@ class Engine:
             return
         adapter_name(version)
         async with self.lock:
-            if self.version == version:
+            # max_loras > 1: requests alternate between a lease's resident adapters; remember each one checked.
+            known = self.__dict__.setdefault('known_versions', set())
+            if self.version == version or version in known:
                 return
             models = await self.http.get(self.url + "/v1/models")
             models.raise_for_status()
@@ -222,6 +224,8 @@ class Engine:
                 response.raise_for_status()
                 archive.unlink()
             self.version = version
+            if self.config.inference.max_loras > 1:
+                known.add(version)
 
     async def cancel_inflight(self, epoch=None):
         """Disconnect in-flight completions so vLLM aborts the work: every one, or with ``epoch`` only those the
@@ -623,6 +627,11 @@ class Ingress:
         lease = self.lease
         version = lease["adapter_name"] if lease else None
         identity = lease["adapter_sha256"] if lease else None
+        # Every adapter committed under this lease (name -> sha256). A single-adapter lease has exactly
+        # {version: identity}; a multi-adapter lease (max_loras > 1) is ready only with ALL of them on every engine.
+        wanted = dict(lease.get("adapters") or {}) if lease else {}
+        if identity:
+            wanted.setdefault(version, identity)
 
         async def probe(url):
             try:
@@ -631,7 +640,8 @@ class Ingress:
                 if identity:
                     response = await self.http.get(url + "/skyrl/v1/adapter_status", timeout=5)
                     response.raise_for_status()
-                    return response.json().get("adapters", {}).get(version) == identity
+                    loaded = response.json().get("adapters", {})
+                    return all(loaded.get(name) == sha for name, sha in wanted.items())
                 return False
             except (httpx.HTTPError, ValueError, AttributeError):
                 return False
@@ -657,7 +667,8 @@ class Ingress:
             state = "ready" if ready == len(self.engine_urls) else "degraded"
         return dict(generation_protocol=1, lease_id=lease["lease_id"] if lease else None,
                     owner_run=lease["owner_run"] if lease else None,
-                    adapter_name=version, adapter_sha256=identity,
+                    adapter_name=version, adapter_sha256=identity, adapters=wanted,
+                    max_loras=self.config.inference.max_loras,
                     expires_at=lease["expires_at"] if lease else None,
                     ready_engines=ready, expected_engines=len(self.engine_urls), state=state)
 
@@ -722,7 +733,7 @@ class Ingress:
                     check_cancelled()
                     self.lease_waiters.pop(owner, None)
                     self.lease = dict(lease_id=uuid.uuid4().hex, owner_run=owner, acquire_id=acquire_id,
-                                      adapter_name=None, adapter_sha256=None, releasing=False,
+                                      adapter_name=None, adapter_sha256=None, adapters={}, releasing=False,
                                       deadline=time.monotonic() + ttl, expires_at=time.time() + ttl)
                 return await self.lease_status()
         except HTTPException:
@@ -851,7 +862,8 @@ class Ingress:
             raise HTTPException(400, "TPU backend does not support per-request seeds")
         self.require_lease(lease_id)
         if (self.config.inference.require_lease and payload.get("model") not in self.config.served_models
-                and payload.get("model") != self.lease["adapter_name"]):
+                and payload.get("model") != self.lease["adapter_name"]
+                and payload.get("model") not in (self.lease.get("adapters") or {})):
             raise HTTPException(409, "adapter has not been verified for this lease")
         if self.updating or payload.get("model") not in self.versions | set(self.config.served_models):
             raise HTTPException(409, "adapter update in progress or uncommitted model")
@@ -877,7 +889,9 @@ class Ingress:
             if offered != wanted:
                 raise HTTPException(409, 'contract mismatch: serving compatibility hash')
         adapter = contract.get('adapter')
-        if adapter and self.lease and adapter not in (self.lease.get('adapter_name'), self.lease.get('adapter_sha256')):
+        held = self.lease.get('adapters') or {} if self.lease else {}
+        if (adapter and self.lease and adapter not in (self.lease.get('adapter_name'), self.lease.get('adapter_sha256'))
+                and adapter not in held and adapter not in held.values()):
             raise HTTPException(409, 'contract mismatch: adapter')
 
     @app.post('/skyrl/v1/generation/submit')
@@ -1070,6 +1084,11 @@ class Ingress:
             if not model:
                 return {'enabled': True, 'ready': False, 'reason': 'no committed adapter'}
             archive = None if model == self.config.model else self.archives / (adapter_name(model) + '.tar')
+            if archive is not None and self.remote_only and self.config.inference.max_loras > 1:
+                # Model-level ingress (max_loras > 1): the phase publishes EVERY committed adapter on each farm it
+                # leases, and a farm serves only once all of them are attested there (run_borrowing._prepare).
+                # A request names its adapter (payload model); the scheduler picks the farm.
+                archive = {name: self.archives / (adapter_name(name) + '.tar') for name in sorted(self.versions)}
             from .borrowing import BorrowingProtocolError
             if self.scheduler is not None:
                 self.phase_counters[phase] = (self.scheduler.regenerated, self.scheduler.dropped)
@@ -1239,6 +1258,14 @@ class Ingress:
                     raise HTTPException(409, "retired adapter version cannot be republished")
                 if previous == version:
                     raise HTTPException(400, "replacement requires a new version name")
+                if (previous is None and self.config.inference.max_loras > 1 and self.config.inference.require_lease
+                        and self.lease and version not in self.versions
+                        and len(self.versions) >= self.config.inference.max_loras):
+                    # Multi-adapter lease farm with every slot taken: adapters of EARLIER leases are not servable
+                    # (check_generation_payload admits this lease's only), so the new owner's upload replaces one.
+                    stale = sorted(self.versions - set(self.lease.get("adapters") or {}))
+                    if stale:
+                        previous = stale[0]
                 if previous and previous not in self.versions and version not in self.versions:
                     raise HTTPException(409, "previous adapter is not committed")
                 if len((self.versions - {previous}) | {version}) > self.config.inference.max_loras:
@@ -1364,6 +1391,9 @@ class Ingress:
                 self.version, self.updating = version, False
                 if self.config.inference.require_lease:
                     self.lease.update(adapter_name=version, adapter_sha256=identity)
+                    held = self.lease.setdefault("adapters", {})
+                    held.pop(previous, None)
+                    held[version] = identity
                 self.condition.notify_all()
             emit(self.run / "inference-events.jsonl", "adapter_committed", version=version,
                  bytes=size, sha256=identity, hosts=loaded, load_seconds=time.monotonic()-started)

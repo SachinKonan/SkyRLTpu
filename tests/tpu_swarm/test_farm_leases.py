@@ -277,6 +277,8 @@ def test_lease_config_ships_hash_capable_engine_source():
     assert cfg.requires_source_overlay
     assert 'tpu/vllm_tpu_server.py' in manifest('.', cfg)
     raw = cfg.to_dict()
-    raw['inference']['max_loras'] = 2
-    with pytest.raises(ValueError, match='leases require'):
+    raw['inference']['max_loras'] = 2      # a lease may keep several adapters resident (multi-adapter leases)
+    assert Config.from_dict(raw).inference.max_loras == 2
+    raw['inference']['max_loras'] = 9
+    with pytest.raises(ValueError, match='at most'):
         Config.from_dict(raw)
