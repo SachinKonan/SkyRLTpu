@@ -205,6 +205,13 @@ def test_every_onprem_phase1_trainer_profile_builds_and_validates(problem, model
         # 11-29: a farm-only AHC trainer must skip the trainer-side science setup (split_roles refused
         # remote_only + 'ahc' and crashed every AHC trainer at controller setup; the farms run readiness)
         assert config.science_host_setup is None
+        # 12-05 (v8 MOMO-train): a remote-only AHC trainer that grades on its own boxes (farm_only off) also skips
+        # the trainer-side role split/reference (they only know routing/placement); host preparation still runs
+        # the trusted AHC readiness grade because 'ahc' stays in its science tasks.
+        import dataclasses
+        from tpu.science.package_training import science_tasks
+        local = dataclasses.replace(config, grading=dataclasses.replace(config.grading, farm_only=False))
+        assert local.inference.remote_only and local.science_host_setup is None and science_tasks(local) == ["ahc"]
         assert config.grading_families["ahc"]["cpus"] == 33 and client["SCIENCE_AHC_SLOTS"] == "32"
         from tpu.science.training_env import ahc_contract_from_env
         assert ahc_contract_from_env(client)["program_cpus"] == 33

@@ -596,9 +596,11 @@ class Config:
     @property
     def science_host_setup(self):
         """The science task whose trainer-side setup runs (role split + reference grades on the slice's own hosts).
-        None for farm-only AHC trainers: they hold no AHC box, and the AHC farms run the readiness grade."""
+        None for AHC trainers that are farm-only or remote-only: split_roles/prepare/check_references only know
+        routing and placement. A remote-only AHC trainer that grades on its own boxes still runs the trusted AHC
+        readiness grade at host preparation (package_training -> prepare_ahc_host.sh), like the AHC farms."""
         task = self.science_task
-        return None if task == 'ahc' and self.grading.farm_only else task
+        return None if task == 'ahc' and (self.grading.farm_only or self.inference.remote_only) else task
 
     @property
     def borrows_inference(self):
