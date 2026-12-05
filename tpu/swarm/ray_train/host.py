@@ -57,6 +57,8 @@ class Host:
                        if self.config.inference.native_thinking_budget else self.source_identity)
         self.source = self.root / "sources" / source_name
         self.log = self.run / f"host-{rank}.jsonl"
+        # (size, mtime_ns) of each log file as last written back; unchanged files are not re-uploaded.
+        self.log_signatures = {}
         self.role = None
         self.trainer_leader = 0
         self.phase = "created"
@@ -728,12 +730,27 @@ class Host:
             backup = self.run / "tinker-backup.db"
             create_snapshot(db, backup)
             gcs.transfer(["cp", str(backup), self.config.run_gcs + "/tinker-backup.db"], "database-writeback", timeout=120)
-        logs = [str(path) for pattern in ("*.jsonl", "*.log", "runtime-*.json", "launch-*.json") for path in self.run.glob(pattern)]
-        if logs:
+        # Every write is a billed Class A operation, and most log files are unchanged between syncs:
+        # upload only files whose size or mtime moved since their last successful writeback.
+        signatures = getattr(self, "log_signatures", None)
+        if signatures is None:
+            signatures = self.log_signatures = {}
+        changed = {}
+        for pattern in ("*.jsonl", "*.log", "runtime-*.json", "launch-*.json"):
+            for path in self.run.glob(pattern):
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:
+                    continue
+                signature = (stat.st_size, stat.st_mtime_ns)
+                if signatures.get(str(path)) != signature:
+                    changed[str(path)] = signature
+        if changed:
             destination = self.config.run_gcs + "/logs/"
             if self.rank != 0:
                 destination += f"host-{self.rank}/"
-            gcs.transfer(["cp", *logs, destination], "logs-writeback", timeout=300)
+            gcs.transfer(["cp", *changed, destination], "logs-writeback", timeout=300)
+            signatures.update(changed)
 
     def stop(self):
         self.stopping.set()
