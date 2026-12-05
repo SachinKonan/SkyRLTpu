@@ -1502,7 +1502,7 @@ class Config:
                     "tpu-v6e-8": 1, "cpu": 1}
         if self.assigned_host_ips:
             import ipaddress
-            if (not (self.accelerator in ("tpu-v5p-64", "tpu-v6e-128", "tpu-v5p-16") and self.hosts in (1, 2)
+            if (not (self.accelerator in ("tpu-v5p-64", "tpu-v6e-128", "tpu-v5p-16", "tpu-v6e-8") and self.hosts in (1, 2)
                      or self.od_v4_64_partition and self.inference.remote_only)
                     or len(self.assigned_host_ips) != self.hosts
                     or len(set(self.assigned_host_ips)) != self.hosts or not self.physical_node
