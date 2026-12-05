@@ -506,6 +506,27 @@ class MultiRunBorrower:
             self.wake.set()
             return self.snapshot()
 
+    def replace_adapter(self, previous, version, archive, *, model):
+        """Model-level ingress, per-adapter hot swap (serving.Ingress.replace_adapter_hot): the committed adapter
+        ``previous`` became ``version`` (archive path). The open phase keeps its id; from now on it publishes the
+        new set. Every member holding a lease in the phase swaps at once (RunBorrower.replace_phase_archive): it
+        leaves the scheduler's farm list, lets its groups in flight finish, uploads ``version`` over ``previous``
+        on its farm and rejoins when the farm attests the new set. A farm leased later gets the new set from the
+        start. Outside a phase nothing is done: the next begin publishes the committed set (a lease still held swaps
+        then). Returns the number of members that started swapping."""
+        if self.phase is None or not isinstance(self.phase_archive, dict):
+            return 0
+        archives = {name: path for name, path in self.phase_archive.items() if name != previous}
+        archives[version] = archive
+        self.phase_archive, self.model = archives, model
+        swapping = 0
+        for member in self.members.values():
+            if member.phase == self.phase:
+                swapping += bool(member.replace_phase_archive(archives, model))
+        self.wake.set()
+        self._event('adapter_replaced', phase=self.phase, previous=previous, adapter=version, swapping=swapping)
+        return swapping
+
     async def cancel_remote_work(self, reason):
         """cancel_inflight_on_commit: every held farm cancels the work admitted under our lease. Returns
         {farm url: cancelled count, or None when that farm could not be told}."""

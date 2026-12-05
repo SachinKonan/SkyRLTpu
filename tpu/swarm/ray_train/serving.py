@@ -361,6 +361,7 @@ class Ingress:
         # Tracked generation tasks (a subset of inflight) and why a tracked task was cancelled, for the error the
         # caller sees (cancel_inflight_on_commit / lease cancel_work).
         self.generation_tasks = set()
+        self.generation_models = {}  # generation task -> the model (adapter) its request names
         # Each engine cancel we issue targets the current epoch and starts a new one; requests carry their
         # admission epoch to the engine (CANCEL_EPOCH_KEY), so only requests of a cancelled epoch are clean cancels.
         # Seeded from the clock, +1 per cancel: monotonic across ingress restarts, so an abandoned cancel_inflight(epoch)
@@ -815,6 +816,8 @@ class Ingress:
             result['acquire_protocol'] = 1
         if self.config.inference.external_pool_attestation:
             result['capabilities'] = await self.capabilities()
+        if self.hot_swap_ingress():
+            result['adapter_hot_swap'] = True
         if self.remote_only:
             result['remote_only'] = True
             result['leases'] = result['borrowing'].get('leases', [])
@@ -1236,6 +1239,58 @@ class Ingress:
         # caller disconnects. A successor lease must not race a late load ACK.
         return await self.track_operation(self.upload_adapter(request, lora_name, previous_lora_name))
 
+    def hot_swap_ingress(self):
+        """A model-level ingress (remote-only, no engines of its own, inference.max_loras > 1): an upload that names
+        previous_lora_name replaces that ONE adapter without ending the sampling phase (replace_adapter_hot)."""
+        return bool(self.remote_only and not self.engine_urls and self.config.inference.max_loras > 1
+                    and hasattr(self.borrower, 'replace_adapter'))
+
+    async def replace_adapter_hot(self, version, previous, target, identity, size):
+        """Per-adapter hot swap on a model-level ingress (tpu.momo MOMO-train: one adapter of the model got a new
+        version; the model's other adapters keep generating).
+
+        Only requests that name ``previous`` are touched: the ones still on this ingress are cancelled (their client
+        drained or abandoned them before publishing; nobody can use a group sampled from retired weights) and new
+        ones are refused once it is retired. The sampling phase stays open, admission stays open and requests of
+        the other committed adapters are neither cancelled nor refused. The borrower then swaps the adapter on
+        every leased farm (MultiRunBorrower.replace_adapter): a farm takes no new group while its groups in flight
+        finish, gets the upload with previous_lora_name, and serves again once it attests the new set. Requests
+        naming ``version`` wait in the queue until a farm holds it."""
+        reason = f'adapter {previous} replaced by {version}'
+        deadline = time.monotonic() + self.commit_drain_timeout_s
+        cancelled = 0
+        while True:
+            tasks = [task for task, model in self.generation_models.items() if model == previous and not task.done()]
+            if not tasks:
+                break
+            if time.monotonic() >= deadline:
+                emit(self.run / 'inference-events.jsonl', 'commit_drain_timeout', stage='hot_swap', version=version,
+                     previous=previous, active=len(tasks), seconds=self.commit_drain_timeout_s)
+                raise HTTPException(503, f'hot swap drain timed out: {len(tasks)} request(s) of {previous} still '
+                                         f'active after {self.commit_drain_timeout_s}s; nothing committed')
+            cancelled += self.cancel_tasks_once(tasks, reason)
+            await asyncio.wait(tasks, timeout=2)
+        await self.catalog.commit.remote(version, previous)
+        async with self.condition:
+            self.versions.discard(previous)
+            self.retired.add(previous)
+            self.versions.add(version)
+            self.version = version
+            self.condition.notify_all()
+        # Admitted between the last check and the retirement above (none can be admitted from here on).
+        cancelled += self.cancel_tasks_once(
+            [task for task, model in self.generation_models.items() if model == previous], reason)
+        swapping = self.borrower.replace_adapter(previous, version, target, model=version)
+        emit(self.run / "inference-events.jsonl", "adapter_replaced", version=version, previous=previous,
+             bytes=size, sha256=identity, requests_cancelled=cancelled, farms_swapping=swapping)
+        try:
+            (self.archives / (previous + ".tar")).unlink(missing_ok=True)
+        except OSError as exc:
+            emit(self.run / "inference-events.jsonl", "retired_archive_cleanup_error", version=previous,
+                 error=str(exc))
+        return {"lora_name": version, "loaded": [], "sha256": identity, "hot_swap": True,
+                "previous_lora_name": previous}
+
     async def upload_adapter(self, request, lora_name, previous_lora_name):
         if self.engine_models:
             raise HTTPException(400, "multi-model arena is inference-only")
@@ -1302,6 +1357,14 @@ class Ingress:
             # One reason for every cancel of this commit: cancel_generation_for_commit re-asks farms and reports
             # only on its first call per reason or when it cancelled something.
             reason = f'adapter commit {version}'
+            if previous_lora_name and self.hot_swap_ingress():
+                previous = validate()
+                identity, size = await receive()
+                if version in self.versions:
+                    # The replacement is committed already (a repeated upload whose first answer was lost).
+                    return {"lora_name": version, "loaded": [], "sha256": identity, "hot_swap": True}
+                validate()  # the upload was awaited: previous must still be the committed one
+                return await self.replace_adapter_hot(version, previous, target, identity, size)
             if commit_cancel:
                 # Authenticate and validate everything (the archive included) BEFORE cancelling anything: a stale
                 # owner or an invalid upload must never cancel the current owner's work.
@@ -1589,7 +1652,7 @@ class Ingress:
         # An HTTP disconnect must not make a still-running engine request
         # disappear from the drain count and allow a lease handoff underneath it.
         return await self.track_operation(run(), lease_id=lease_id, generation=method == 'generate',
-                                          on_done=never_started)
+                                          on_done=never_started, model=payload.get('model'))
 
     async def cancel_generation(self, reason):
         """Cancel every generation request queued or running on this ingress (not adapter uploads); their
@@ -1603,19 +1666,21 @@ class Ingress:
             emit(self.run / 'inference-events.jsonl', 'generation_cancelled', requests=count, reason=reason)
         return count
 
-    async def track_operation(self, operation, lease_id=None, *, generation=False, on_done=None):
+    async def track_operation(self, operation, lease_id=None, *, generation=False, on_done=None, model=None):
         task = asyncio.create_task(operation)
         if on_done is not None:
             task.add_done_callback(on_done)
         self.inflight.add(task)
         if generation:
             self.generation_tasks.add(task)
+            self.generation_models[task] = model
         if lease_id is not None:
             self.inflight_leases[task] = lease_id
 
         def done(completed):
             self.inflight.discard(completed)
             self.generation_tasks.discard(completed)
+            self.generation_models.pop(completed, None)
             self.inflight_leases.pop(completed, None)
             if completed in self.cancel_reasons:
                 # The awaiting caller reads the reason first; drop it afterwards even if no caller is left.

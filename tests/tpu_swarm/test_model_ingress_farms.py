@@ -30,6 +30,7 @@ class MultiLoraFarm(MultiFarm):
         super().__init__()
         self.max_loras = {}            # host -> advertised LoRA slots (default 3)
         self.uploads = []              # (host, farm adapter name)
+        self.replaced = []             # (host, previous farm name, new farm name)
         self.completions = []          # (host, farm adapter name)
         self.upload_gate = {}          # host -> Event the host's LAST (third) upload waits for
         self.generation_gate = None
@@ -60,6 +61,12 @@ class MultiLoraFarm(MultiFarm):
             sha, name = hashlib.sha256(body).hexdigest(), request.url.params['lora_name']
             assert sha == request.headers['X-Adapter-SHA256'] and name == f'borrow-{lease["lease_id"]}-{sha}'
             held = lease.setdefault('adapters', {})
+            previous = request.url.params.get('previous_lora_name')
+            if previous:                # explicit replacement (serving.upload_adapter of a multi-adapter lease farm)
+                if previous not in held and name not in held:
+                    return httpx.Response(409, text='previous adapter is not committed')
+                held.pop(previous, None)
+                self.replaced.append((host, previous, name))
             if name not in held and len(held) >= self.max_loras.get(host, 3):
                 return httpx.Response(409, text='adapter capacity reached; specify previous_lora_name')
             if len(held) == 2 and host in self.upload_gate:
@@ -306,4 +313,169 @@ def test_polled_groups_name_their_adapter_in_the_group_contract(tmp_path, monkey
             for contract in farm.contracts:
                 assert contract['adapter'] == contract['model'] and contract['model'].startswith('borrow-lease-farm')
             assert {c['model'].rsplit('-', 1)[1] for c in farm.contracts} == set(SHA.values())
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------- per-adapter hot swap (tpu.momo MOMO-train publish)
+
+NEW = b'trained s1 version 1 ' * 60
+NEW_SHA = hashlib.sha256(NEW).hexdigest()
+NEW_NAME = f'frozen-{NEW_SHA[:16]}'
+
+
+async def replace(http, previous, body=NEW, name=NEW_NAME):
+    return await http.post('/skyrl/v1/upload_lora_adapter', params={'lora_name': name, 'previous_lora_name': previous},
+                           content=body, headers={'X-Adapter-SHA256': hashlib.sha256(body).hexdigest()})
+
+
+def test_hot_swap_replaces_one_adapter_and_leaves_the_phase_and_the_other_adapters_alone(tmp_path, monkeypatch):
+    async def run():
+        async with model_ingress(tmp_path, monkeypatch) as (http, gateway, farm, events, cfg):
+            names = await commit_all(http)
+            assert (await http.get('/status')).json()['adapter_hot_swap'] is True
+            await begin(http, gateway, cfg)
+            payload = lambda model, i=0: dict(model=model, prompt=[1, 2, i], n=2, max_tokens=4)
+            # In flight when the new version arrives, four groups on each farm (three adapters on both): seven of
+            # the other adapters and one of s1.
+            farm.generation_gate = asyncio.Event()
+            others = [asyncio.create_task(http.post('/v1/completions', json=payload(names[k], 10 + i)))
+                      for i, k in enumerate(['s3', 's4', 's3', 's4', 's3', 's4', 's3'])]
+            old = asyncio.create_task(http.post('/v1/completions', json=payload(names['s1'], 20)))
+            await until(lambda: len(farm.completions) == 8)
+            assert len(gateway.borrower.held()) == 2
+            acquires, lease_ids = dict(farm.acquires), {h: o['lease_id'] for h, o in farm.owners.items()}
+            uploads = len(farm.uploads)
+            assert uploads == 6
+
+            swapped = await replace(http, names['s1'])
+            assert swapped.status_code == 200, swapped.text
+            assert swapped.json() == dict(lora_name=NEW_NAME, loaded=[], sha256=NEW_SHA, hot_swap=True,
+                                          previous_lora_name=names['s1'])
+            status = (await http.get('/status')).json()
+            assert status['borrowing']['phase'] == 'phase1' and not status['updating'], 'the phase stays open'
+            assert status['committed_adapters'] == sorted([NEW_NAME, names['s3'], names['s4']])
+            # Only the retired adapter's request was cancelled; a new one naming it is refused.
+            cancelled = await asyncio.wait_for(old, 5)
+            assert cancelled.status_code == 409 and 'replaced by' in cancelled.text
+            assert (await http.post('/v1/completions', json=payload(names['s1'], 21))).status_code == 409
+            assert not any(t.done() for t in others), "the other adapter's groups keep running"
+            # The farms swap only after their groups in flight finish: until then nothing new is sent to them, the
+            # new version's request waits, and nothing was uploaded.
+            fresh = [asyncio.create_task(http.post('/v1/completions', json=payload(NEW_NAME, 30 + i))) for i in range(3)]
+            peers = [asyncio.create_task(http.post('/v1/completions', json=payload(names['s4'], 40 + i))) for i in range(3)]
+            await asyncio.sleep(.3)
+            assert gateway.borrower.eligible_pools() == [] and farm.replaced == [] and len(farm.uploads) == uploads
+            assert not any(t.done() for t in fresh + peers)
+            assert set(gateway.borrower.phase_archive) == {NEW_NAME, names['s3'], names['s4']}
+
+            farm.generation_gate.set()
+            done = await asyncio.wait_for(asyncio.gather(*others), 10)
+            assert [r.status_code for r in done] == [200] * 7
+            assert all(r.json()['choices'][0]['text'].endswith(SHA[k])
+                       for r, k in zip(done, ['s3', 's4', 's3', 's4', 's3', 's4', 's3']))
+            got = await asyncio.wait_for(asyncio.gather(*fresh), 15)
+            got_peers = await asyncio.wait_for(asyncio.gather(*peers), 15)
+            assert all(r.status_code == 200 and r.json()['choices'][0]['text'].endswith(NEW_SHA) for r in got)
+            assert all(r.status_code == 200 and r.json()['choices'][0]['text'].endswith(SHA['s4']) for r in got_peers)
+            # Each farm: ONE upload, the new tar over the old s1, under the SAME lease; nothing else uploaded again.
+            assert sorted(farm.replaced) == sorted((h, f'borrow-lease-{h}-{SHA["s1"]}', f'borrow-lease-{h}-{NEW_SHA}')
+                                                   for h in ('farm1', 'farm2'))
+            assert len(farm.uploads) == uploads + 2 and farm.acquires == acquires
+            assert {h for h, m in farm.completions[8:] if m.endswith(NEW_SHA)} <= {'farm1', 'farm2'}
+            assert not any(m.endswith(SHA['s1']) for _, m in farm.completions[8:]), 'the old version is never served again'
+            assert [f for e, f in events if e == 'borrow_adapter_replaced'][0]['swapping'] == 2
+            assert not any(e in ('borrow_remote_group_requeued', 'remote_group_requeued') for e, _ in events)
+            # The same upload again (its answer was lost): accepted, nothing swapped twice.
+            again = await replace(http, names['s1'])
+            assert again.status_code == 200 and again.json()['hot_swap'] is True
+            assert len(farm.uploads) == uploads + 2 and (await http.get('/status')).json()['borrowing']['phase'] == 'phase1'
+            del lease_ids
+            # A previous the ingress does not have is refused; nothing changes.
+            other = b'some other tar ' * 40
+            bad = await replace(http, 'frozen-' + '0' * 16, body=other,
+                                name='frozen-' + hashlib.sha256(other).hexdigest()[:16])
+            assert bad.status_code == 409
+            assert (await http.get('/status')).json()['committed_adapters'] == sorted([NEW_NAME, names['s3'], names['s4']])
+    asyncio.run(run())
+
+
+def test_farm_leased_after_a_hot_swap_gets_the_new_set_and_a_phase_begun_later_too(tmp_path, monkeypatch):
+    async def run():
+        async with model_ingress(tmp_path, monkeypatch) as (http, gateway, farm, events, cfg):
+            names = await commit_all(http)
+            await begin(http, gateway, cfg)
+            payload = lambda model, i=0: dict(model=model, prompt=[1, 2, i], n=2, max_tokens=4)
+            farm.generation_gate = asyncio.Event()
+            one = asyncio.create_task(http.post('/v1/completions', json=payload(names['s3'])))
+            await until(lambda: len(farm.completions) == 1)
+            assert len(gateway.borrower.held()) == 1, 'one group: one farm'
+            first = gateway.borrower.held()[0].url.rsplit('/', 1)[1]
+            assert (await replace(http, names['s1'])).status_code == 200
+            # Demand for a second farm while the first waits for its group: it is leased with the NEW set from the
+            # start (no replacement there) and serves at once.
+            tasks = [asyncio.create_task(http.post('/v1/completions', json=payload(m, i)))
+                     for i, m in enumerate([NEW_NAME, names['s3'], names['s4'], NEW_NAME, names['s3'], names['s4']], 1)]
+            await until(lambda: len(farm.completions) >= 5, 15)
+            second = next(h for h in farm.owners if h != first)
+            assert {h for h, _ in farm.completions[1:]} == {second} and farm.replaced == []
+            assert {n.rsplit('-', 1)[1] for h, n in farm.uploads if h == second} == {NEW_SHA, SHA['s3'], SHA['s4']}
+            farm.generation_gate.set()
+            results = await asyncio.wait_for(asyncio.gather(one, *tasks), 15)
+            assert all(r.status_code == 200 for r in results)
+            assert results[1].json()['choices'][0]['text'].endswith(NEW_SHA)
+            assert all(h == first for h, _, _ in farm.replaced)
+            # Phase ends (farms released), a replace outside a phase, then a new phase: its farms get the current set.
+            assert (await http.post('/skyrl/v1/borrowing/end', json={'phase_id': 'phase1'})).status_code == 200
+            await until(lambda: farm.owners == {})
+            newer = b'trained s3 version 1 ' * 60
+            newer_sha = hashlib.sha256(newer).hexdigest()
+            r = await replace(http, names['s3'], body=newer, name=f'frozen-{newer_sha[:16]}')
+            assert r.status_code == 200 and r.json()['hot_swap'] is True
+            before = len(farm.uploads)
+            opened = await http.post('/skyrl/v1/borrowing/begin', json={'phase_id': 'phase2', 'expected_n': 2})
+            assert opened.status_code == 200
+            got = await http.post('/v1/completions', json=payload(f'frozen-{newer_sha[:16]}', 50))
+            assert got.status_code == 200 and got.json()['choices'][0]['text'].endswith(newer_sha)
+            host = farm.completions[-1][0]
+            assert {n.rsplit('-', 1)[1] for h, n in farm.uploads[before:] if h == host} == {NEW_SHA, newer_sha, SHA['s4']}
+    asyncio.run(run())
+
+
+def test_hot_swap_during_a_farms_first_publication_ends_with_the_new_set_under_the_same_lease(tmp_path, monkeypatch):
+    async def run():
+        async with model_ingress(tmp_path, monkeypatch, urls=('http://farm1',),
+                                 external_pool_target_leases=1) as (http, gateway, farm, events, cfg):
+            names = await commit_all(http)
+            farm.upload_gate = {'farm1': asyncio.Event()}
+            await begin(http, gateway, cfg)
+            payload = lambda model, i=0: dict(model=model, prompt=[1, 2, i], n=2, max_tokens=4)
+            waiting = asyncio.create_task(http.post('/v1/completions', json=payload(names['s3'])))
+            await until(lambda: len(farm.uploads) == 2)        # the farm's third upload is in progress
+            assert (await replace(http, names['s1'])).status_code == 200
+            fresh = asyncio.create_task(http.post('/v1/completions', json=payload(NEW_NAME, 1)))
+            await asyncio.sleep(.2)
+            assert gateway.borrower.eligible_pools() == [] and not waiting.done()
+            farm.upload_gate.pop('farm1').set()
+            a, b = await asyncio.wait_for(asyncio.gather(waiting, fresh), 15)
+            assert a.status_code == 200 and a.json()['choices'][0]['text'].endswith(SHA['s3'])
+            assert b.status_code == 200 and b.json()['choices'][0]['text'].endswith(NEW_SHA)
+            assert farm.acquires == {'farm1': 1}, 'the lease was kept'
+            assert not any(e == 'borrow_unavailable' for e, _ in events)
+    asyncio.run(run())
+
+
+def test_single_adapter_ingress_does_not_hot_swap(tmp_path, monkeypatch):
+    """max_loras 1 (every per-adapter ingress): no adapter_hot_swap in /status; an upload replaces the committed
+    adapter the old way (the phase ends)."""
+    async def run():
+        async with model_ingress(tmp_path, monkeypatch, max_loras=1) as (http, gateway, farm, events, cfg):
+            name = f'frozen-{SHA["s1"][:16]}'
+            assert (await http.post('/skyrl/v1/upload_lora_adapter', params={'lora_name': name}, content=TARS['s1'],
+                                    headers={'X-Adapter-SHA256': SHA['s1']})).status_code == 200
+            assert 'adapter_hot_swap' not in (await http.get('/status')).json()
+            assert (await http.post('/skyrl/v1/borrowing/begin', json={'phase_id': 'p', 'expected_n': 2})).status_code == 200
+            r = await replace(http, name)
+            assert r.status_code == 200 and 'hot_swap' not in r.json()
+            status = (await http.get('/status')).json()
+            assert status['borrowing']['phase'] is None and status['committed_adapters'] == [NEW_NAME]
     asyncio.run(run())
