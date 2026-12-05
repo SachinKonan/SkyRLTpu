@@ -31,6 +31,7 @@ class MultiLoraFarm(MultiFarm):
         self.max_loras = {}            # host -> advertised LoRA slots (default 3)
         self.uploads = []              # (host, farm adapter name)
         self.replaced = []             # (host, previous farm name, new farm name)
+        self.cancel_events, self.cancel_calls, self.no_cancel = {}, [], set()
         self.completions = []          # (host, farm adapter name)
         self.upload_gate = {}          # host -> Event the host's LAST (third) upload waits for
         self.generation_gate = None
@@ -97,6 +98,14 @@ class MultiLoraFarm(MultiFarm):
             return httpx.Response(200, json={'request_id': request_id, 'state': 'done', 'result': {'choices': [
                 {'index': i, 'text': payload['model'], 'token_ids': [3], 'finish_reason': 'stop'}
                 for i in range(payload.get('n', 1))]}})
+        if path == '/skyrl/v1/lease/cancel_work':
+            if host in self.no_cancel:
+                return httpx.Response(404, json={})
+            lease = self.owners[host]
+            assert request.headers['X-Lease-ID'] == lease['lease_id']
+            self.cancel_calls.append((host, json.loads(request.content).get('reason')))
+            self.cancel_events.setdefault(host, asyncio.Event()).set()
+            return httpx.Response(200, json={'cancelled': 1, 'lease_id': lease['lease_id'], 'active': 0})
         if path == '/v1/completions':
             lease = self.owners[host]
             assert request.headers['X-Lease-ID'] == lease['lease_id']
@@ -104,7 +113,15 @@ class MultiLoraFarm(MultiFarm):
             assert payload['model'] in lease['adapters'], 'the farm serves only adapters loaded under this lease'
             self.completions.append((host, payload['model']))
             if self.generation_gate:
-                await self.generation_gate.wait()
+                # (a farm told to cancel this lease's work fails the group; serving.lease_cancel_work)
+                gate = asyncio.ensure_future(self.generation_gate.wait())
+                cancel = asyncio.ensure_future(self.cancel_events.setdefault(host, asyncio.Event()).wait())
+                done, pending = await asyncio.wait({gate, cancel}, return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+                if cancel in done:
+                    self.cancel_events[host] = asyncio.Event()
+                    return httpx.Response(409, json={'detail': 'cancelled by the lease owner'})
             return httpx.Response(200, json={'choices': [{'index': i, 'text': payload['model'], 'token_ids': [3]}
                                                          for i in range(payload.get('n', 1))]})
         return await super().__call__(request)
@@ -461,6 +478,70 @@ def test_hot_swap_during_a_farms_first_publication_ends_with_the_new_set_under_t
             assert b.status_code == 200 and b.json()['choices'][0]['text'].endswith(NEW_SHA)
             assert farm.acquires == {'farm1': 1}, 'the lease was kept'
             assert not any(e == 'borrow_unavailable' for e, _ in events)
+    asyncio.run(run())
+
+
+def test_hot_swap_drain_is_bounded_then_the_sibling_groups_are_cancelled_there_and_generated_again(tmp_path,
+                                                                                                    monkeypatch):
+    """A sibling adapter's group that outlives SKYRL_ADAPTER_SWAP_DRAIN_SECONDS (a long or hung generation) no
+    longer holds the swap: the farm cancels it, the swap goes through under the same lease, and the ingress
+    generates that group again; its client sees one (later) 200."""
+    async def run():
+        monkeypatch.setenv('SKYRL_ADAPTER_SWAP_DRAIN_SECONDS', '0.5')
+        async with model_ingress(tmp_path, monkeypatch, urls=('http://farm1',),
+                                 external_pool_target_leases=1) as (http, gateway, farm, events, cfg):
+            names = await commit_all(http)
+            await begin(http, gateway, cfg)
+            payload = lambda model, i=0: dict(model=model, prompt=[1, 2, i], n=2, max_tokens=4)
+            farm.generation_gate = asyncio.Event()             # not set: the sibling group would run forever
+            sibling = asyncio.create_task(http.post('/v1/completions', json=payload(names['s3'], 1)))
+            try:
+                await until(lambda: len(farm.completions) == 1)
+                assert (await replace(http, names['s1'])).status_code == 200
+                fresh = asyncio.create_task(http.post('/v1/completions', json=payload(NEW_NAME, 2)))
+                await until(lambda: farm.replaced, 15)         # the bound passed, the group was cancelled, the swap ran
+                assert farm.cancel_calls and 'adapter swap' in farm.cancel_calls[0][1]
+                assert any(e == 'borrow_adapter_swap_drain_timeout' for e, _ in events)
+                assert not sibling.done(), 'the client of the cancelled group is not failed: its group is requeued'
+                await until(lambda: len(farm.completions) == 3, 15)    # the sibling again + the new adapter's group
+            finally:
+                farm.generation_gate.set()
+            a, b = await asyncio.wait_for(asyncio.gather(sibling, fresh), 15)
+            assert a.status_code == 200 and a.json()['choices'][0]['text'].endswith(SHA['s3'])
+            assert b.status_code == 200 and b.json()['choices'][0]['text'].endswith(NEW_SHA)
+            assert [m.rsplit('-', 1)[1] for _, m in farm.completions].count(SHA['s3']) == 2, 'generated again, whole'
+            assert farm.acquires == {'farm1': 1}, 'the lease was kept'
+    asyncio.run(run())
+
+
+def test_hot_swap_drain_timeout_on_a_farm_that_cannot_cancel_gives_the_farm_up(tmp_path, monkeypatch):
+    """A farm that does not answer lease/cancel_work: the swap gives that lease up (it is leased again later with
+    the new set, as any lost farm); nothing is uploaded over running groups and the group's client is not failed."""
+    async def run():
+        monkeypatch.setenv('SKYRL_ADAPTER_SWAP_DRAIN_SECONDS', '0.5')
+        async with model_ingress(tmp_path, monkeypatch, urls=('http://farm1',),
+                                 external_pool_target_leases=1) as (http, gateway, farm, events, cfg):
+            names = await commit_all(http)
+            farm.no_cancel.add('farm1')
+            await begin(http, gateway, cfg)
+            payload = lambda model, i=0: dict(model=model, prompt=[1, 2, i], n=2, max_tokens=4)
+            farm.generation_gate = asyncio.Event()
+            sibling = asyncio.create_task(http.post('/v1/completions', json=payload(names['s3'], 1)))
+            try:
+                await until(lambda: len(farm.completions) == 1)
+                assert (await replace(http, names['s1'])).status_code == 200
+                await until(lambda: any(e == 'borrow_adapter_swap_drain_timeout' for e, _ in events), 15)
+                await until(lambda: any(e == 'borrow_unavailable' for e, _ in events), 15)   # that lease is given up
+                cancelled = [f for e, f in events if e == 'borrow_adapter_swap_groups_cancelled']
+                assert cancelled and cancelled[0]['cancelled'] is None, 'the farm could not be told'
+                assert farm.replaced == [], 'nothing was loaded over the running group under the old lease'
+                assert not (sibling.done() and sibling.result().status_code != 200), 'its client is not failed'
+            finally:
+                farm.generation_gate.set()
+                sibling.cancel()
+                await asyncio.gather(sibling, return_exceptions=True)
+                # (the client is gone: end the phase with its queued generation, as tpu.momo does at a stop)
+                await http.post('/skyrl/v1/borrowing/end', json={'phase_id': 'phase1', 'cancel_generation': True})
     asyncio.run(run())
 
 
