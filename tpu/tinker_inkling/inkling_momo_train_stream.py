@@ -101,6 +101,23 @@ CREATE_STALL_S = float(os.environ.get('INKLING_TRAIN_CREATE_STALL_S', 3600))
 # one-training-client-per-key limit. The client is a fresh LoRA (same rank) that loads the current state WITH optimizer;
 # samplers it saves are published as before, so the free keys keep sampling. Unset = resume the state's own (free) run.
 TRAIN_BASE_MODEL = os.environ.get('INKLING_TRAIN_BASE_MODEL')
+# 12-05 (user-approved): FREE-BASE MIRROR of every paid update. After a successful /train the new paid state is loaded into a
+# NEW short-lived free-base LoRA client on a free key (load_state must be a client's first call), saved as a sampler,
+# published, checked against the paid sampler (logprobs on PARITY_N fixed tokens must be bit-identical) and the session is
+# closed in finally. The MIRROR path becomes the version's sampler_path (what /train returns and MOMO samples): sampling a
+# free-base sampler bills $0 on any key, so the paid keys can carry it. One retry on another free key; then the paid
+# sampler serves that version (logged, restricted to PAID_KEYS). Mirrors run serially per free key (host-wide flock),
+# spread over MIRROR_KEYS by adapter; the newest MIRROR_KEEP mirrors per adapter are kept, older ones deleted.
+# Tested on tinker SDK 0.39.0 (load_state is marked deprecated there: pin the SDK).
+MIRROR = os.environ.get('INKLING_MIRROR') == '1'
+MIRROR_BASE = os.environ.get('INKLING_MIRROR_BASE', 'thinkingmachines/Inkling-2-Mini:peft:65536:free')
+MIRROR_KEYS = [k for k in os.environ.get('INKLING_MIRROR_KEYS', 'HARISH,KARTHU,JON,3').split(',') if k]
+MIRROR_TIMEOUT_S = float(os.environ.get('INKLING_MIRROR_TIMEOUT_S', 300))       # per attempt (create + load + save + publish)
+MIRROR_LOCK_WAIT_S = float(os.environ.get('INKLING_MIRROR_LOCK_WAIT_S', 600))  # waiting for a free mirror key
+MIRROR_LOCK_DIR = os.environ.get('INKLING_MIRROR_LOCK_DIR', '/dev/shm/inkling-mirror-locks')
+MIRROR_KEEP = int(os.environ.get('INKLING_MIRROR_KEEP', 2))                     # current + previous
+PARITY_N = int(os.environ.get('INKLING_MIRROR_PARITY_TOKENS', 256))
+PAID_KEYS = {k for k in os.environ.get('INKLING_PAID_KEYS', '1,2').split(',') if k}
 
 
 class SampleStall(Exception):
@@ -319,6 +336,18 @@ class Trainer:
         self.counts['streamed'] = len(persisted)
         # A restart mid-version: the new process's client holds none of the persisted groups -> rebuild at /train.
         self.dirty = bool(persisted)
+        # 12-05 mirror bookkeeping: which sampler paths are free-base (any key) vs paid-base (PAID_KEYS only)
+        self._free_paths, self._paid_paths, self._base_cache, self.last_mirror = set(), set(), {}, None
+        self._owner_only = {}               # unpublished paid sampler -> the only key that can read it
+        for r in self._rows():
+            if 'jobs_key' in r and not r.get('skipped') and r.get('paid_sampler_path'):
+                self._paid_paths.add(r['paid_sampler_path'])
+                if (r.get('mirror') or {}).get('ok'):
+                    self._free_paths.add(r['sampler_path'])
+                self.last_mirror = r.get('mirror')
+            if ('jobs_key' in r and not r.get('skipped') and TRAIN_BASE_MODEL and r.get('sampler_key')
+                    and r['sampler_path'] not in self._free_paths and not self._published_ok(r['sampler_path'])):
+                self._owner_only[r['sampler_path']] = r['sampler_key']
 
     # ---------- persistence ----------
     def _rows(self):
@@ -443,8 +472,10 @@ class Trainer:
 
         watch = _SampleWatch()
 
+        allowed = await self._allowed_keys(sampler_path)
+
         async def one_parent(idx, parent):
-            k = S._pick_key(sampler_path, api_key)
+            k = S._pick_key(sampler_path, api_key, allowed)
             S._inflight_add(k, n)
             watch.keys.add(k)
             try:
@@ -901,6 +932,26 @@ class Trainer:
         raise TrainStall(f'/train optim/save stalled on 3 keys; the retry rebuilds v{self.update}')
 
     async def _commit(self, row, st, sp, nxt, c):
+        served, m = sp.path, None
+        if TRAIN_BASE_MODEL:
+            row['sampler_key'] = self.owner_key               # the org that owns this version's paid sampler
+            self._paid_paths.add(sp.path)
+        if MIRROR and TRAIN_BASE_MODEL:
+            # Before the durable record, so the row names the path MOMO will sample (a crash here = the retry steps v again,
+            # as for any crash before the append). Sampling meanwhile continues on v (stale / search-only, as during any
+            # /train); never raises.
+            if self.publish and await self._publish(st.path, rotation=False):   # the free key must be able to load it
+                m = await self._mirror(st.path, sp.path, nxt)
+            else:
+                m = dict(ok=False, why='paid state not published (needs --publish)')
+            if m.get('ok'):
+                served = m['path']
+            else:
+                _log(f'MIRROR FALLBACK update {nxt}: serving the PAID sampler {sp.path} on {sorted(PAID_KEYS)} ({m})')
+            row.update(sampler_path=served, paid_sampler_path=sp.path, mirror=m)
+            if m.get('ok'):
+                self._free_paths.add(served)
+            self.last_mirror = m
         try:
             self._append(row)                             # durable record FIRST ...
         except BaseException:
@@ -908,22 +959,190 @@ class Trainer:
             self.dirty = True
             _log('/train ledger append failed: client discarded; the retry rebuilds and steps again')
             raise
-        self.update, self.state_path, self.sampler_path = nxt, st.path, sp.path   # ... then the bump
+        self.update, self.state_path, self.sampler_path = nxt, st.path, served   # ... then the bump
         self.counts = self._fresh_counts()                # v+1: empty accumulator on the stepped client
         self.dirty = False
         self.late_pending = False                         # late groups of v are discarded with v's directory
         if self.publish:
-            ok = await self._publish(sp.path)
+            if served != sp.path:                         # mirror: published by its free key in _mirror_once
+                _add_published(served)
+                await self._publish(sp.path, rotation=False)   # paid sampler: public for audit, never in the rotation
+                ok = True
+            else:
+                ok = await self._publish(sp.path)
+                if not ok and TRAIN_BASE_MODEL:
+                    self._owner_only[sp.path] = self.owner_key
+                    _log(f'paid sampler {sp.path} NOT published: served only on its owner key {self.owner_key}')
             row['published'] = ok
-            self._append(dict(event='published', sampler_path=sp.path, ok=ok, at=_now()))
+            self._append(dict(event='published', sampler_path=served, ok=ok, at=_now()))
             # 2026-11-30: also publish the training STATE (not a sampling target, so not added to the
             # rotation file) so the trainer can be moved to another key's org without a manual publish.
             st_ok = await self._publish(st.path, rotation=False)
             self._append(dict(event='published_state', state_path=st.path, ok=st_ok, at=_now()))
+        elif TRAIN_BASE_MODEL and served == sp.path:              # never published: only the owner key can read it
+            self._owner_only[sp.path] = self.owner_key
         _log(f'/train update {nxt}: {c["streamed"]} streamed groups, {c["datums"]} datums '
              f'(stale {c["stale"]}, late {c["late"]}, constant {c["constant"]}), {row["seconds"]}s -> '
-             f'{sp.path} (published={row["published"]})')
+             f'{served} (published={row["published"]})')
+        if m and m.get('ok'):
+            asyncio.ensure_future(self._prune_mirrors())
         return row
+
+    # ---------- 12-05: free-base mirror ----------
+    async def _allowed_keys(self, path):
+        """None (any rotation key) for free-base samplers; PAID_KEYS for paid-base ones (sampling bills the sampling
+        key's org: a paid-base sampler on a free org bills that org or 402s)."""
+        if path in self._owner_only:
+            return {self._owner_only[path]}
+        return set(PAID_KEYS) if await self._is_paid(path) else None
+
+    async def _is_paid(self, path):
+        if path in self._free_paths:
+            return False
+        if path in self._paid_paths:
+            return True
+        if path not in self._base_cache:
+            import tinker
+            try:
+                rc = tinker.ServiceClient(api_key=S._resolve_key(self.owner_key)).create_rest_client()
+                run = await rc.get_training_run_by_tinker_path_async(path)
+                self._base_cache[path] = ':free' not in (getattr(run, 'base_model', '') or '')
+            except Exception as e:  # noqa: BLE001
+                self._base_cache[path] = True                  # unknown -> treat as paid (paid keys only): safe
+                _log(f'base model of {path} unknown ({type(e).__name__}: {str(e)[:120]})')
+            _log(f'sampler {path}: {"PAID-base -> keys " + str(sorted(PAID_KEYS)) if self._base_cache[path] else "free-base"}')
+        return self._base_cache[path]
+
+    async def _mirror_lock(self, exclude):
+        """Host-wide flock on one free mirror key (serial per key across all shims), preferring this adapter's slot in
+        MIRROR_KEYS; skips keys a live trainer claims. (key, fd) or (None, None) after MIRROR_LOCK_WAIT_S."""
+        keys = [k for k in MIRROR_KEYS if k not in exclude]
+        if not keys:
+            return None, None
+        os.makedirs(MIRROR_LOCK_DIR, exist_ok=True)
+        off = int(hashlib.sha1(self.tag.encode()).hexdigest(), 16) % len(keys)
+        order = keys[off:] + keys[:off]
+        deadline = time.time() + MIRROR_LOCK_WAIT_S
+        while True:
+            for k in order:
+                cl = _read_claim(os.path.join(CLAIM_DIR, k))
+                if cl.get('pid') and cl['pid'] != os.getpid() and _pid_alive(int(cl['pid'])):
+                    continue                                   # a trainer of ours holds this key's training slot
+                fd = os.open(os.path.join(MIRROR_LOCK_DIR, k), os.O_CREAT | os.O_RDWR, 0o644)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return k, fd
+                except OSError:
+                    os.close(fd)
+            if time.time() > deadline:
+                return None, None
+            await asyncio.sleep(3)
+
+    async def _mirror_once(self, key, state_path, nxt):
+        """NEW free-base client on KEY: load_state(paid state) -> sampler -> publish. The session is ALWAYS closed."""
+        import tinker
+        sc = tinker.ServiceClient(api_key=S._resolve_key(key))
+        status = 'errored'
+        try:
+            rank = int(self.env.get('LORA_RANK') or os.environ.get('INKLING_TRAIN_LORA_RANK') or 32)
+            tc = await sc.create_lora_training_client_async(base_model=MIRROR_BASE, rank=rank)
+            await (await tc.load_state_async(state_path)).result_async()
+            name = f'mirror-{self.tag}-{nxt:04d}-{int(time.time())}'
+            sp = await (await tc.save_weights_for_sampler_async(name)).result_async()
+            try:
+                await sc.create_rest_client().publish_checkpoint_from_tinker_path_async(sp.path)
+            except Exception as e:  # noqa: BLE001
+                if '409' not in str(e) and 'already' not in str(e).lower():
+                    raise
+            status = 'success'
+            return sp.path
+        except asyncio.CancelledError:
+            status = 'interrupted'
+            raise
+        finally:
+            try:
+                await asyncio.shield(asyncio.wait_for(_aw(sc.close(status, detail=f'train-ink mirror {self.tag} u{nxt}')), 60))
+            except BaseException as e:  # noqa: BLE001
+                _log(f'MIRROR session close on {key} failed: {type(e).__name__}: {str(e)[:150]}')
+
+    async def _parity(self, paid_path, mirror_path):
+        """Logprobs of PARITY_N fixed pseudo-random tokens, paid sampler vs mirror (both on the paid owner key; the
+        mirror bills $0). ok only if bit-identical."""
+        import random
+        from tinker import types
+        rnd = random.Random(20261205)
+        toks = [rnd.randrange(1000, 150000) for _ in range(PARITY_N)]
+        try:
+            inp = types.ModelInput.from_ints(toks)
+            a = await (await S._sampling_client(paid_path, self.owner_key)).compute_logprobs_async(inp)
+            b = await (await S._sampling_client(mirror_path, self.owner_key)).compute_logprobs_async(inp)
+        except Exception as e:  # noqa: BLE001
+            return dict(ok=False, error=f'{type(e).__name__}: {str(e)[:150]}')
+        d = [abs(x - y) for x, y in zip(a, b) if x is not None and y is not None]
+        h = hashlib.sha1(json.dumps([x for x in b if x is not None]).encode()).hexdigest()[:12]
+        return dict(ok=bool(d) and len(a) == len(b) and max(d) == 0.0, tokens=len(d),
+                    max_abs_diff=max(d) if d else None, hash=h)
+
+    async def _delete_ckpt(self, key, path):
+        import tinker
+        sc = tinker.ServiceClient(api_key=S._resolve_key(key))
+        try:
+            await sc.create_rest_client().delete_checkpoint_from_tinker_path_async(path)
+            return True
+        except Exception as e:  # noqa: BLE001
+            _log(f'MIRROR delete {path} on {key} failed: {type(e).__name__}: {str(e)[:150]}')
+            return '404' in str(e)
+        finally:
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(_aw(sc.close('success', detail='train-ink mirror prune')), 60)
+
+    async def _mirror(self, state_path, paid_path, nxt):
+        """Never raises (except cancellation). {ok, path, key, seconds, parity, tries}."""
+        t0, tries = time.time(), []
+        for _attempt in range(2):                         # one retry, on another free key
+            key, fd = await self._mirror_lock({t['key'] for t in tries if t.get('key')})
+            if key is None:
+                tries.append(dict(key=None, error=f'no free mirror key within {MIRROR_LOCK_WAIT_S:.0f}s'))
+                break
+            t1 = time.time()
+            try:
+                path = await asyncio.wait_for(self._mirror_once(key, state_path, nxt), MIRROR_TIMEOUT_S)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001  (incl. timeout, deprecated-API break)
+                tries.append(dict(key=key, error=f'{type(e).__name__}: {str(e)[:200]}', seconds=round(time.time() - t1, 1)))
+                _log(f'MIRROR update {nxt} on {key} failed: {tries[-1]}')
+                continue
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+            par = await self._parity(paid_path, path)
+            if par.get('ok'):
+                m = dict(ok=True, path=path, key=key, seconds=round(time.time() - t0, 1),
+                         mirror_seconds=round(time.time() - t1, 1), parity=par, tries=tries)
+                _log(f'MIRROR update {nxt}: {path} on {key} in {m["seconds"]}s, parity {par["tokens"]} tokens '
+                     f'max|diff| {par["max_abs_diff"]} hash {par["hash"]}')
+                return m
+            tries.append(dict(key=key, error=f'PARITY FAIL {par}', path=path))
+            _log(f'MIRROR PARITY FAIL update {nxt} on {key}: {par} (mirror deleted, not served)')
+            await self._delete_ckpt(key, path)
+        return dict(ok=False, seconds=round(time.time() - t0, 1), tries=tries)
+
+    async def _prune_mirrors(self):
+        """Keep the newest MIRROR_KEEP served mirrors of this adapter; delete older ones on their own free keys."""
+        try:
+            rows = self._rows()
+            done = {r.get('path') for r in rows if r.get('event') == 'mirror_pruned' and r.get('ok')}
+            served = [r['mirror'] for r in rows if 'jobs_key' in r and not r.get('skipped')
+                      and (r.get('mirror') or {}).get('ok')]
+            for m in served[:-MIRROR_KEEP]:
+                if m['path'] in done:
+                    continue
+                ok = await self._delete_ckpt(m['key'], m['path'])
+                self._append(dict(event='mirror_pruned', path=m['path'], key=m['key'], ok=ok, at=_now()))
+        except Exception as e:  # noqa: BLE001
+            _log(f'MIRROR prune failed: {type(e).__name__}: {str(e)[:200]}')
 
     async def _publish(self, path, rotation=True):
         import tinker
@@ -979,7 +1198,8 @@ def serve(args):
                                       adapter=args.adapter_name, tag=trainer.tag, state_path=trainer.state_path,
                                       streaming=trainer.stream_open, dirty=trainer.dirty, counts=trainer.counts,
                                       persisted_groups=len(list(trainer._vdir().glob('*.pkl'))),
-                                      jobs_stored=len(list((trainer.store / 'jobs').glob('*.json')))))
+                                      jobs_stored=len(list((trainer.store / 'jobs').glob('*.json'))),
+                                      mirror=dict(enabled=MIRROR and bool(TRAIN_BASE_MODEL), last=trainer.last_mirror)))
             else:
                 self._reply(404, {'error': 'unknown path'})
 
@@ -1022,7 +1242,9 @@ def serve(args):
             pass
     _log(f'serving {args.problem} on 127.0.0.1:{args.port}; tag {args.tag}; adapter {args.adapter_name}; '
          f'resume state {trainer.state_path}; update {trainer.update}; publish={args.publish}')
-    ThreadingHTTPServer(('127.0.0.1', args.port), H).serve_forever()
+    class _Server(ThreadingHTTPServer):
+        request_queue_size = 128     # 12-05: v8 sends one /sample per parent (bursts of 16+ connects; default backlog 5)
+    _Server(('127.0.0.1', args.port), H).serve_forever()
 
 
 async def _make(args):

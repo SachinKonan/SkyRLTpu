@@ -226,11 +226,16 @@ def _global_inflight() -> dict:
     return tot
 
 
-def _pick_key(sampler_path: str, requested: str) -> str:
+def _pick_key(sampler_path: str, requested: str, allowed=None) -> str:
     """Spread published adapters over all keys: the key with the fewest samples in flight ON THIS HOST (all shims;
     ties -> the requested key), skipping keys at/over INFLIGHT_CAP unless every key is. Unpublished adapters stay on the
-    requested (owner) key -- other keys get 404 for them."""
+    requested (owner) key -- other keys get 404 for them. ALLOWED (12-05): only these keys (e.g. paid-base samplers stay
+    on the paid keys: sampling bills the sampling key's org)."""
     published, keys = _rotation()
+    if allowed is not None:
+        keys = [k for k in keys if k in allowed]
+        if requested not in allowed:
+            requested = sorted(allowed)[0]
     if sampler_path not in published or not keys:
         return requested
     # Only keys in the rotation (2026-11-30: a throttled owner key can be left out; it used to be returned whenever it
@@ -371,7 +376,9 @@ def serve(problem: str, port: int, env_txt: str | None = None, overrides: dict |
 
         def log_message(self, *a):
             pass
-    ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()
+    class _Server(ThreadingHTTPServer):
+        request_queue_size = 128     # 12-05: v8 sends one /sample per parent (bursts of 16+ connects; default backlog 5)
+    _Server(('127.0.0.1', port), H).serve_forever()
 
 
 if __name__ == '__main__':
