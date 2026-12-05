@@ -98,9 +98,13 @@ MOMO-train; everything above is unchanged for the other selectors):
 
 MOMO v8, commit 'group' (RunConfig.commit, spec `commit`; default 'job' = everything above, unchanged). v7 selector,
 no tree_schedule:
-    a job is still the DISPATCH and BUDGET unit (parents_per_job slots x children, one jobs.jsonl row), but no longer
-    the commit unit. Every parent slot runs as its own expand (one group; id '<job ext>.p<slot>') and COMMITS the
-    moment its children are all graded (_commit_group): Pool.commit of that one result (top-k children, n / T / m /
+    a job is still the DRAW and BUDGET unit (parents_per_job slots x children, one jobs.jsonl row), but no longer
+    the start or the commit unit. The draw is v7's and is final (same parents, same adapters, never redrawn or
+    reassigned: no load balancing). Every parent slot then STARTS on its own, as soon as its own adapter and model
+    have room and the model is not in backoff (oldest drawn slot first; a job never waits whole for its fullest
+    model), while the job's other slots keep waiting with their pending marks and their budget. max_outstanding
+    counts jobs with a slot waiting or running. Every slot runs as its own expand (one group; id
+    '<job ext>.p<slot>') and COMMITS the moment its children are all graded (_commit_group): Pool.commit of that one result (top-k children, n / T / m /
     tree_T, dedup: unchanged semantics), the selector's win / loss for its (tree, adapter), the parent's pending
     mark released, its room on the adapter / model freed, completed_programs + children. Every later draw (the elite
     slot and PUCT read the live pool) sees it, also draws of jobs that start while this job's slower groups still
@@ -274,6 +278,8 @@ class Job:
     # job's row and the checkpoint need of it); None in commit 'job'
     slot_done: list | None = None
     slot_rec: list | None = None
+    slot_started: list | None = None     # per slot: wall clock when it started (None while it waits for room)
+    started: bool = False                # its first slot has started (dispatched_at / wait_seconds are set then)
 
 
 class _Hooks:
@@ -516,6 +522,8 @@ class MomoRunner:
         self.groups_done = 0                     # committed parent groups (checkpointed)
         self.open_jobs: dict[str, Job] = {}      # jobs with some but not all groups committed (checkpointed)
         self.refill: list[Job] = []              # --resume: such jobs, whose uncommitted slots are drawn again first
+        self.wait_slots: list[tuple[Job, int]] = []   # drawn parent slots waiting for room, oldest first
+        self.running_slots = 0                   # parent slots started and not back yet
 
     def ext_id(self, job_id: str) -> str:
         base = f'{self.incarnation}:{job_id}'
@@ -699,7 +707,25 @@ class MomoRunner:
         return [i for i in range(len(job.parents)) if job.slot_done is None or not job.slot_done[i]]
 
     def _start_waiting_v7(self) -> None:
-        """Start every waiting job that fits now, oldest first (a job that does not fit never blocks a later one)."""
+        """Start every waiting job that fits now, oldest first (a job that does not fit never blocks a later one).
+        commit 'group': every waiting parent SLOT whose own adapter and model have room now (and whose model is not
+        in backoff), oldest first; the other slots of its job keep waiting on their own."""
+        if self.group:
+            if not self.wait_slots:
+                return
+            free, ppj = self._free_v7(), self.cfg.parents_per_job
+            room_m = {m: self.slots.get(m, 1) * ppj - self.out_model[m] for m in self.exp}
+            still = []
+            for job, i in self.wait_slots:
+                a = job.adapters[i]
+                if free[a.name] > 0 and room_m[a.model] > 0:
+                    free[a.name] -= 1
+                    room_m[a.model] -= 1
+                    self._start_slot(job, i)
+                else:
+                    still.append((job, i))
+            self.wait_slots = still
+            return
         for job in list(self.waiting):
             if self._fits_v7(job):
                 self.waiting.remove(job)
@@ -725,11 +751,16 @@ class MomoRunner:
                   adapters=adapters, phase=phase, plan=plan)
         if self.group:
             job.slot_done, job.slot_rec = [False] * len(parents), [None] * len(parents)
+            job.slot_started = [None] * len(parents)
         job.ext = self.ext_id(job.job_id)
         self.outstanding += 1
         self.inflight[job.job_id] = job
         if plan:
             self.plan_inflight.add(plan)
+        if self.group:                         # every slot starts on its own, as soon as its adapter has room
+            self.wait_slots += [(job, i) for i in range(len(parents))]
+            self._start_waiting_v7()
+            return True
         self.waiting.append(job)
         self._start_waiting_v7()
         if job in self.waiting:
@@ -756,13 +787,30 @@ class MomoRunner:
         self.charged += len(need) * self.cfg.children
         job.programs = len(job.parents) * self.cfg.children
         job.ext, job.drawn_at = self.ext_id(job.job_id), time.time()
+        job.started = False
+        for i in need:
+            job.slot_started[i] = None
         self.outstanding += 1
         self.inflight[job.job_id] = job
-        self.waiting.append(job)
+        self.wait_slots += [(job, i) for i in need]
         logger.info('resume %s: %d of its %d groups are committed, %d drawn again', job.job_id,
                     len(job.parents) - len(need), len(job.parents), len(need))
         self._start_waiting_v7()
         return True
+
+    def _start_slot(self, job: Job, i: int) -> None:
+        """commit 'group': start ONE parent slot of a drawn job (its adapter and model have room)."""
+        a = job.adapters[i]
+        self.out_adapter[a.name] += 1
+        self.out_model[a.model] += 1
+        self.running_slots += 1
+        now = time.time()
+        if not getattr(job, 'started', False):
+            job.started, job.dispatched_at, job.wait_seconds = True, now, now - job.drawn_at
+        job.slot_started[i] = now
+        task = asyncio.create_task(self._slot_group(job, i), name=f'momo-{job.job_id}.p{i}')
+        self.job_tasks.add(task)
+        task.add_done_callback(self.job_tasks.discard)
 
     def _start_v7(self, job: Job) -> None:
         todo = self._todo(job)
@@ -774,8 +822,7 @@ class MomoRunner:
         logger.info('dispatch %s phase %s%s after %.0f s: %s', job.job_id, job.phase,
                     f' tree {job.plan[0]}' if job.plan else '', job.wait_seconds,
                     dict(collections.Counter(job.adapters[i].name for i in todo)))
-        task = asyncio.create_task(self._job_group(job) if self.group else self._job_v7(job),
-                                   name=f'momo-{job.job_id}')
+        task = asyncio.create_task(self._job_v7(job), name=f'momo-{job.job_id}')
         self.job_tasks.add(task)
         task.add_done_callback(self.job_tasks.discard)
 
@@ -859,50 +906,36 @@ class MomoRunner:
             return results
 
     # ------------------------------------------------------------------ MOMO v8: commit 'group'
-    async def _job_group(self, job: Job):
-        """commit 'group': every parent slot of the job is its own expand (one group); each commits the moment it is
-        back (_commit_group). The job only writes its row when its last group has committed."""
-        todo = self._todo(job)
-        tasks = [asyncio.ensure_future(self._slot_group(job, i)) for i in todo]
+    async def _slot_group(self, job: Job, i: int) -> None:
+        """commit 'group': one parent slot of a job, started on its own (_start_slot): expand (retried in place),
+        then commit at once (_commit_group). The slot that commits last writes the job's row."""
+        ids: dict = {}
         try:
             try:
-                await asyncio.gather(*tasks)
+                results = await self._batch_v7(job, job.adapters[i], [job.parents[i]], slot=i, ids=ids)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:       # a slot gave up because the run is stopping (fatal is set)
-                logger.warning('job %s not finished: %s', job.job_id, exc)
+            except Exception as exc:       # the slot gave up because the run is stopping (fatal is set)
+                logger.warning('job %s group %d not committed: %s', job.job_id, i, exc)
                 return
-            try:
-                self._finish_job_group(job)
+            try:                           # (no await from here to the end)
+                self._commit_group(job, i, results[0], ids[i])
+                if all(job.slot_done):
+                    self._finish_job_group(job)
+                    if self.inflight.pop(job.job_id, None) is not None:
+                        self.outstanding -= 1
             except Exception as exc:
-                logger.exception('job %s: bookkeeping failed', job.job_id)
+                # the group was graded, so this is a bookkeeping failure -> stop the run (nothing is refunded)
+                logger.exception('job %s group %d: bookkeeping failed', job.job_id, i)
                 if not self.fatal:
-                    self.fatal = RuntimeError(f'job {job.job_id}: its row could not be written: {exc!r}')
+                    self.fatal = RuntimeError(f'job {job.job_id} group {i}: results could not be committed: {exc!r}')
         finally:
-            for t in tasks:
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            for i in todo:                 # (a committed group gave its room and its parent's mark back at once)
-                if not job.slot_done[i]:
-                    self.out_adapter[job.adapters[i].name] -= 1
-                    self.out_model[job.adapters[i].model] -= 1
-                    self.pool.release([job.parents[i]['id']])
-            if self.inflight.pop(job.job_id, None) is not None:
-                self.outstanding -= 1
+            self.running_slots -= 1
+            if not job.slot_done[i]:       # (a committed group gave its room and its parent's mark back at once)
+                self.out_adapter[job.adapters[i].name] -= 1
+                self.out_model[job.adapters[i].model] -= 1
+                self.pool.release([job.parents[i]['id']])
             self.changed.set()
-
-    async def _slot_group(self, job: Job, i: int) -> None:
-        ids: dict = {}
-        results = await self._batch_v7(job, job.adapters[i], [job.parents[i]], slot=i, ids=ids)
-        try:                               # (no await from here to the end of the commit)
-            self._commit_group(job, i, results[0], ids[i])
-        except Exception as exc:
-            # the group was graded, so this is a bookkeeping failure -> stop the run (nothing is refunded)
-            logger.exception('job %s group %d: bookkeeping failed', job.job_id, i)
-            if not self.fatal:
-                self.fatal = RuntimeError(f'job {job.job_id} group {i}: results could not be committed: {exc!r}')
-            raise
 
     def _commit_group(self, job: Job, i: int, pr: ParentResult, bid: str) -> None:
         """Commit ONE parent group (its children are all graded): pool (Pool.commit of this one result: top-k
@@ -927,7 +960,9 @@ class MomoRunner:
         now = time.time()
         timing = getattr(pr, 'timing', None) or {}
         stamp = lambda key: round(float(timing[key]), 3) if isinstance(timing.get(key), (int, float)) else None
+        started = job.slot_started[i]
         rec = dict(parent=pid, tree=tree, model=a.model, adapter=a.name, writer=job.writers[i], win=int(win),
+                   t_drawn=round(job.drawn_at, 3), t_started=round(started, 3) if started else None,
                    valid=len(valid), children=len(pr.children), added=len(added), version=version,
                    batch=bid if a.name in self.train else None, grading=grading_record([pr]),
                    **{key: stamp(key) for key in TIMING_KEYS}, t_committed=round(now, 3))
@@ -1001,7 +1036,8 @@ class MomoRunner:
                        best_child_host_class=[(x.get('best_child_host_class') or [None])[0] for x in g])
         if any(r.get(key) is not None for r in recs for key in TIMING_KEYS):
             row.update({key: [r.get(key) for r in recs] for key in TIMING_KEYS})
-        row.update(t_committed=[r['t_committed'] for r in recs], t_commit=round(now, 3))
+        row.update(t_started=[r.get('t_started') for r in recs], t_committed=[r['t_committed'] for r in recs],
+                   t_commit=round(now, 3))
         if self.v7t:
             row.update(versions=[r['version'] for r in recs], batch_ids=[r['batch'] for r in recs], job_ext=job.ext)
         with open(self.cfg.log_path, 'a') as f:
@@ -1221,6 +1257,8 @@ class MomoRunner:
             wait = self._backoff_wait()
             if self.waiting and len(self.waiting) == self.outstanding and wait is None:
                 raise RuntimeError(f'{len(self.waiting)} drawn jobs wait but nothing is in flight or in backoff')
+            if self.wait_slots and not self.running_slots and wait is None:
+                raise RuntimeError(f'{len(self.wait_slots)} drawn groups wait but nothing is in flight or in backoff')
             for w in (self._block_wait(), pw, self._fallback_wait() if self.v6 else None):
                 if w is not None:
                     wait = w if wait is None else min(wait, w)
@@ -1599,6 +1637,7 @@ class MomoRunner:
                       adapters=[(self.sel.by_name[x['adapter']] if x else None) for x in recs],
                       phase=o.get('phase') or 'C')
             job.slot_done, job.slot_rec = [x is not None for x in recs], recs
+            job.slot_started = [None] * len(recs)
             self.open_jobs[job.job_id] = job
             if all(job.slot_done):         # stopped between its last group's commit and its row: write the row now
                 self._finish_job_group(job)
@@ -1713,10 +1752,16 @@ class MomoRunner:
             for t in list(self.job_tasks):               # v7: jobs in flight (their own cleanup releases the parents)
                 t.cancel()
             await asyncio.gather(*list(self.job_tasks), return_exceptions=True)
+            for job, i in self.wait_slots:               # commit 'group': drawn slots that never started
+                self.pool.release([job.parents[i]['id']])
+                self.charged -= self.cfg.children
+            self.wait_slots = []
             for job in list(self.inflight.values()):     # dispatched but never taken by a worker (still queued)
-                todo = self._todo(job)                   # (commit 'group': a resumed job's committed slots are kept)
-                self.pool.release([job.parents[i]['id'] for i in todo])
-                self.charged -= len(todo) * self.cfg.children if self.group else job.programs
+                if self.group:                           # (its slots released their own marks, above or in the task)
+                    self.outstanding -= 1
+                    continue
+                self.pool.release([p['id'] for p in job.parents])
+                self.charged -= job.programs
                 self.outstanding -= 1
             self.inflight.clear()
             self.waiting.clear()               # (v7 waiting jobs were in inflight: released and refunded above)

@@ -386,13 +386,13 @@ def test_resume_with_other_slots_caps_and_max_outstanding(tmp_path):
     cli._trim_log(Path(cfg2.groups_path), r2.groups_done, orphans='groups.orphaned.jsonl')
     cli._trim_log(Path(cfg2.log_path), r2.jobs_done)
     peak = {}
-    real = r2._start_v7
+    real = r2._start_slot
 
-    def watch(job):
-        real(job)
+    def watch(job, i):
+        real(job, i)
         for m, v in r2.out_model.items():
             peak[m] = max(peak.get(m, 0), v)
-    r2._start_v7 = watch
+    r2._start_slot = watch
     out = asyncio.run(asyncio.wait_for(r2.run(), 30))
     assert out['completed_programs'] == cfg2.budget_programs and out['groups_done'] == 64
     groups = groups_of(cfg2)
@@ -419,3 +419,72 @@ def test_cli_resume_accepts_changed_capacity_fields(block, tmp_path):
     assert runner.slots == {m: 5 for m in more['models']} and cfg.max_outstanding == 12
     assert cfg.max_parents_per_adapter == 40 and runner.jobs_done == n_rows == 6
     runner.out_dir_lock.close()
+
+
+# ---------------------------------------------------------------- every slot starts on its own (per-batch start)
+
+def test_a_blocked_model_does_not_delay_the_other_models_groups_of_the_same_job(tmp_path):
+    import time
+    gate = asyncio.Event()
+    r, log, cfg = build7(sources(tmp_path), 10, tmp_path, gates={'inkling': gate}, name='pb', max_out=6,
+                         commit='group', groups_path=str(tmp_path / 'pb-groups.jsonl'))
+    r.slots['inkling'] = 1                                  # inkling: 8 parents in flight, and they do not come back
+
+    async def main():
+        task = asyncio.create_task(r.run())
+        await until(lambda: r.out_model['inkling'] == 8 and any(a.model == 'inkling' for j, i in r.wait_slots
+                                                                for a in [j.adapters[i]])
+                    and r.outstanding == 6 and r.running_slots == 8)
+        # every job still open has only inkling slots left (running or waiting); gemma and muse never waited on them
+        waiting = [(j.job_id, i, j.adapters[i].model) for j, i in r.wait_slots]
+        assert {m for _, _, m in waiting} == {'inkling'}
+        groups = groups_of(cfg)
+        open_jobs = set(r.inflight)
+        assert len(open_jobs) == 6 and {j for j, _, _ in waiting} <= open_jobs
+        done_in_open = [g for g in groups if g['job'] in open_jobs]
+        assert done_in_open and {g['model'] for g in done_in_open} <= {'gemma', 'muse'}
+        blocked_job = waiting[0][0]
+        assert any(g['job'] == blocked_job for g in groups), \
+            "the job's gemma / muse groups started and committed while its inkling group waits for room"
+        # budget and marks: charged = committed + running + waiting groups; each of the latter holds its parent
+        assert r.charged == (r.groups_done + r.running_slots + len(r.wait_slots)) * CH
+        held = [j.parents[i]['id'] for j, i in r.wait_slots] + \
+               [p['id'] for j in r.inflight.values() for i, p in enumerate(j.parents)
+                if not j.slot_done[i] and j.slot_started[i] is not None]
+        assert sum(r.pool.pending.values()) == len(held) == r.running_slots + len(r.wait_slots)
+        assert all(r.pool.pending.get(p, 0) >= 1 for p in held)
+        assert r.out_model['gemma'] == r.out_model['muse'] == 0
+        n_rows = len(jsonl(cfg.log_path))
+        gate.set()
+        out = await asyncio.wait_for(task, 30)
+        return out, n_rows
+    out, n_rows = asyncio.run(main())
+    assert out['completed_programs'] == cfg.budget_programs and out['groups_done'] == 80 and len(rows_of(cfg)) == 10
+    assert n_rows < 10 and not r.pool.pending and r.wait_slots == [] and r.running_slots == 0
+    assert all(v == 0 for v in r.out_model.values()) and r.outstanding == 0
+    # the draw was never changed: every group ran on the adapter drawn for its slot, and inkling never exceeded 8
+    for row in rows_of(cfg):
+        assert len(row['t_started']) == 8
+        for a, t0, t1 in zip(row['adapters'], row['t_started'], row['t_committed']):
+            assert t0 is not None and t0 <= t1 <= row['t_commit'] + 1e-3
+    ran = {(e[0].split(':', 1)[1], e[1]) for e in log}
+    for g in groups_of(cfg):
+        assert (f"{g['job']}.p{g['slot']}", g['adapter']) in ran
+        assert g['t_drawn'] <= g['t_started'] <= g['t_committed']
+    del time
+
+
+def test_a_model_in_backoff_holds_only_its_own_slots_and_the_run_ends(tmp_path):
+    import time
+    r, log, cfg = build7(sources(tmp_path), 4, tmp_path, name='bo', max_out=2, commit='group',
+                         groups_path=str(tmp_path / 'bo-groups.jsonl'))
+    t0 = time.time()
+    r.backoff_until['muse'] = time.monotonic() + 0.4        # muse: no group starts for 0.4 s
+    out = asyncio.run(asyncio.wait_for(r.run(), 30))
+    groups = groups_of(cfg)
+    assert out['groups_done'] == 32 and out['completed_programs'] == cfg.budget_programs
+    muse = [g for g in groups if g['model'] == 'muse']
+    others = [g for g in groups if g['model'] != 'muse']
+    assert muse and all(g['t_started'] >= t0 + 0.39 for g in muse), 'a model in backoff starts nothing'
+    assert any(g['t_committed'] < t0 + 0.3 for g in others), 'the other models did not wait for it'
+    assert not r.pool.pending and r.outstanding == 0
