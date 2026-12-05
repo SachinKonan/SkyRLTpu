@@ -33,11 +33,15 @@ class MultiLoraFarm(MultiFarm):
         self.completions = []          # (host, farm adapter name)
         self.upload_gate = {}          # host -> Event the host's LAST (third) upload waits for
         self.generation_gate = None
+        self.poll = False              # acknowledged, polled generation (what the real farms speak)
+        self.jobs = {}
+        self.contracts = []
 
     def status(self, lease):
         held = lease.setdefault('adapters', {})
         engines = self.engines.get(self.current_host, 4)
         return dict(self.identity(lease), state='ready' if held else 'awaiting_adapter', adapters=dict(held),
+                    **({'generation_protocol': 1} if self.poll else {}),
                     adapter_name=lease.get('adapter_name'), adapter_sha256=lease.get('adapter_sha256'),
                     expected_engines=engines, ready_engines=engines if held else 0)
 
@@ -64,6 +68,28 @@ class MultiLoraFarm(MultiFarm):
             lease.update(adapter_name=name, adapter_sha256=sha)
             self.uploads.append((host, name))
             return httpx.Response(200, json={'sha256': sha, 'lora_name': name, 'loaded': ['0', '1', '2', '3']})
+        if path == '/skyrl/v1/generation/submit':
+            lease = self.owners[host]
+            assert request.headers['X-Lease-ID'] == lease['lease_id']
+            body = json.loads(request.content)
+            payload, contract = body['payload'], body['contract']
+            self.contracts.append(contract)
+            # serving.check_generation_payload / check_generation_contract of a multi-adapter lease farm
+            if payload['model'] not in lease['adapters'] or contract.get('model') != payload['model']:
+                return httpx.Response(409, text='adapter has not been verified for this lease')
+            if contract.get('adapter') not in lease['adapters']:
+                return httpx.Response(409, text='contract mismatch: adapter')
+            self.completions.append((host, payload['model']))
+            self.jobs[body['request_id']] = payload
+            return httpx.Response(202, json={'request_id': body['request_id'], 'state': 'queued'})
+        if path.startswith('/skyrl/v1/generation/result/'):
+            request_id = path.rsplit('/', 1)[1]
+            if request_id not in self.jobs:
+                return httpx.Response(404, json={})
+            payload = self.jobs.pop(request_id)
+            return httpx.Response(200, json={'request_id': request_id, 'state': 'done', 'result': {'choices': [
+                {'index': i, 'text': payload['model'], 'token_ids': [3], 'finish_reason': 'stop'}
+                for i in range(payload.get('n', 1))]}})
         if path == '/v1/completions':
             lease = self.owners[host]
             assert request.headers['X-Lease-ID'] == lease['lease_id']
@@ -225,8 +251,15 @@ def test_farm_with_fewer_lora_slots_is_never_leased(tmp_path, monkeypatch):
             farm.max_loras['farm1'] = 1                       # an old single-adapter farm
             await begin(http, gateway, cfg)
             payload = lambda key, i=0: dict(model=names[key], prompt=[1, 2, i], n=2, max_tokens=4)
-            results = await asyncio.gather(*(http.post('/v1/completions', json=payload(k, i))
-                                             for i, k in enumerate(['s1', 's3', 's4', 's1', 's3', 's4'])))
+            # Six groups against a per-farm cap of four: the ingress wants a second farm while they are outstanding.
+            farm.generation_gate = asyncio.Event()
+            tasks = [asyncio.create_task(http.post('/v1/completions', json=payload(k, i)))
+                     for i, k in enumerate(['s1', 's3', 's4', 's1', 's3', 's4'])]
+            await until(lambda: any(e == 'borrow_insufficient_lora_slots' for e, _ in events), 15)
+            await until(lambda: len(farm.completions) == 4)
+            assert len(gateway.borrower.held()) == 1, 'the one-slot farm is not leased even with groups waiting'
+            farm.generation_gate.set()
+            results = await asyncio.gather(*tasks)
             assert all(r.status_code == 200 for r in results)
             assert {h for h, _ in farm.completions} == {'farm2'} and {h for h, _ in farm.uploads} == {'farm2'}
             assert 'farm1' not in farm.acquires
@@ -253,4 +286,24 @@ def test_single_adapter_ingress_still_publishes_one_archive(tmp_path, monkeypatc
             assert (await http.post('/skyrl/v1/borrowing/begin', json={'phase_id': 'p', 'expected_n': 2})).status_code == 200
             assert seen == [(name, gateway.archives / (name + '.tar'))]
             await http.post('/skyrl/v1/borrowing/end', json={'phase_id': 'p'})
+    asyncio.run(run())
+
+
+def test_polled_groups_name_their_adapter_in_the_group_contract(tmp_path, monkeypatch):
+    """The production protocol (submit + poll): each group's contract names the farm adapter it must run on."""
+    async def run():
+        async with model_ingress(tmp_path, monkeypatch) as (http, gateway, farm, events, cfg):
+            farm.poll = True
+            names = await commit_all(http)
+            await begin(http, gateway, cfg)
+            keys = ['s1', 's3', 's4', 's3', 's1', 's4']
+            results = await asyncio.gather(*(http.post('/v1/completions', json=dict(
+                model=names[k], prompt=[1, 2, i], n=2, max_tokens=4)) for i, k in enumerate(keys)))
+            assert [r.status_code for r in results] == [200] * 6
+            for key, result in zip(keys, results):
+                assert result.json()['choices'][0]['text'].endswith(SHA[key])
+            assert len(farm.contracts) == 6
+            for contract in farm.contracts:
+                assert contract['adapter'] == contract['model'] and contract['model'].startswith('borrow-lease-farm')
+            assert {c['model'].rsplit('-', 1)[1] for c in farm.contracts} == set(SHA.values())
     asyncio.run(run())

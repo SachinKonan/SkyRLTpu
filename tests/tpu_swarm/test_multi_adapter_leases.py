@@ -201,3 +201,23 @@ def test_single_adapter_client_on_a_three_slot_farm(tmp_path, monkeypatch):
                 seen[-1] = again
                 assert (await client.post('/release_lease', json={'lease_id': lease['lease_id']})).json()['released']
     asyncio.run(run())
+
+
+def test_group_contract_accepts_any_adapter_of_the_lease_and_no_other(tmp_path, monkeypatch):
+    async def run():
+        async with lease_farm(tmp_path, monkeypatch) as (client, gateway, weights, served):
+            lease = (await client.post('/acquire_lease', json={'owner_run': 'model-ingress'})).json()
+            headers = {'X-Lease-ID': lease['lease_id']}
+            names = {key: f'borrow-{lease["lease_id"]}-{SHA[key]}' for key in TARS}
+            for key in TARS:
+                assert (await upload(client, headers, names[key], TARS[key])).status_code == 200
+            for i, key in enumerate(TARS):               # the last upload is s4: s1 and s3 are NOT lease['adapter_name']
+                ok = await client.post('/skyrl/v1/generation/submit', headers=headers, json={
+                    'request_id': f'{i:032x}', 'payload': {'model': names[key], 'prompt': [1]},
+                    'contract': {'model': names[key], 'adapter': names[key]}})
+                assert ok.status_code == 202, ok.text
+            bad = await client.post('/skyrl/v1/generation/submit', headers=headers, json={
+                'request_id': 'f' * 32, 'payload': {'model': names['s1'], 'prompt': [1]},
+                'contract': {'model': names['s1'], 'adapter': 'borrow-someone-else'}})
+            assert bad.status_code == 409 and 'contract mismatch: adapter' in bad.text
+    asyncio.run(run())
