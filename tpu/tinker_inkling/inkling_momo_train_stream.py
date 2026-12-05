@@ -1177,6 +1177,17 @@ def serve(args):
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
     trainer = asyncio.run_coroutine_threadsafe(_make(args), loop).result()
+    if os.environ.get('INKLING_TRAIN_WARM') == '1':
+        # 12-05 (v8): create the training client NOW, not at the first streamed group, so 9 shims started ~1 min apart
+        # stagger their creates and a 'paused' create (up to ~25 min) passes before MOMO's first update. Under fb_lock:
+        # streams and /train's cut take the same lock, so no second client is ever created alongside.
+        async def _warm():
+            t0 = time.time()
+            async with trainer.fb_lock:
+                await trainer._client()
+            _log(f'warm: training client ready in {time.time() - t0:.0f}s')
+        asyncio.run_coroutine_threadsafe(_warm(), loop).add_done_callback(
+            lambda f: f.exception() and _log(f'warm: client creation failed: {f.exception()!r} (created lazily instead)'))
 
     class H(BaseHTTPRequestHandler):
         def _gone(self):
