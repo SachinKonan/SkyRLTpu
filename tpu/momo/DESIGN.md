@@ -24,7 +24,21 @@ model; budget = 39 steps x 512 programs per block, charged at dispatch, failed j
 One ingress per (model, adapter): `local_notrain --driver ingress --adapter-tar T` per adapter (6 for a circuit
 block), each its own small Ray controller, farm target and run id; `python -m tpu.momo.cli SPEC` on the same host
 reads each runner's `ingress-ready.json` (url, instance, pid, lora name, sha256) and one `ingress-client-env.json` per
-model. (Option B, one ingress per model with `inference.max_loras = 3`, was not built: it changes the farm config.)
+model.
+
+## Launch layout, Option B (built 2026-12-05, branch momo-multilora): one MODEL-level ingress per (block, model)
+
+`local_notrain --driver ingress --adapter-tars A B C` (its `inference.max_loras` = 3) commits all three adapters,
+leases only farms that advertise `max_loras >= 3` (farm profile key `inference.max_loras`, default 1), publishes ALL
+three on every farm it leases and serves a farm only once all of them are attested there; requests name their adapter
+and the ingress's scheduler balances groups over its farms. Spec: `models.<m>.ingress: "model"` plus
+`ingress_ready` / `ingress_url` on the model, no ingress key on its adapters; `backends.ModelIngressExpander` +
+`ingress.ModelIngressSession` (one phase for all the model's adapters). The draw is untouched: a parent runs on the
+(model, adapter) it drew. Capacity: the model's `slots x parents_per_job` still binds; its adapters' own cap
+defaults to that whole amount (`models.<m>.max_parents_per_adapter` to lower it). Option A specs are unchanged.
+Farm side: `tpu/swarm/ray_train/{serving,config}.py` (multi-adapter leases); ingress side:
+`{borrowing,run_borrowing,multi_borrowing,local_notrain}.py`. Test + cut-over plan:
+`rq4-local/nextgen/MULTILORA_SERVING_TEST.md`.
 
 Run the CLI with the frozen client's Python, not the controller's: `$R/envs/client/bin/python -m tpu.momo.cli SPEC`
 (the controller env lacks chz, ttt_discover's deps and the grading client). For science (circuit) blocks the process

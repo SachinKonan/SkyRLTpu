@@ -297,6 +297,43 @@ class FarmExpander(Expander):
         await asyncio.gather(*(s.aclose() for s in self.sessions.values()), return_exceptions=True)
 
 
+class ModelIngressExpander(FarmExpander):
+    """One MODEL-level ingress for all of the model's adapters (spec models.<m>.ingress 'model'; local_notrain
+    --driver ingress --adapter-tars): every farm the ingress leases holds all the adapters, so any farm serves any
+    of them and the ingress balances requests over its farms. A job still runs on exactly the adapter MOMO drew for
+    it: its requests name that adapter's lora. One ingress.ModelIngressSession (one phase) is shared by the
+    adapters; rollouts and grading are FarmExpander's."""
+
+    def __init__(self, spec: ModelSpec, url: str, tars: dict[str, str], *, phase_namespace: str = 'momo',
+                 linger: float = 120.0):
+        super().__init__(spec, {name: url for name in tars}, phase_namespace=phase_namespace, linger=linger)
+        self.url = url
+        self.tars = dict(tars)                  # adapter.name -> tar
+        self._session = None
+
+    def session(self, adapter: Adapter, children: int):
+        if self._session is None:
+            from .ingress import ModelIngressSession, phase_prefix
+            self._session = ModelIngressSession(
+                self.url, self.tars, prefix=phase_prefix(self.phase_namespace, 'model:' + self.spec.model_name),
+                expected_n=children, linger=self.linger)
+        return self._session
+
+    async def expand(self, adapter, parents, children):
+        self.prepare()
+        if adapter.name not in self.tars or adapter.ref != self.tars[adapter.name]:
+            raise RuntimeError(f'adapter {adapter.name} is not one of this model ingress\'s adapters')
+        async with self.session(adapter, children).job(adapter.name) as lora_name:
+            client = self._client(adapter, lora_name)      # one client per adapter: its requests name its lora
+            env_type = _grading_env(self._env_type)
+            return await gather_or_cancel([
+                _rollout_parent(self.spec, env_type, client, p, children, self.step_idx) for p in parents])
+
+    async def aclose(self):
+        if self._session is not None:
+            await self._session.aclose()
+
+
 FB_RETRIEVE_TIMEOUT = float(os.environ.get('MOMO_FB_RETRIEVE_TIMEOUT', 3600))
 
 

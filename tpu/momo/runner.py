@@ -75,7 +75,9 @@ MOMO-train; everything above is unchanged for the other selectors):
       B  B more tree-steps for each kept tree, as in A.
       C  Pool.select on the merged pool (v6: elite slot, pending cap, lineage block), to the end of the budget.
     capacity counts PARENTS, not jobs: a model holds at most slots x parents_per_job parents in flight, an adapter at
-    most max_parents_per_adapter (default 2 x parents_per_job; each TPU adapter has its own ingress and farms). A
+    most max_parents_per_adapter (default 2 x parents_per_job; each TPU adapter has its own ingress and farms;
+    adapter_caps overrides it per adapter: under a MODEL-level ingress any farm serves any of the model's adapters,
+    so the default there is the model's whole slots x parents_per_job and only the model cap binds). A
     batch starts as soon as it is dispatched (no per-model queue; max_waiting_per_model and max_block_seconds do not
     apply).
     the draw NEVER looks at capacity or failures: a slot's draw is the best sampled cell over ALL adapters (model and
@@ -247,6 +249,7 @@ class RunConfig:
     # MOMO v7 (module docstring)
     tree_schedule: dict | None = None    # {warmup_steps, keep_value, keep_gain, phase_b_steps, parents_per_step}
     max_parents_per_adapter: int = 0     # parents in flight per adapter (0 = 2 x parents_per_job)
+    adapter_caps: dict = field(default_factory=dict)   # adapter name -> its own cap (model-level ingress adapters)
 
 
 def error_signature(exc: BaseException) -> str:
@@ -362,7 +365,8 @@ class MomoRunner:
             trees = list(dict.fromkeys(selector.tree_owner))        # spec order
             self.sched = dict(cfg=ts, phase='A', kept=None, cut=None, best0={t: pool.tree_best(t) for t in trees},
                               trees={t: dict(step=0, plan=None) for t in trees})
-        if self.v7 and (cfg.max_parents_per_adapter or 2 * cfg.parents_per_job) < cfg.parents_per_job:
+        if self.v7 and min([cfg.max_parents_per_adapter or 2 * cfg.parents_per_job,
+                            *cfg.adapter_caps.values()]) < cfg.parents_per_job:
             raise ValueError('max_parents_per_adapter must be >= parents_per_job (all parents of a job may draw one '
                              'adapter; the job could then never be dispatched)')
         self.plan_inflight: set[tuple] = set()   # (tree, index) of the current steps' jobs drawn (waiting or in flight)
@@ -465,7 +469,8 @@ class MomoRunner:
         ppj = self.cfg.parents_per_job
         cap_a = self.cfg.max_parents_per_adapter or 2 * ppj
         healthy = self._healthy()
-        return {a.name: max(0, min(cap_a - self.out_adapter[a.name],
+        caps = self.cfg.adapter_caps
+        return {a.name: max(0, min(caps.get(a.name, cap_a) - self.out_adapter[a.name],
                                    self.slots.get(a.model, 1) * ppj - self.out_model[a.model]))
                 if a.model in healthy else 0 for a in self.sel.adapters}
 

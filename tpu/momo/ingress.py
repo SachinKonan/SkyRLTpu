@@ -19,6 +19,13 @@ No-upload mode (tar_path None; MOMO-train's trainable adapters on a trainer's ow
 adapter itself (save_weights_for_sampler pushes it to the farms), and an upload would retire it on a max_loras == 1
 ingress. The session never uploads: it waits (up to upload_deadline) for /status to show a committed adapter, and a
 refused first begin (409 while the trainer is updating) is retried within the same deadline while jobs wait.
+
+Model-level ingress (ModelIngressSession; spec models.<m>.ingress 'model'): ONE ingress and ONE phase for all of a
+model's adapters (local_notrain --driver ingress --adapter-tars; farm inference.max_loras >= their number). The
+phase is open while any job of ANY of the model's adapters is in flight; before it opens the session checks every
+adapter is committed on the ingress (uploads the missing ones). The ingress publishes all of them on each farm it
+leases and balances requests over its farms; a job only names its adapter (job(adapter_name) yields its lora name).
+Which adapter a parent uses is MOMO's draw and is never changed here.
 """
 from __future__ import annotations
 
@@ -237,6 +244,9 @@ class IngressSession:
         """The ingress runner committed the adapter at start (--adapter-tar); upload only if it is not committed
         (an upload ends the ingress's open phase and waits for in-flight generation). Transport errors, 409/429 and
         5xx are retried with backoff up to `upload_deadline`; other 4xx fail."""
+        await self._ensure_committed(self.lora_name, self.digest, self.tar_path)
+
+    async def _ensure_committed(self, lora_name, digest, tar_path):
         deadline, delay = time.monotonic() + self.upload_deadline, self.retry_delay
         while True:
             try:
@@ -244,35 +254,64 @@ class IngressSession:
                 committed = set(status.get('committed_adapters') or [])
                 if status.get('committed'):
                     committed.add(status['committed'])
-                if self.lora_name in committed or (self.no_upload and committed):
+                if lora_name in committed or (self.no_upload and committed):
                     return
                 if self.no_upload:
                     raise ValueError('no committed adapter yet (the trainer saves it for the sampler)')
                 self.uploads += 1
-                logger.info('uploading %s (%s) to %s', self.lora_name, self.tar_path, self.url)
+                logger.info('uploading %s (%s) to %s', lora_name, tar_path, self.url)
 
                 async def chunks():
-                    with open(self.tar_path, 'rb') as stream:
+                    with open(tar_path, 'rb') as stream:
                         while chunk := await asyncio.to_thread(stream.read, 1024 ** 2):
                             yield chunk
                 async with httpx.AsyncClient(timeout=1800.0) as http:
-                    r = await http.post(self.url + '/skyrl/v1/upload_lora_adapter', params={'lora_name': self.lora_name},
-                                        headers={'X-Adapter-SHA256': self.digest, 'Content-Type': 'application/x-tar'},
+                    r = await http.post(self.url + '/skyrl/v1/upload_lora_adapter', params={'lora_name': lora_name},
+                                        headers={'X-Adapter-SHA256': digest, 'Content-Type': 'application/x-tar'},
                                         content=chunks())
                 if r.status_code < 400:
                     receipt = r.json()
-                    if receipt.get('sha256') != self.digest or receipt.get('lora_name') != self.lora_name:
-                        raise RuntimeError(f'ingress acknowledged {receipt!r}, expected {self.lora_name} / {self.digest}')
+                    if receipt.get('sha256') != digest or receipt.get('lora_name') != lora_name:
+                        raise RuntimeError(f'ingress acknowledged {receipt!r}, expected {lora_name} / {digest}')
                     return
                 if r.status_code not in UPLOAD_RETRY_STATUSES and r.status_code < 500:
-                    raise RuntimeError(f'adapter upload {self.lora_name} rejected {r.status_code}: {r.text[:300]}')
+                    raise RuntimeError(f'adapter upload {lora_name} rejected {r.status_code}: {r.text[:300]}')
                 reason = f'{r.status_code} {r.text[:200]}'
             except httpx.HTTPStatusError as exc:
                 reason = f'status {exc.response.status_code}'
             except (httpx.TransportError, ValueError) as exc:
                 reason = f'{type(exc).__name__}: {exc}'
             if time.monotonic() + delay > deadline:
-                raise RuntimeError(f'adapter {self.lora_name} not committed on {self.url}: {reason}')
-            logger.warning('adapter %s on %s: %s; retrying in %.0f s', self.lora_name, self.url, reason, delay)
+                raise RuntimeError(f'adapter {lora_name} not committed on {self.url}: {reason}')
+            logger.warning('adapter %s on %s: %s; retrying in %.0f s', lora_name, self.url, reason, delay)
             await asyncio.sleep(delay)
             delay = min(60.0, delay * 2)
+
+
+class ModelIngressSession(IngressSession):
+    """One model-level ingress for all of a model's adapters (`tars`: adapter name -> tar): one refcounted phase
+    shared by their jobs, every adapter committed before the phase opens. job(adapter_name) yields that adapter's
+    lora name; the request then names it and the ingress routes it to any of its farms (all hold every adapter)."""
+
+    def __init__(self, url: str, tars: dict[str, str], **kw):
+        if not tars:
+            raise ValueError('a model ingress needs at least one adapter')
+        super().__init__(url, None, **kw)
+        self.no_upload = False
+        self.adapters = {name: adapter_identity(tar) + (tar,) for name, tar in tars.items()}   # (lora, sha256, tar)
+        names = [lora for lora, _, _ in self.adapters.values()]
+        if len(set(names)) != len(names):
+            raise ValueError(f'model ingress {url}: two adapters are the same tar ({sorted(tars)})')
+        self.lora_name = '+'.join(sorted(tars))            # logs only
+
+    @asynccontextmanager
+    async def job(self, adapter_name: str):
+        lora_name = self.adapters[adapter_name][0]
+        async with super().job():
+            yield lora_name
+
+    async def _ensure_adapter(self):
+        # Before every phase open (first job, reopen after a lost phase): all adapters committed, in a fixed order.
+        # An upload ends the ingress's open phase; none is open here (this session holds the only one).
+        for lora_name, digest, tar in self.adapters.values():
+            await self._ensure_committed(lora_name, digest, tar)
