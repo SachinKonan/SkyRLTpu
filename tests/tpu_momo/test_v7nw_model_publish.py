@@ -26,18 +26,29 @@ MODEL_URL = 'http://ing-model:31800'
 class FakeHotIngress(FakeIngress):
     """serving.Ingress of a model-level ingress as MOMO sees it: `max_loras` committed adapters; an upload naming
     previous_lora_name replaces that one adapter and leaves the phase open (hot swap); an upload without it adds an
-    adapter (409 past the slots) and ends the phase, as before."""
+    adapter (409 past the slots) and ends the phase, as before.
+
+    MAKE_BEFORE_BREAK (an ingress with a spare LoRA slot, momo-v8-mbb): the same contract for MOMO. The replace
+    answers with make_before_break / first_farm_serves, /status reports adapter_spare_slots and the replaced names
+    still draining (adapter_draining), and the replaced name is no longer committed (new requests naming it: 409)."""
+    MAKE_BEFORE_BREAK = False
+
     def __init__(self, committed=(), max_loras=3, hot_swap=True):
         super().__init__(committed=committed)
         self.max_loras, self.hot_swap = max_loras, hot_swap
         self.replaced = []                      # (previous, new)
+        self.draining = {}                      # replaced name -> requests still in flight on it (mbb)
         self.phase_at_upload = []
 
     async def __call__(self, request: httpx.Request):
         path = request.url.path
         if path == '/status':
             r = await super().__call__(request)
-            return httpx.Response(200, json=dict(r.json(), **({'adapter_hot_swap': True} if self.hot_swap else {})))
+            extra = {'adapter_hot_swap': True} if self.hot_swap else {}
+            if self.hot_swap and self.MAKE_BEFORE_BREAK:
+                extra.update(adapter_spare_slots=max(0, self.max_loras + 1 - len(self.committed)),
+                             adapter_draining=dict(self.draining))
+            return httpx.Response(200, json=dict(r.json(), **extra))
         if path == '/skyrl/v1/upload_lora_adapter':
             body = await request.aread()
             name, previous = request.url.params['lora_name'], request.url.params.get('previous_lora_name')
@@ -51,6 +62,12 @@ class FakeHotIngress(FakeIngress):
                 self.committed.discard(previous)
                 self.committed.add(name)
                 self.replaced.append((previous, name))
+                if self.MAKE_BEFORE_BREAK:
+                    self.draining[previous] = 1
+                    return httpx.Response(200, json={
+                        'sha256': request.headers['x-adapter-sha256'], 'lora_name': name, 'loaded': [],
+                        'hot_swap': True, 'previous_lora_name': previous, 'make_before_break': True,
+                        'first_farm_serves': True, 'first_farm_seconds': 8.2})
             else:
                 if name not in self.committed and len(self.committed) >= self.max_loras:
                     return httpx.Response(409, text='adapter capacity reached; specify previous_lora_name')
@@ -324,6 +341,25 @@ def test_session_replace_is_idempotent_and_knows_what_an_upload_replaces(tmp_pat
     assert ing.committed == {v0['s1'], n2, v0['s3']}
     with pytest.raises(ValueError, match='same tar as another adapter'):
         s.set_adapter('s1', str(new2))
+
+
+# ---------------------------------------------------------------- make-before-break ingress (momo-v8-mbb)
+@pytest.mark.parametrize('case', ['test_publish_replaces_only_that_adapters_slot_on_the_model_ingress',
+                                  'test_second_update_replaces_the_first_and_two_adapters_publish_independently',
+                                  'test_resume_samples_the_published_version_and_a_restarted_ingress_gets_it_back'])
+def test_publisher_contract_is_the_same_on_a_make_before_break_ingress(case, tmp_path, monkeypatch, net):
+    """What the publisher waits for is unchanged by make-before-break: the upload's receipt (name + sha256) and the
+    new name in committed_adapters. Publish, the second update, and resume run as on the in-place ingress."""
+    monkeypatch.setattr(FakeHotIngress, 'MAKE_BEFORE_BREAK', True)
+    globals()[case](tmp_path, monkeypatch, net)
+    assert any(isinstance(i, FakeHotIngress) and i.draining for i in net.ingress.values()), 'a replace happened'
+
+
+@pytest.mark.parametrize('served', [True, False])
+def test_interrupted_publish_is_adopted_only_if_served_on_a_make_before_break_ingress(served, tmp_path, monkeypatch,
+                                                                                      net):
+    monkeypatch.setattr(FakeHotIngress, 'MAKE_BEFORE_BREAK', True)
+    test_interrupted_publish_on_the_model_ingress_is_adopted_only_if_it_is_served(tmp_path, monkeypatch, net, served)
 
 
 # ---------------------------------------------------------------- spec

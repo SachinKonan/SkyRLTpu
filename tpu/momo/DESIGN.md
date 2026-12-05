@@ -40,6 +40,39 @@ Farm side: `tpu/swarm/ray_train/{serving,config}.py` (multi-adapter leases); ing
 `{borrowing,run_borrowing,multi_borrowing,local_notrain}.py`. Test + cut-over plan:
 `rq4-local/nextgen/MULTILORA_SERVING_TEST.md`.
 
+### Per-adapter hot swap, make-before-break (branch momo-v8-mbb)
+
+MOMO-train publishes a new version of ONE adapter by uploading it to the model ingress with
+`previous_lora_name` = the version it replaces (`ingress.ModelIngressSession.replace`). With a spare LoRA slot the swap
+never stalls the model's other adapters:
+
+- **Slots.** The ingress runs `local_notrain ... --adapter-tars A B C --adapter-spare-slots 1` (its
+  `inference.max_loras` = adapters + 1 = 4) and leases only farms whose profile has `inference.max_loras` >= 4 and
+  whose bundle advertises `capabilities.hot_swap`. The engines get `--max-loras 4`.
+- **Replace.** The ingress commits the new name at once (the old name is refused for NEW requests, 409, as before;
+  the phase stays open; nothing is cancelled except old-version requests whose caller is gone). Each leased farm
+  loads the new version into its spare slot (`upload_lora_adapter` with `X-Hot-Swap: 1`: no admission pause, no wait
+  for the groups in flight) and serves groups naming it from the farm's acknowledgement on. A group is routed to a
+  farm that holds the adapter it names.
+- **Old version.** It keeps serving its groups in flight. On each farm it is unloaded
+  (`POST /skyrl/v1/unload_lora_adapter`) once none of its groups runs there and none waits for a farm: the spare is
+  free again.
+- **Second replace while the spare is occupied** (any adapter of the model): committed at once on the ingress; on
+  each farm its load waits until a replaced version there is idle and unloaded. Nothing is drained.
+- **The upload's answer** comes when the first farm serves the new version (`first_farm_serves`,
+  `first_farm_seconds` in the receipt; bound `SKYRL_HOT_SWAP_FIRST_FARM_SECONDS`, default 1500), or at once when
+  no farm is leased. What MOMO waits for is unchanged: the receipt's `lora_name` + `sha256`, and the name in
+  `/status` `committed_adapters`.
+- **Farms leased later / phases begun later** publish the current set (three adapters, current versions).
+- **`/status` of the ingress**: `adapter_spare_slots`, `adapter_draining` ({replaced name: its requests still on the
+  ingress}), and per farm in `leases[]`: `adapters` (current names served there), `draining_adapters` ({replaced
+  name still loaded there: its groups in flight}), `loading_adapters`, `make_before_break`.
+- **Fallbacks.** No spare slot (`max_loras` = adapters), or a farm without `capabilities.hot_swap`: the in-place
+  swap of commit 8202ec24 (that farm lets all its groups finish first).
+- **MOMO side is unchanged**: at a publish the expander still drains / kills its own adapter's generations
+  (`train.drain_timeout_seconds`), and a parent asking for a new sampling call on the old version restarts on the new
+  one. Hardware gate: `python -m tpu.momo.canary.canary_hotswap`.
+
 Run the CLI with the frozen client's Python, not the controller's: `$R/envs/client/bin/python -m tpu.momo.cli SPEC`
 (the controller env lacks chz, ttt_discover's deps and the grading client). For science (circuit) blocks the process
 must also see the grading ingress's Ray session (RAY_ADDRESS from its client env; under systemd with PrivateTmp, join
