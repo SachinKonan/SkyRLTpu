@@ -17,6 +17,8 @@ Block spec (JSON; unknown keys are rejected):
   or  "selection": {"rule": "tree_adapter_ts", # MOMO v7: per-PARENT Thompson over (tree, model, adapter) cells
      "home_prior": {...},                      # (select.TreeAdapterSelector, runner docstring "MOMO v7"); p0 per model
      "rho": 0.5, "k": 4, "gamma": 0.9,         # other-model factor, prior strength, fading of an updated cell
+                                               # (optional "k_own" / "k_off": strength of a cell on a tree of the
+                                               # adapter's own model / of any other cell; each defaults to k)
      "pool_share": 1.0},                       # weight of an adapter's evidence pooled over all trees (0 = none)
   "tree_schedule": {"warmup_steps": 3, "keep_value": 3, "keep_gain": 1,     # v7 only (optional; absent = merged
                     "phase_b_steps": 2, "parents_per_step": 16},            # pool from job 1): phases A / cut / B / C
@@ -156,7 +158,7 @@ TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'selection',
             'max_parents_per_adapter'}
 REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters', 'selection', 'eps'}
 SELECTION_KEYS = {'rule', 'home_prior', 'rho', 'k_own', 'k_off'}
-SELECTION_KEYS_V7 = {'rule', 'home_prior', 'rho', 'k', 'gamma', 'pool_share'}
+SELECTION_KEYS_V7 = {'rule', 'home_prior', 'rho', 'k', 'k_own', 'k_off', 'gamma', 'pool_share'}
 TREE_SCHEDULE_KEYS = {'warmup_steps', 'keep_value', 'keep_gain', 'phase_b_steps', 'parents_per_step'}
 BUDGET_KEYS = {'jobs', 'parents_per_job', 'children'}
 TREE_KEYS = {'tree_id', 'owner', 'path'}
@@ -421,6 +423,8 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
         if k in sel and (isinstance(sel[k], bool) or not isinstance(sel[k], (int, float)) or not math.isfinite(sel[k])
                          or sel[k] <= 0):
             raise SpecError(f'selection.{k} must be a finite positive number')
+    if v7 and 'k' in sel and 'k_own' in sel and 'k_off' in sel:
+        raise SpecError('selection: give k, or k_own and k_off (k is the default of a missing one), not all three')
     if sel.get('rho', 0.5) > 1:
         raise SpecError('selection.rho must be <= 1')
     if sel.get('gamma', 0.9) > 1:
@@ -967,6 +971,8 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
     if v7:
         selector = TreeAdapterSelector(adapters, sel['home_prior'], {t['tree_id']: t['owner'] for t in spec['trees']},
                                        rho=float(sel.get('rho', 0.5)), k=float(sel.get('k', 4.0)),
+                                       k_own=float(sel['k_own']) if 'k_own' in sel else None,
+                                       k_off=float(sel['k_off']) if 'k_off' in sel else None,
                                        gamma=float(sel.get('gamma', 0.9)), pool_share=float(sel.get('pool_share', 1.0)),
                                        seed=spec.get('seed'))
     else:

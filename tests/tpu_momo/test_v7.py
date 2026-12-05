@@ -667,7 +667,7 @@ def test_v7_spec_validation(block, capsys):
     assert cli.main([write(s), '--validate-only', '--static']) == 0
     assert 'phase A 8 jobs, B 4, C 8' in capsys.readouterr().out
     for mutate, msg in [
-            (lambda d: d['selection'].update(k_own=10), 'unknown keys'),
+            (lambda d: d['selection'].update(k_own=10, k_off=4), 'not all three'),   # (with the spec's k)
             (lambda d: d['selection'].update(gamma=1.5), 'gamma'),
             (lambda d: d['selection'].update(pool_share=2), 'pool_share'),
             (lambda d: d.update(max_waiting_per_model=1), 'does not apply'),

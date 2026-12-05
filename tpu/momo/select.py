@@ -156,11 +156,20 @@ class TreeAdapterSelector:
     counts are first multiplied by gamma (cells that are not updated keep theirs). Draw: one sample from every cell of
     the parent's tree, the largest wins, over ALL adapters: the draw never looks at capacity or failures (the runner
     makes a drawn job wait for room instead). No rotation, no fixed adapter.
+
+    Prior strength per cell (optional k_own / k_off, the table selector's v6 pair; MOMO v7 no-warmup): a cell of
+    an adapter on a tree of ITS OWN model has strength k_own, every other cell (another model's tree, an unknown
+    tree) k_off:
+        k(t, a)   = k_own if model(a) == owner(t) else k_off
+        posterior = Beta(k(t, a) * mu + w[t, a],  k(t, a) * (1 - mu) + n[t, a] - w[t, a])
+    and the adapter-level pooling above uses kbar_a = mean_t k(t, a) (the mean over the block's trees, exactly as
+    mbar_a is the mean of mu0) in place of k. Without them both equal k and everything above is unchanged, bit for
+    bit; the checkpoint then keeps its old form (key 'k').
     """
 
     def __init__(self, adapters: list[Adapter], home_prior: dict[str, float], tree_owner: dict[str, str], *,
                  rho: float = 0.5, k: float = 4.0, gamma: float = 0.9, pool_share: float = 1.0,
-                 seed: int | None = None):
+                 seed: int | None = None, k_own: float | None = None, k_off: float | None = None):
         self.adapters = list(adapters)
         self.by_name = {a.name: a for a in self.adapters}
         self.models = sorted({a.model for a in adapters})
@@ -172,13 +181,17 @@ class TreeAdapterSelector:
         bad = {m: p for m, p in home_prior.items() if not 0.0 < float(p) < 1.0}
         if bad:
             raise ValueError(f'home_prior rates must be in (0, 1): {bad}')
-        if not all(math.isfinite(float(x)) for x in (rho, k, gamma, pool_share)) or not 0.0 < rho <= 1.0 or k <= 0 \
-                or not 0.0 < gamma <= 1.0 or not 0.0 <= pool_share <= 1.0:
-            raise ValueError('need finite 0 < rho <= 1, k > 0, 0 < gamma <= 1, 0 <= pool_share <= 1')
+        k_own, k_off = (k if k_own is None else k_own), (k if k_off is None else k_off)
+        if not all(math.isfinite(float(x)) for x in (rho, k, k_own, k_off, gamma, pool_share)) or not 0.0 < rho <= 1.0 \
+                or k <= 0 or k_own <= 0 or k_off <= 0 or not 0.0 < gamma <= 1.0 or not 0.0 <= pool_share <= 1.0:
+            raise ValueError('need finite 0 < rho <= 1, k > 0 (k_own > 0, k_off > 0), 0 < gamma <= 1, '
+                             '0 <= pool_share <= 1')
         if any('|' in x for x in list(self.by_name) + list(self.tree_owner)):
             raise ValueError("tree ids and adapter names must not contain '|' (checkpoint cell keys are 'tree|adapter')")
         self.p = {m: float(home_prior[m]) for m in sorted(need)}
         self.rho, self.k, self.gamma, self.pool_share = float(rho), float(k), float(gamma), float(pool_share)
+        self.k_own, self.k_off = float(k_own), float(k_off)   # (both = k unless given)
+        self.split_k = self.k_own != self.k_off or self.k_own != self.k
         self.rng = random.Random(seed)
         self.rec: dict[tuple[str, str], list[float]] = {}     # (tree, adapter name) -> faded [wins, trials]
         self.raw: dict[tuple[str, str], list[int]] = {}       # the same, unfaded (reporting only)
@@ -191,23 +204,36 @@ class TreeAdapterSelector:
             return self.rho * self.p[adapter.model]
         return self.p[owner] * (1.0 if adapter.model == owner else self.rho)
 
+    def strength(self, tree: str, adapter: Adapter) -> float:
+        """The cell's prior strength: k_own on a tree of the adapter's own model, else k_off (both k by default)."""
+        return self.k_own if self.tree_owner.get(tree) == adapter.model else self.k_off
+
+    def pooled_strength(self, adapter: Adapter) -> float:
+        """kbar_a: the mean cell strength of the adapter over the block's trees (k when k_own == k_off)."""
+        if self.k_own == self.k_off:
+            return self.k_own                    # exactly, not a float mean of equal numbers
+        trees = list(self.tree_owner) or [None]
+        return sum(self.strength(t, adapter) for t in trees) / len(trees)
+
     def pooled(self, adapter: Adapter) -> tuple[float, float]:
         """(the adapter's pooled posterior mean over all trees, its pooled faded trials N_a)."""
         W = sum(v[0] for (_, a), v in self.rec.items() if a == adapter.name)
         N = sum(v[1] for (_, a), v in self.rec.items() if a == adapter.name)
         trees = list(self.tree_owner) or [None]
         mbar = sum(self.mu0(t, adapter) for t in trees) / len(trees)
-        return (self.k * mbar + W) / (self.k + N), N
+        kbar = self.pooled_strength(adapter)
+        return (kbar * mbar + W) / (kbar + N), N
 
     def prior_mean(self, tree: str, adapter: Adapter) -> float:
         pm, N = self.pooled(adapter)
-        lam = self.pool_share * N / (N + self.k)
+        lam = self.pool_share * N / (N + self.pooled_strength(adapter))
         return (1.0 - lam) * self.mu0(tree, adapter) + lam * pm
 
     def posterior(self, tree: str, adapter: Adapter) -> tuple[float, float]:
         mu = self.prior_mean(tree, adapter)
+        k = self.strength(tree, adapter)
         w, n = self.rec.get((tree, adapter.name), (0.0, 0.0))
-        return self.k * mu + w, self.k * (1.0 - mu) + (n - w)
+        return k * mu + w, k * (1.0 - mu) + (n - w)
 
     def mean(self, tree: str, adapter: Adapter) -> float:
         a, b = self.posterior(tree, adapter)
@@ -234,16 +260,25 @@ class TreeAdapterSelector:
     def to_dict(self) -> dict:
         return dict(format=TS_FORMAT, cells={f'{t}|{a}': v for (t, a), v in sorted(self.rec.items())},
                     raw={f'{t}|{a}': v for (t, a), v in sorted(self.raw.items())},
-                    home_prior=self.p, rho=self.rho, k=self.k, gamma=self.gamma, pool_share=self.pool_share,
+                    home_prior=self.p, rho=self.rho, gamma=self.gamma, pool_share=self.pool_share,
+                    # one strength: the v7 form ('k'); k_own / k_off given and different from it: those two
+                    **(dict(k_own=self.k_own, k_off=self.k_off) if self.split_k else dict(k=self.k)),
                     tree_owner=self.tree_owner, adapters=[[a.name, a.model, a.ref] for a in self.adapters])
+
+    @staticmethod
+    def _strengths(d: dict) -> tuple:
+        """(k_own, k_off) of a checkpoint's selector records in either form."""
+        return d.get('k_own', d.get('k')), d.get('k_off', d.get('k'))
 
     def load(self, d: dict) -> None:
         if d.get('format') != TS_FORMAT:
             raise ValueError(f'checkpoint selector records have format {d.get("format")!r}, not {TS_FORMAT!r} '
                              '(written by another selection rule): start a fresh out_dir')
         mine = self.to_dict()
-        diff = [key for key in ('home_prior', 'rho', 'k', 'gamma', 'pool_share', 'tree_owner', 'adapters')
+        diff = [key for key in ('home_prior', 'rho', 'gamma', 'pool_share', 'tree_owner', 'adapters')
                 if d.get(key) != mine[key]]
+        if self._strengths(d) != (self.k_own, self.k_off):
+            diff.append('k (k_own / k_off)')
         if diff:
             raise ValueError(f'checkpoint was written with another {diff}; the spec must match to resume')
         self.rec = {tuple(key.split('|', 1)): [float(x) for x in v] for key, v in d['cells'].items()}
