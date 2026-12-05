@@ -790,7 +790,7 @@ def test_v7_train_spec_validation(block, tmp_path, capsys):
             (lambda d: d['train'].update(mode='v6'), 'missing keys|does not apply'),
             (lambda d: d.pop('train'), 'missing keys|unknown keys|no train block'),
             (lambda d: d['models']['gemma'].update(state_path='tinker://m/weights/000012'), 'unknown keys'),
-            (lambda d: d['models']['gemma'].update(ingress_url='http://x'), 'unknown keys'),
+            (lambda d: d['models']['gemma'].update(ingress_url='http://x'), "needs models.gemma.ingress 'model'"),
             (lambda d: d['models']['gemma'].pop('trainer_url'), 'missing keys'),
             (lambda d: d['models']['gemma'].update(trainer_url='TBD'), 'not filled in'),
             (lambda d: d['adapters'][0].pop('import'), 'exactly one of state_path / import'),

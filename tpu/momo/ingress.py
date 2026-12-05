@@ -35,6 +35,14 @@ phase is open while any job of ANY of the model's adapters is in flight; before 
 adapter is committed on the ingress (uploads the missing ones). The ingress publishes all of them on each farm it
 leases and balances requests over its farms; a job only names its adapter (job(adapter_name) yields its lora name).
 Which adapter a parent uses is MOMO's draw and is never changed here.
+
+Model-level replace (MOMO v7-train on a model ingress; ModelIngressSession.replace): a new version of ONE adapter is
+uploaded with previous_lora_name = the name the ingress serves for that adapter now. A model ingress (its /status
+says adapter_hot_swap) swaps just that adapter: the phase stays open, the model's other adapters keep generating,
+requests that still name the old version are cancelled, and each leased farm takes the new tar over the old one once
+its groups in flight have finished (serving.Ingress.replace_adapter_hot). Requests for the new name queue on the
+ingress until a farm holds it. An ingress that was restarted serves the step-12 tars again; the next phase open then
+uploads each adapter's current version over whichever of its earlier versions the ingress has.
 """
 from __future__ import annotations
 
@@ -279,7 +287,9 @@ class IngressSession:
     async def _ensure_adapter_locked(self):
         await self._ensure_committed(self.lora_name, self.digest, self.tar_path)
 
-    async def _ensure_committed(self, lora_name, digest, tar_path):
+    async def _ensure_committed(self, lora_name, digest, tar_path, replaces=()):
+        """replaces (model-level ingress only): earlier names of this adapter; the one the ingress has committed is
+        sent as previous_lora_name, so the upload replaces it (hot swap) instead of asking for another slot."""
         deadline, delay = time.monotonic() + self.upload_deadline, self.retry_delay
         while True:
             try:
@@ -291,15 +301,23 @@ class IngressSession:
                     return
                 if self.no_upload:
                     raise ValueError('no committed adapter yet (the trainer saves it for the sampler)')
+                params = {'lora_name': lora_name}
+                previous = next((name for name in replaces if name in committed), None)
+                if previous is not None:
+                    if not status.get('adapter_hot_swap'):
+                        raise RuntimeError(f'ingress {self.url} cannot replace one adapter of several (no '
+                                           'adapter_hot_swap in /status: not a model-level ingress of this package)')
+                    params['previous_lora_name'] = previous
                 self.uploads += 1
-                logger.info('uploading %s (%s) to %s', lora_name, tar_path, self.url)
+                logger.info('uploading %s (%s) to %s%s', lora_name, tar_path, self.url,
+                            f', replacing {previous}' if previous else '')
 
                 async def chunks():
                     with open(tar_path, 'rb') as stream:
                         while chunk := await asyncio.to_thread(stream.read, 1024 ** 2):
                             yield chunk
                 async with httpx.AsyncClient(timeout=1800.0) as http:
-                    r = await http.post(self.url + '/skyrl/v1/upload_lora_adapter', params={'lora_name': lora_name},
+                    r = await http.post(self.url + '/skyrl/v1/upload_lora_adapter', params=params,
                                         headers={'X-Adapter-SHA256': digest, 'Content-Type': 'application/x-tar'},
                                         content=chunks())
                 if r.status_code < 400:
@@ -324,9 +342,13 @@ class IngressSession:
 class ModelIngressSession(IngressSession):
     """One model-level ingress for all of a model's adapters (`tars`: adapter name -> tar): one refcounted phase
     shared by their jobs, every adapter committed before the phase opens. job(adapter_name) yields that adapter's
-    lora name; the request then names it and the ingress routes it to any of its farms (all hold every adapter)."""
+    lora name; the request then names it and the ingress routes it to any of its farms (all hold every adapter).
 
-    def __init__(self, url: str, tars: dict[str, str], **kw):
+    MOMO v7-train (module docstring, Model-level replace): replace(adapter_name, tar) publishes a new version of one
+    adapter; set_adapter() names the version an adapter is at without uploading (resume); before_ensure, when given,
+    is awaited before every commit check (the publisher brings every adapter's current version up to date)."""
+
+    def __init__(self, url: str, tars: dict[str, str], *, before_ensure=None, **kw):
         if not tars:
             raise ValueError('a model ingress needs at least one adapter')
         super().__init__(url, None, **kw)
@@ -336,15 +358,47 @@ class ModelIngressSession(IngressSession):
         if len(set(names)) != len(names):
             raise ValueError(f'model ingress {url}: two adapters are the same tar ({sorted(tars)})')
         self.lora_name = '+'.join(sorted(tars))            # logs only
+        # adapter name -> the lora names of its EARLIER versions (newest first): what an upload may replace
+        self.earlier: dict[str, list[str]] = {name: [] for name in tars}
+        self.before_ensure = before_ensure
 
     @asynccontextmanager
     async def job(self, adapter_name: str):
-        lora_name = self.adapters[adapter_name][0]
         async with super().job():
-            yield lora_name
+            yield self.adapters[adapter_name][0]           # (read after the wait: the current version's name)
+
+    def set_adapter(self, adapter_name: str, tar_path: str, digest: str | None = None) -> str:
+        """`adapter_name` is now at the version in `tar_path` (nothing is uploaded here); returns its lora name."""
+        lora, _, tar = self.adapters[adapter_name]
+        if tar == tar_path:
+            return lora
+        new, digest = (f'frozen-{digest[:16]}', digest) if digest else adapter_identity(tar_path)
+        if new != lora:
+            if any(new == other for name, (other, _, _) in self.adapters.items() if name != adapter_name):
+                raise ValueError(f'model ingress {self.url}: {adapter_name} would be the same tar as another adapter')
+            self.earlier[adapter_name] = [lora] + [n for n in self.earlier[adapter_name] if n not in (lora, new)]
+        self.adapters[adapter_name] = (new, digest, tar_path)
+        return new
+
+    async def replace(self, adapter_name: str, tar_path: str, digest: str | None = None) -> str:
+        """Commit a NEW version of ONE adapter (hot swap on the model ingress) and return its lora name. Idempotent:
+        a tar the ingress already has committed is not uploaded again. The phase is not touched."""
+        if digest is None:
+            digest = (await asyncio.to_thread(adapter_identity, tar_path))[1]
+        if self._adapter_lock is None:
+            self._adapter_lock = asyncio.Lock()
+        async with self._adapter_lock:
+            lora = self.set_adapter(adapter_name, tar_path, digest)
+            await self._ensure_committed(lora, digest, tar_path, self.earlier[adapter_name])
+        self.replaced += 1
+        return lora
 
     async def _ensure_adapter_locked(self):
         # Before every phase open (first job, reopen after a lost phase): all adapters committed, in a fixed order.
-        # An upload ends the ingress's open phase; none is open here (this session holds the only one).
-        for lora_name, digest, tar in self.adapters.values():
-            await self._ensure_committed(lora_name, digest, tar)
+        # Nothing is uploaded while the ingress has them (it committed the step-12 tars at start; a version
+        # published since is still there unless the ingress restarted, and then it replaces its earlier version).
+        if self.before_ensure is not None:
+            await self.before_ensure()
+        for name in list(self.adapters):
+            lora_name, digest, tar = self.adapters[name]
+            await self._ensure_committed(lora_name, digest, tar, self.earlier[name])

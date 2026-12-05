@@ -1019,6 +1019,13 @@ class IngressPublisher:
     Pluggable: a publisher for multi-LoRA engines (one farm pool serving all adapters, upload with
     previous_lora_name) only has to provide publish() and sampling_client()."""
 
+    def session(self, exp: 'AdapterTrainExpander'):
+        """The ingress session exp's jobs hold their phase with (job(), recheck(), replace(tar, digest), aclose())."""
+        from .ingress import IngressSession, phase_prefix
+        return IngressSession(exp.ingress_for[exp.adapter_name], exp.tar_path,
+                              prefix=phase_prefix(exp.phase_namespace, exp.adapter_name), expected_n=exp._children,
+                              linger=exp.linger)
+
     async def publish(self, exp: 'AdapterTrainExpander', tar_path: str, digest: str | None = None) -> str:
         """Make `tar_path` (sha256 `digest`) the served version of exp's adapter; return the lora name to sample."""
         return await exp.ingress_session().replace(tar_path, digest)
@@ -1026,6 +1033,71 @@ class IngressPublisher:
     def sampling_client(self, exp: 'AdapterTrainExpander', lora_name: str):
         from ttt_discover.rl.ensemble import DirectBaseSamplingClient
         return DirectBaseSamplingClient(exp.ingress_for[exp.adapter_name].rstrip('/'), lora_name)
+
+
+class _AdapterIngress:
+    """One adapter's side of its model's shared ingress.ModelIngressSession: the session surface
+    AdapterTrainExpander uses (job, recheck, replace, aclose), bound to that adapter."""
+
+    def __init__(self, shared, adapter_name: str):
+        self.shared, self.adapter_name = shared, adapter_name
+
+    def job(self):
+        return self.shared.job(self.adapter_name)
+
+    def recheck(self):
+        self.shared.recheck()
+
+    async def replace(self, tar_path: str, digest: str | None = None) -> str:
+        return await self.shared.replace(self.adapter_name, tar_path, digest)
+
+    async def aclose(self):
+        await self.shared.aclose()
+
+
+class ModelIngressPublisher(IngressPublisher):
+    """MOMO v7-train on a MODEL-level ingress (spec models.<m>.ingress 'model' on a farm_train model; MOMO-gen's
+    multi-LoRA serving): ONE ingress, one phase and one farm pool for all of the model's adapters; every leased farm
+    holds all of them. One publisher per model, shared by its AdapterTrainExpanders (register()).
+
+    publish() of adapter X uploads its new tar to the model ingress with previous_lora_name = X's served version
+    (ingress.ModelIngressSession.replace): the ingress swaps X's slot on every leased farm and nothing else. The
+    model's other adapters keep their phase, their requests and their versions. X's own generations were drained or
+    killed by its expander before (the v6 kill window, as on the per-adapter path); whatever of X's old version is
+    still on the ingress is cancelled there. The guarantees are AdapterTrainExpander's, unchanged: journal before
+    the upload, adoption on restart if the ingress serves the journalled name, a sampling client on the new name,
+    job versions.
+
+    Before every phase open the session asks sync(): each adapter not yet open looks at its publish journal (an
+    interrupted publish the ingress serves is adopted BEFORE the commit check, which would otherwise upload the
+    older version over it), and every adapter's current tar is handed to the session."""
+
+    def __init__(self, url: str, base_tars: dict[str, str], *, model_name: str, phase_namespace: str = 'momo',
+                 linger: float = 120.0):
+        self.url, self.base_tars = url, dict(base_tars)        # adapter name -> its step-12 tar (the ingress's own)
+        self.model_name, self.phase_namespace, self.linger = model_name, phase_namespace, linger
+        self.exps: dict[str, 'AdapterTrainExpander'] = {}
+        self.shared = None
+
+    def register(self, exp: 'AdapterTrainExpander') -> None:
+        if exp.adapter_name not in self.base_tars:
+            raise ValueError(f'{exp.adapter_name} is not an adapter of the model ingress {self.url}')
+        self.exps[exp.adapter_name] = exp
+
+    async def sync(self) -> None:
+        for exp in self.exps.values():
+            if exp.training is None:
+                await exp._recover_publish()
+            await asyncio.to_thread(self.shared.set_adapter, exp.adapter_name, exp.tar_path)
+
+    def session(self, exp: 'AdapterTrainExpander'):
+        if self.shared is None:
+            from .ingress import ModelIngressSession, phase_prefix
+            self.shared = ModelIngressSession(
+                self.url, self.base_tars, prefix=phase_prefix(self.phase_namespace, 'model:' + self.model_name),
+                expected_n=exp._children, linger=self.linger, before_ensure=self.sync)
+        self.shared.set_adapter(exp.adapter_name, exp.tar_path)
+        return _AdapterIngress(self.shared, exp.adapter_name)
 
 
 class AdapterTrainExpander(TrainableFarmExpander):
@@ -1044,6 +1116,8 @@ class AdapterTrainExpander(TrainableFarmExpander):
     - sampling: never through the trainer (export mode refuses it). Version 0 is the adapter's step-12 tar on its
       ingress (committed by the ingress runner, exactly MOMO-gen's); the sampling client is a
       DirectBaseSamplingClient on that ingress with the current version's lora name.
+    - where it is served: `publisher`. Default IngressPublisher: the adapter's OWN ingress. ModelIngressPublisher: the
+      model's ONE model-level ingress (multi-LoRA serving), where a publish swaps only this adapter's slot.
     - publish (inside the v6 kill window, so nothing of this adapter generates): trainer save (state + sampler; the
       trainer writes <checkpoint>.peft.tar and pushes nothing) -> GET .../training_runs/<model_id>/checkpoints/<id>/peft
       into <log_path>/peft/ (sha256 checked) -> journal -> publisher.publish (upload to the adapter's ingress) -> new
@@ -1071,6 +1145,9 @@ class AdapterTrainExpander(TrainableFarmExpander):
         self.base_model = base_model or spec.model_name
         self.trainer_lock = trainer_lock
         self.publisher = publisher or IngressPublisher()
+        if hasattr(self.publisher, 'register'):
+            self.publisher.register(self)
+        self._recover_lock = asyncio.Lock()              # _recover_publish: this adapter's open vs the publisher's sync
         self.base_tar = self.tar_path = tar_path      # the tar of the version expand() samples now
         self.lora_name: str | None = None
         self.state_path = settings.state_path or None    # None: imported at the first open
@@ -1082,11 +1159,7 @@ class AdapterTrainExpander(TrainableFarmExpander):
     # ------------------------------------------------------------------ serving
     def ingress_session(self):
         if self.adapter_name not in self.sessions:
-            from .ingress import IngressSession, phase_prefix
-            self.sessions[self.adapter_name] = IngressSession(
-                self.ingress_for[self.adapter_name], self.tar_path,
-                prefix=phase_prefix(self.phase_namespace, self.adapter_name), expected_n=self._children,
-                linger=self.linger)
+            self.sessions[self.adapter_name] = self.publisher.session(self)
         return self.sessions[self.adapter_name]
 
     def session(self, adapter, children):
@@ -1203,6 +1276,10 @@ class AdapterTrainExpander(TrainableFarmExpander):
 
     async def _recover_publish(self) -> None:
         """An update whose publish was journalled but not checkpointed by the runner (module / class docstring)."""
+        async with self._recover_lock:
+            await self._recover_publish_locked()
+
+    async def _recover_publish_locked(self) -> None:
         try:
             j = await asyncio.to_thread(_read_json, self._journal())
         except (OSError, ValueError):

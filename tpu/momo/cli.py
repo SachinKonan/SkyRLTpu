@@ -171,7 +171,9 @@ ADAPTER_KEYS = {'farm': {'name', 'model', 'tar', 'ingress_ready', 'ingress_url'}
                 'farm_train': {'name', 'model'}}
 # MOMO v7-train: every adapter of a trainable model is a training unit (module docstring)
 V7T_MODEL_KEYS = {'farm_train': (MODEL_KEYS['farm_train'] - {'state_path', 'ingress_url'})
-                  | {'train_client_env', 'import_base_model'}}
+                  | {'train_client_env', 'import_base_model'}
+                  # the model-level ingress keys of a 'farm' model (ingress_url here = the MODEL ingress)
+                  | {'ingress', 'ingress_ready', 'ingress_url', 'max_parents_per_adapter'}}
 V7T_ADAPTER_KEYS = {'farm_train': ADAPTER_KEYS['farm'] | {'state_path', 'import'},
                     'tinker': ADAPTER_KEYS['tinker'] | {'shim_url', 'train_url'}}
 IMPORT_KEYS = {'model_id', 'checkpoint_id', 'archive_uri', 'lora_seed', 'lora_alpha'}
@@ -465,7 +467,7 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
                     raise SpecError(f"models.{m}: missing ingress_ready {mc['ingress_ready']} (model ingress not up?)")
                 if 'max_parents_per_adapter' in mc and not _pos_int(mc['max_parents_per_adapter']):
                     raise SpecError(f'models.{m}.max_parents_per_adapter must be a positive integer')
-            else:
+            elif kind == 'farm' or v7t:    # (a legacy farm_train model's ingress_url is its trainer's ingress)
                 for k in ('ingress_ready', 'ingress_url', 'max_parents_per_adapter'):
                     if k in mc:
                         raise SpecError(f"models.{m}.{k} needs models.{m}.ingress 'model'")
@@ -483,7 +485,7 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
         if a['name'] in names:
             raise SpecError(f"adapters[{i}]: duplicate name {a['name']}")
         names.add(a['name'])
-        if kind == 'farm' and model_ingress(spec['models'][m]):
+        if model_ingress(spec['models'][m]) and (kind == 'farm' or v7t):
             if not Path(a['tar']).is_file():
                 raise SpecError(f"adapters[{i}]: missing adapter tar {a['tar']}")
             if 'ingress_ready' in a or 'ingress_url' in a:
@@ -517,8 +519,9 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
 
 
 def model_ingress(mc: dict) -> bool:
-    """A farm model served by ONE model-level ingress for all its adapters (models.<m>.ingress 'model')."""
-    return mc.get('kind') == 'farm' and mc.get('ingress', 'adapter') == 'model'
+    """A farm model served by ONE model-level ingress for all its adapters (models.<m>.ingress 'model'): a frozen
+    'farm' model, or a v7-train 'farm_train' model (each trained version replaces its adapter's slot there)."""
+    return mc.get('kind') in FARM_KINDS and mc.get('ingress', 'adapter') == 'model'
 
 
 def adapter_caps(spec: dict) -> dict[str, int]:
@@ -984,7 +987,7 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                      for i, m in enumerate(sorted(spec['models']))}
     else:
         from .backends import (AdapterTrainExpander, FarmExpander, HttpTinkerExpander, ModelIngressExpander,
-                               TrainableFarmExpander, TrainSettings)
+                               ModelIngressPublisher, TrainableFarmExpander, TrainSettings)
         from .runner import AdapterSetExpander
         envs = load_client_envs(spec)
         penv, info, warnings = process_environment(spec, envs)
@@ -1008,16 +1011,25 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                     # serialized by the shared lock), each served by its own frozen ingress
                     fields = {k: mc[k] for k in TRAIN_SETTING_KEYS if k in mc}
                     fields.setdefault('adv_estimator', env['TTD_ADV_ESTIMATOR'])
+                    fields.pop('ingress_url', None)          # (model-level ingress url: not a trainer setting)
                     lock, units = asyncio.Lock(), {}
+                    publisher = model_url = None
+                    if model_ingress(mc):
+                        # multi-LoRA serving: the model's ONE ingress holds all its adapters; a publish replaces
+                        # only that adapter's slot there (backends.ModelIngressPublisher)
+                        tars = {a['name']: a['tar'] for a in spec['adapters'] if a['model'] == m}
+                        model_url = _model_ingress_url(m, mc, tars)
+                        publisher = ModelIngressPublisher(model_url, tars, model_name=ms.model_name,
+                                                          phase_namespace=str(out.resolve()))
                     for a in spec['adapters']:
                         if a['model'] != m:
                             continue
                         settings = TrainSettings(**fields, state_path=a.get('state_path', ''),
                                                  log_path=str(out / 'train' / m / a['name']))
                         units[a['name']] = AdapterTrainExpander(
-                            ms, settings, a['name'], ingress_url=_ingress_url(a), tar_path=a['tar'], trainer_lock=lock,
-                            source=a.get('import'), base_model=mc.get('import_base_model'),
-                            phase_namespace=str(out.resolve()))
+                            ms, settings, a['name'], ingress_url=model_url or _ingress_url(a), tar_path=a['tar'],
+                            trainer_lock=lock, source=a.get('import'), base_model=mc.get('import_base_model'),
+                            publisher=publisher, phase_namespace=str(out.resolve()))
                     expanders[m] = AdapterSetExpander(units)
                 elif mc['kind'] == 'farm_train':
                     fields = {k: mc[k] for k in TRAIN_SETTING_KEYS if k in mc}
