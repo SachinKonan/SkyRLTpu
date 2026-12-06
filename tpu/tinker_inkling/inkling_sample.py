@@ -248,8 +248,22 @@ def _pick_key(sampler_path: str, requested: str, allowed=None) -> str:
     return min(pool, key=lambda k: (load.get(k, 0), k != requested))
 
 
+_services = {}
+
+
+def _service(api_key: str):
+    """ONE tinker ServiceClient (= one Tinker session) per key name per process. 12-06: a new ServiceClient per
+    (sampler path, key), per publish and per lookup, never closed, hit 'Too many active sessions' on the paid keys after
+    ~2 h of AHC v8 (every mirror update adds new paths). The SDK grows its HTTP pools per session, so sharing does not cap
+    sampling concurrency."""
+    sc = _services.get(api_key)
+    if sc is None:
+        import tinker
+        sc = _services[api_key] = tinker.ServiceClient(api_key=_resolve_key(api_key))
+    return sc
+
+
 async def _sampling_client(sampler_path: str, api_key: str):
-    import tinker
     key = (sampler_path, api_key)
     # 12-04: Tinker POISONS a SamplingClient that sat idle too long ("This SamplingClient is poisoned ... sampling client
     # was idle too long"): every later request 400s and a MOMO runner stops after 8 identical failures (AHC b1 gen,
@@ -257,8 +271,7 @@ async def _sampling_client(sampler_path: str, api_key: str):
     now = time.time()
     hit = _clients.get(key)
     if hit is None or now - hit[1] > CLIENT_IDLE_S:
-        sc = tinker.ServiceClient(api_key=_resolve_key(api_key))
-        hit = (await sc.create_sampling_client_async(model_path=sampler_path), now)
+        hit = (await _service(api_key).create_sampling_client_async(model_path=sampler_path), now)
     _clients[key] = (hit[0], now)
     return hit[0]
 

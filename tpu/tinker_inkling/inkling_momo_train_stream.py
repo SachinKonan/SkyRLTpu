@@ -1008,7 +1008,7 @@ class Trainer:
         if path not in self._base_cache:
             import tinker
             try:
-                rc = tinker.ServiceClient(api_key=S._resolve_key(self.owner_key)).create_rest_client()
+                rc = S._service(self.owner_key).create_rest_client()     # shared session (12-06 session leak)
                 run = await rc.get_training_run_by_tinker_path_async(path)
                 self._base_cache[path] = ':free' not in (getattr(run, 'base_model', '') or '')
             except Exception as e:  # noqa: BLE001
@@ -1088,17 +1088,12 @@ class Trainer:
                     max_abs_diff=max(d) if d else None, hash=h)
 
     async def _delete_ckpt(self, key, path):
-        import tinker
-        sc = tinker.ServiceClient(api_key=S._resolve_key(key))
         try:
-            await sc.create_rest_client().delete_checkpoint_from_tinker_path_async(path)
+            await S._service(key).create_rest_client().delete_checkpoint_from_tinker_path_async(path)   # shared session
             return True
         except Exception as e:  # noqa: BLE001
             _log(f'MIRROR delete {path} on {key} failed: {type(e).__name__}: {str(e)[:150]}')
             return '404' in str(e)
-        finally:
-            with contextlib.suppress(BaseException):
-                await asyncio.wait_for(_aw(sc.close('success', detail='train-ink mirror prune')), 60)
 
     async def _mirror(self, state_path, paid_path, nxt):
         """Never raises (except cancellation). {ok, path, key, seconds, parity, tries}."""
@@ -1152,7 +1147,7 @@ class Trainer:
         import tinker
         for attempt in range(3):
             try:
-                rc = tinker.ServiceClient(api_key=S._resolve_key(self.owner_key)).create_rest_client()
+                rc = S._service(self.owner_key).create_rest_client()     # shared session (12-06 session leak)
                 await rc.publish_checkpoint_from_tinker_path_async(path)
                 if rotation:
                     _add_published(path)
