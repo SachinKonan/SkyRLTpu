@@ -298,6 +298,26 @@ async def _sampling_client(sampler_path: str, api_key: str):
     return hit[0]
 
 
+DROP_LOG = os.environ.get('INKLING_DROP_LOG', os.path.expanduser('~/inkling-momo/run/dropped-candidates.jsonl'))
+
+
+def _record_drop(parent: dict, child_text: str, err: BaseException):
+    """Append one dropped child (parent id + code hash, the child's full decoded completion, the error) to DROP_LOG."""
+    import hashlib
+    pcode = parent.get('code') or ''
+    row = dict(at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), pid=os.getpid(), problem=_problem,
+               parent_id=parent.get('id') or parent.get('state_id'), parent_value=parent.get('value'),
+               parent_code_sha1=hashlib.sha1(pcode.encode()).hexdigest()[:12], error=f'{type(err).__name__}: {str(err)[:600]}',
+               child_chars=len(child_text), child=child_text[-60000:])
+    try:
+        with open(DROP_LOG, 'a') as fh:
+            fh.write(json.dumps(row) + '\n')
+    except OSError:
+        pass
+    print(f'{row["at"]} DROPPED child of parent {row["parent_id"]} / {row["parent_code_sha1"]}: {row["error"][:160]}',
+          file=sys.stderr, flush=True)
+
+
 async def inkling_sample(parent_states: list[dict], sampler_path: str, api_key: str, n: int) -> list[list[tuple]]:
     if _problem is None:
         raise RuntimeError('call load_recipe("erdos" | "circuit" | "kakeya" | "ahc") first')
@@ -343,7 +363,16 @@ async def inkling_sample(parent_states: list[dict], sampler_path: str, api_key: 
         async def grade(seq):
             cap = _Capture()
             env = Env(renderer, State.from_dict(parent), cap, cfg)
-            res = await env.step(seq.tokens, 0)
+            try:
+                res = await env.step(seq.tokens, 0)
+            except Exception as e:  # noqa: BLE001
+                if not getattr(e, 'drop_candidate', False):
+                    raise
+                # 12-06: a child whose grade was dropped after the infra retries ("AHC worker exited 1 without a
+                # verdict") used to 500 the whole call (its 31 graded siblings resampled by MOMO). Now it comes back as a
+                # dropped child, exactly as the MOMO-train shim returns it, and is recorded for diagnosis.
+                _record_drop(parent, tok.decode(seq.tokens), e)
+                return (None, None, None, '[dropped: grading infrastructure]', {})
             # 5th element (momo-v7gen): where the child was graded (farm / host class / CPU model), {} if unknown.
             # MOMO clients read elements 0-3 by index, so older ones are unaffected.
             m = getattr(res, 'metrics', None) or {}
