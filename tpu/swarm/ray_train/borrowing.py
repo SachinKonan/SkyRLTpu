@@ -351,8 +351,9 @@ class Borrower:
                 if (body.get('cancelled') is not True or body.get('acquire_id') != identity['acquire_id']
                         or body.get('instance') != identity['farm_instance']):
                     raise BorrowingProtocolError('acquire cancellation not acknowledged')
-            self.pending_acquire = None
-            self.uncertain_until = 0
+            if self.pending_acquire is pending:  # a newer acquire keeps its own fence
+                self.pending_acquire = None
+                self.uncertain_until = 0
             self._event('acquire_reconciled', service=url)
         except Exception as exc:
             # Never infer cancellation from elapsed TTL or an unreachable/new

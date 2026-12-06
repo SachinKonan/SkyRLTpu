@@ -479,12 +479,15 @@ class MultiRunBorrower:
                     or member.closed or url in self.yielding):
                 continue
             if time.monotonic() < member.uncertain_until:
-                if not member.pending_acquire:
-                    continue
                 # An ambiguous acquire (no reply in time: e.g. the farm queued it behind another run's upload)
                 # fences the farm until the farm acknowledges /cancel_acquire. Only reserve() asked for that, and
-                # this loop never reached reserve() for a fenced member: it stayed fenced forever. Ask every pass.
-                await member._reconcile_acquire()
+                # this loop never reached reserve() for a fenced member: it stayed fenced forever. Ask every pass,
+                # under the member lock that reserve() holds around its acquire: a locked member's acquire may be
+                # in flight in an overlapping pass (reserve() runs one next to this loop), never cancel that one.
+                if not member.pending_acquire or member.lock.locked():
+                    continue
+                async with member.lock:
+                    await member._reconcile_acquire()
                 if time.monotonic() < member.uncertain_until:
                     continue
             self.acquiring = url

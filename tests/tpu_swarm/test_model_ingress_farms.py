@@ -943,3 +943,49 @@ def test_ambiguous_acquire_is_reconciled_instead_of_fencing_the_farm_forever(tmp
                 model=names['s3'], prompt=[1, 2], n=2, max_tokens=4)), 10)
             assert done.status_code == 200
     asyncio.run(run())
+
+
+def test_a_second_reconcile_pass_never_cancels_an_acquire_still_in_flight(tmp_path, monkeypatch):
+    """MultiRunBorrower.reserve() runs a reconcile pass next to the loop's own. While one pass's acquire is in flight
+    (member lock held, pending_acquire set), the other must not send /cancel_acquire for it: a grant already on its
+    way would be dropped by the farm under the pass installing it."""
+    real = MultiLoraFarm.__call__
+    gate, in_flight, cancels = asyncio.Event(), set(), []
+
+    async def acquire_protocol(farm, request):
+        host, path = request.url.host, request.url.path
+        if path == '/cancel_acquire':
+            body = json.loads(request.content)
+            cancels.append((body['acquire_id'], body['acquire_id'] in in_flight))
+            return httpx.Response(200, json={'cancelled': True, 'acquire_id': body['acquire_id'],
+                                             'instance': farm.incarnation})
+        if path == '/acquire_lease' and not json.loads(request.content).get('lease_id'):
+            acquire_id = json.loads(request.content)['acquire_id']
+            in_flight.add(acquire_id)
+            try:
+                await gate.wait()                      # queued on the farm behind other work
+                return await real(farm, request)
+            finally:
+                in_flight.discard(acquire_id)
+        response = await real(farm, request)
+        if path == '/status' and 'X-Lease-ID' not in request.headers:
+            return httpx.Response(200, json={**response.json(), 'acquire_protocol': 1})
+        return response
+    monkeypatch.setattr(MultiLoraFarm, '__call__', acquire_protocol)
+
+    async def run():
+        async with model_ingress(tmp_path, monkeypatch, urls=('http://farm1',),
+                                 external_pool_target_leases=1) as (http, gateway, farm, events, cfg):
+            await commit_all(http)
+            held_on_demand(gateway)
+            await begin(http, gateway, cfg)
+            borrower, member = gateway.borrower, gateway.borrower.members['http://farm1']
+            await until(lambda: bool(in_flight) and member.pending_acquire is not None, 10)
+            second = asyncio.create_task(borrower._reconcile_once())   # e.g. the controller's admission poll
+            await asyncio.sleep(.2)
+            gate.set()
+            await asyncio.wait_for(second, 10)
+            assert cancels == [], 'no /cancel_acquire for an acquire whose reply is still on its way'
+            await until(lambda: borrower.eligible_pools() != [], 10)
+            assert farm.acquires['farm1'] == 1 and member.pending_acquire is None
+    asyncio.run(run())
