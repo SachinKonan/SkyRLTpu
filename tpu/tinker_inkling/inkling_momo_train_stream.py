@@ -482,15 +482,20 @@ class Trainer:
             k = S._pick_key(sampler_path, api_key, allowed)
             S._inflight_add(k, n)
             watch.keys.add(k)
-            try:
+            bx = [None]
+
+            async def _attempt():                   # a fresh Builder per attempt (12-06: session-limit hold + retry)
                 client = _WatchedClient(await S._sampling_client(sampler_path, k), watch)
                 policy = InklingTwoPhaseTokenCompleter(
                     sampling_client=client, tokenizer=tok,
                     phase1_max_tokens=int(E.get('TTD_M0_PHASE1_MAX_TOKENS', 65536)), temperature=1.0,
                     context_window=int(E.get('TTD_M0_CONTEXT_WINDOW', E.get('CONTEXT_WINDOW', 65536))),
                     min_think_tokens=int(E.get('TTD_MIN_THINK_TOKENS', 0)))
-                b = Builder(parent)
-                group = await do_group_rollout(b, policy, 0)
+                bx[0] = Builder(parent)
+                return await do_group_rollout(bx[0], policy, 0)
+            try:
+                group = await S._hold_retry(_attempt, f'sample on key {k}')
+                b = bx[0]
             finally:
                 S._inflight_add(k, -n)
             if job_id and group is not None:

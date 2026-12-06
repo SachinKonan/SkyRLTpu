@@ -40,6 +40,28 @@ RUN_ONLY = ('SKYRL_RUN_ID', 'TTD_RUN_DIR', 'EXPERIMENT_NAME', 'SKYRL_GRADING_JOU
 _problem = None
 _clients: dict = {}   # (sampler_path, key) -> (SamplingClient, last_used)
 CLIENT_IDLE_S = float(os.environ.get("INKLING_SAMPLING_CLIENT_IDLE_S", 1200))   # see _sampling_client (12-04)
+# 12-06: Tinker 'Too many active sessions' 400s are transient (old sessions time out); a 500 counts toward MOMO's
+# 8-identical-failures abort, so such calls are HELD and retried with backoff for up to SESSION_RETRY_S.
+SESSION_RETRY_S = float(os.environ.get('INKLING_SESSION_RETRY_S', 900))
+
+
+def _session_limited(e: BaseException) -> bool:
+    return 'Too many active sessions' in str(e)
+
+
+async def _hold_retry(make, what=''):
+    """await make() (a fresh coroutine per attempt); on a session-limit error wait and retry until SESSION_RETRY_S."""
+    deadline, wait = time.time() + SESSION_RETRY_S, 15.0
+    while True:
+        try:
+            return await make()
+        except Exception as e:  # noqa: BLE001
+            if not _session_limited(e) or time.time() + wait > deadline:
+                raise
+            print(f'{time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())} session limit {what}: holding {wait:.0f}s',
+                  file=sys.stderr, flush=True)
+            await asyncio.sleep(wait)
+            wait = min(wait * 2, 120.0)
 
 
 def _paths(env):
@@ -293,6 +315,9 @@ async def inkling_sample(parent_states: list[dict], sampler_path: str, api_key: 
             sampling_client=client, tokenizer=tok, phase1_max_tokens=int(E.get('TTD_M0_PHASE1_MAX_TOKENS', 65536)),
             temperature=1.0, context_window=int(E.get('TTD_M0_CONTEXT_WINDOW', E.get('CONTEXT_WINDOW', 65536))),
             min_think_tokens=int(E.get('TTD_MIN_THINK_TOKENS', 0)))
+
+    async def _complete(key_name, ob, stop, n):
+        return await (await completer_for(key_name)).sample_group(ob, stop, n)
     Env = _env_class()
     cfg = SimpleNamespace(convo_prefix=[], timeout=float(E.get('TTD_GRADE_WAIT_TIMEOUT', 172800)),
                           num_cpus_per_task=int(E.get('NUM_CPUS_PER_TASK', 2)), eval_backend=E.get('TTD_EVAL_BACKEND', 'farm'),
@@ -307,7 +332,7 @@ async def inkling_sample(parent_states: list[dict], sampler_path: str, api_key: 
         _inflight_add(k, n)
         t0, ok = time.time(), False
         try:
-            seqs = await (await completer_for(k)).sample_group(ob, stop, n)
+            seqs = await _hold_retry(lambda: _complete(k, ob, stop, n), f"sample on key {k}")
             ok = True
         finally:
             _inflight_add(k, -n)
