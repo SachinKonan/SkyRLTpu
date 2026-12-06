@@ -122,6 +122,27 @@ no tree_schedule:
     had not committed; nothing drawn before the stop is kept for them), under the job's id; jobs with no committed
     group are refunded and drawn again as in v7. A checkpoint of one commit mode is refused by the other.
 
+MOMO v8-fast (commit 'group' only; RunConfig / spec fill_idle, explore_every; both off = v8 above, bit for bit):
+    fill_idle (AHC v8: the waiting slots filled with picks of the slowest model, draws stopped, the fast model
+    idled). Each model m has a quota W_m of WAITING parent slots (fill_idle_waiting, default slots x
+    parents_per_job). Per parent of a drawn job, the allowed models are the healthy ones whose waiting slots (those
+    this job already took included) are below W_m; the selector's normal draw is kept if its model is allowed,
+    else one more draw over the allowed models' adapters only (TreeAdapterSelector.choose allowed_models). A parent
+    with no allowed model: the job is not drawn (nothing reserved or charged; drawn again on the next wake-up). The
+    draw gate (_may_draw) is then: some healthy model is below its quota, and running + waiting slots < total
+    capacity + sum of the quotas (max_waiting_slots is not used; max_outstanding still bounds open jobs). Outcomes
+    go to the selector for the adapter actually used; groups.jsonl `fill_redraw` (jobs.jsonl: per parent) marks a
+    redraw. A slot refilled after --resume is drawn the same way.
+    explore_every N (AHC b3: every group went to one lineage while the block's winning tree, started lowest, was
+    never a parent). Jobs whose id number is a multiple of N (the job sequence continues across --resume) are
+    exploration jobs: trees ranked by their parent groups so far (committed, from the checkpoint's tree_groups or
+    the selector's raw trials, plus drawn and not yet committed), fewest first, ties in spec tree order rotated by
+    one tree per exploration turn; the first up to parents_per_job trees with a selectable state each give one
+    parent: the tree's best state by its own PUCT (Pool.scores(tree)) below the pending cap and outside the
+    lineages already in the job; its adapter is the tree's OWN adapter '<tree_id>-a12' (no draw, no fill_idle).
+    They commit and update the pool and the selector like any group; rows carry `explore`. No tree with a
+    selectable state: a normal job. Slots of an exploration job refilled after --resume get normal draws.
+
 MOMO v7-train (train_mode 'v7' with the tree_adapter_ts selector; everything above is unchanged without it):
     the training unit is the ADAPTER, not the model. A trainable model's expander is an AdapterSetExpander: one unit
     expander per adapter (TPU: backends.AdapterTrainExpander, all adapters of a model on ONE trainer; Inkling: one
@@ -282,6 +303,8 @@ class Job:
     slot_drawn: list | None = None       # per slot: wall clock of its draw (a refilled slot: of its re-draw)
     slot_known: list | None = None       # per slot: the pool's code set at its draw (novelty of its children)
     started: bool = False                # its first slot has started (dispatched_at / wait_seconds are set then)
+    explore: bool = False                # v8-fast: an exploration job (explore_every)
+    slot_redraw: list | None = None      # v8-fast fill_idle: per slot, its adapter is a redraw (its pick's model full)
 
 
 class _Hooks:
@@ -358,6 +381,12 @@ class RunConfig:
     # drawn slots wait for room (so picks are made from a fresh pool) and waiting + running slots stay below the
     # models' total capacity + this. max_outstanding is then only a safety bound on open job records.
     max_waiting_slots: int = 8
+    # MOMO v8-fast, commit 'group' only (module docstring): fill_idle = per-model waiting quotas replace
+    # max_waiting_slots and a parent's pick for a model at its quota is redrawn among the models below theirs;
+    # fill_idle_waiting: model -> its quota in waiting parent slots (absent: slots x parents_per_job)
+    fill_idle: bool = False
+    fill_idle_waiting: dict = field(default_factory=dict)
+    explore_every: int = 0               # every N-th drawn job is a late-bloomer exploration job (0 = off)
 
 
 def error_signature(exc: BaseException) -> str:
@@ -538,6 +567,25 @@ class MomoRunner:
         self.failure_bursts = 0
         self.update_started_at_group: dict[str, int] = {}   # unit -> its committed groups when its last update began
         self.burst_sig: dict[str, str] = {}
+        # MOMO v8-fast (module docstring)
+        if (cfg.fill_idle or cfg.explore_every) and not self.group:
+            raise ValueError("fill_idle and explore_every need commit 'group'")
+        if cfg.explore_every < 0:
+            raise ValueError('explore_every must be >= 0')
+        if cfg.fill_idle:
+            q = self._fill_quota()
+            if any(int(v) < 1 for v in q.values()) or sum(q.values()) < cfg.parents_per_job:
+                raise ValueError(f'fill_idle quotas {q}: each must be >= 1 and together >= parents_per_job (a job '
+                                 'could never be drawn)')
+        self.own_adapter: dict[str, Adapter] = {}   # explore_every: tree -> its own adapter '<tree_id>-a12'
+        if cfg.explore_every:
+            for t, owner in selector.tree_owner.items():
+                a = selector.by_name.get(f'{t}-a12')
+                if a is None or a.model != owner:
+                    raise ValueError(f'explore_every: tree {t} (owner {owner}) has no own adapter {t}-a12 of model '
+                                     f'{owner}')
+                self.own_adapter[t] = a
+        self.tree_groups: dict[str, int] = {}    # committed parent groups per tree (explore ranking; checkpointed)
 
     def ext_id(self, job_id: str) -> str:
         base = f'{self.incarnation}:{job_id}'
@@ -752,17 +800,34 @@ class MomoRunner:
             return False
         if self.refill:                        # commit 'group', after --resume: finish the partial jobs first
             return self._refill_v7()
-        parents, phase, plan = self._next_parents_v7(k)
-        if not parents:
-            return False
-        adapters = [self.sel.choose(self.pool.tree.get(p['id'], '?')) for p in parents]
+        explore = bool(self.cfg.explore_every) and (self._seq + 1) % self.cfg.explore_every == 0
+        parents = self._explore_parents(k) if explore else []
+        redraw = None
+        if parents:                            # v8-fast exploration job: each tree's own adapter, no draw
+            phase, plan = 'C', None
+            adapters = [self.own_adapter[self.pool.tree[p['id']]] for p in parents]
+        else:
+            explore = False                    # (no tree has a selectable state: a normal job)
+            parents, phase, plan = self._next_parents_v7(k)
+            if not parents:
+                return False
+            if self.cfg.fill_idle:
+                drawn = self._draw_fill_idle(parents)
+                if drawn is None:
+                    return False               # no model has waiting room for all its parents: nothing drawn
+                adapters, redraw = drawn
+            else:
+                adapters = [self.sel.choose(self.pool.tree.get(p['id'], '?')) for p in parents]
         self.pool.reserve([p['id'] for p in parents])
         self.max_pending_seen = max(self.max_pending_seen, max(self.pool.pending.values()))
         programs = len(parents) * self.cfg.children
         self.charged += programs
         self._seq += 1
         job = Job(f'j{self._seq:05d}', None, parents, [self.pool.writer.get(p['id'], '?') for p in parents], programs,
-                  adapters=adapters, phase=phase, plan=plan)
+                  adapters=adapters, phase=phase, plan=plan, explore=explore,
+                  slot_redraw=redraw or ([False] * len(parents) if self.cfg.fill_idle else None))
+        if explore:
+            logger.info('explore %s: %s', job.job_id, [a.name for a in adapters])
         if self.group:
             job.slot_done, job.slot_rec = [False] * len(parents), [None] * len(parents)
             job.slot_started = [None] * len(parents)
@@ -801,9 +866,18 @@ class MomoRunner:
         parents = self.pool.select(len(need), blocked=blocked)
         if len(parents) < len(need):
             return False                       # not enough selectable parents right now: wait, as for a new job
-        for i, p in zip(need, parents):
+        if self.cfg.fill_idle:
+            drawn = self._draw_fill_idle(parents)
+            if drawn is None:
+                return False                   # no waiting room for all of them yet: wait
+            adapters, redraw = drawn
+        else:
+            adapters = [self.sel.choose(self.pool.tree.get(p['id'], '?')) for p in parents]
+        for n, (i, p) in enumerate(zip(need, parents)):
             job.parents[i], job.writers[i] = p, self.pool.writer.get(p['id'], '?')
-            job.adapters[i] = self.sel.choose(self.pool.tree.get(p['id'], '?'))
+            job.adapters[i] = adapters[n]
+            if self.cfg.fill_idle:
+                job.slot_redraw[i] = redraw[n]
         self.refill.pop(0)
         self.pool.reserve([p['id'] for p in parents])
         self.max_pending_seen = max(self.max_pending_seen, max(self.pool.pending.values()))
@@ -822,6 +896,58 @@ class MomoRunner:
                     len(job.parents) - len(need), len(job.parents), len(need))
         self._start_waiting_v7()
         return True
+
+    # ------------------------------------------------------------------ MOMO v8-fast: fill_idle, explore_every
+    def _fill_quota(self) -> dict[str, int]:
+        """fill_idle: model -> its quota of waiting parent slots (fill_idle_waiting, else slots x parents_per_job)."""
+        ppj = self.cfg.parents_per_job
+        return {m: int(self.cfg.fill_idle_waiting.get(m, self.slots.get(m, 1) * ppj)) for m in self.exp}
+
+    def _waiting_by_model(self) -> collections.Counter:
+        return collections.Counter(job.adapters[i].model for job, i in self.wait_slots)
+
+    def _draw_fill_idle(self, parents: list[dict]) -> tuple[list[Adapter], list[bool]] | None:
+        """fill_idle: per parent, the selector's normal draw; when its model is not allowed (in backoff, or its
+        waiting slots, counting the ones this job already took, are at its quota) one more draw restricted to the
+        allowed models' adapters. None (nothing reserved or charged) when some parent has no allowed model."""
+        quota, waiting, healthy = self._fill_quota(), self._waiting_by_model(), self._healthy()
+        adapters, redraw = [], []
+        for p in parents:
+            tree = self.pool.tree.get(p['id'], '?')
+            allowed = {m for m in healthy if waiting[m] < quota[m]}
+            if not allowed:
+                return None
+            a = self.sel.choose(tree)
+            again = a.model not in allowed
+            if again:
+                a = self.sel.choose(tree, allowed_models=allowed)
+            waiting[a.model] += 1
+            adapters.append(a)
+            redraw.append(again)
+        return adapters, redraw
+
+    def _explore_parents(self, k: int) -> list[dict]:
+        """explore_every: one parent per tree for up to k trees, least expanded first (committed + drawn-but-not-
+        committed parent groups of the tree's lineage; ties in spec tree order, rotated by one tree per explore
+        turn): the tree's best state by its OWN PUCT that is below the pending cap and outside the lineages already
+        taken by this job. Trees with no such state are passed over. [] = no tree has one."""
+        trees = list(self.sel.tree_owner)
+        drawn = collections.Counter(self.pool.tree.get(job.parents[i]['id'], '?')
+                                    for job in self.inflight.values() for i in self._todo(job))
+        turn = self._seq // self.cfg.explore_every
+        order = trees[turn % len(trees):] + trees[:turn % len(trees)]
+        order.sort(key=lambda t: self.tree_groups.get(t, 0) + drawn[t])          # stable: the rotated order breaks ties
+        picked, blocked = [], set()
+        for t in order:
+            if len(picked) >= k:
+                break
+            for _, _, s in self.pool.scores(t):
+                if s['id'] in blocked or self.pool.pending.get(s['id'], 0) >= self.pool.pending_cap:
+                    continue
+                picked.append(s)
+                blocked |= self.pool.lineage(s)
+                break
+        return picked
 
     def _start_slot(self, job: Job, i: int) -> None:
         """commit 'group': start ONE parent slot of a drawn job (its adapter and model have room)."""
@@ -988,6 +1114,7 @@ class MomoRunner:
         new = [c.value for c in pr.children if c.value is not None and not (c.code and c.code in known)]
         win = bool(new) and pv is not None and max(new) > float(pv) + self.cfg.eps
         self.sel.record(tree, a, win)
+        self.tree_groups[tree] = self.tree_groups.get(tree, 0) + 1
         self.model_parents[a.model] = self.model_parents.get(a.model, 0) + 1
         self.adapter_parents[a.name] = self.adapter_parents.get(a.name, 0) + 1
         self.completed_programs += self.cfg.children
@@ -1007,6 +1134,10 @@ class MomoRunner:
                    valid=len(valid), children=len(pr.children), added=len(added), version=version,
                    batch=bid if a.name in self.train else None, grading=grading_record([pr]),
                    **{key: stamp(key) for key in TIMING_KEYS}, t_committed=round(now, 3))
+        if self.cfg.fill_idle:
+            rec['fill_redraw'] = bool(job.slot_redraw[i])
+        if self.cfg.explore_every:
+            rec['explore'] = job.explore
         job.slot_rec[i], job.slot_done[i] = rec, True
         self.open_jobs[job.job_id] = job
         self.pool.release([pid])
@@ -1071,6 +1202,10 @@ class MomoRunner:
                    phase=job.phase, tree=None, tree_step=None, trees=[r['tree'] for r in recs],
                    models=[r['model'] for r in recs], adapters=[r['adapter'] for r in recs],
                    win_per_parent=[r['win'] for r in recs], commit='group')
+        if self.cfg.fill_idle:
+            row['fill_redraw'] = [bool(r.get('fill_redraw')) for r in recs]
+        if self.cfg.explore_every:
+            row['explore'] = any(r.get('explore') for r in recs)
         if any(r['grading'] for r in recs):
             g = [r['grading'] or {} for r in recs]
             row.update(grading_per_parent=[(x.get('grading_per_parent') or [{}])[0] for x in g],
@@ -1324,8 +1459,13 @@ class MomoRunner:
         only bounds the open job records."""
         if not self.group:
             return self.outstanding < self.cfg.max_outstanding
-        w = self.cfg.max_waiting_slots
         capacity = sum(self.slots.get(m, 1) for m in self.exp) * self.cfg.parents_per_job
+        if self.cfg.fill_idle:             # v8-fast: per-model waiting quotas instead of max_waiting_slots
+            quota, waiting = self._fill_quota(), self._waiting_by_model()
+            return (any(waiting[m] < quota[m] for m in self._healthy())
+                    and self.running_slots + len(self.wait_slots) < capacity + sum(quota.values())
+                    and self.outstanding < self.cfg.max_outstanding)
+        w = self.cfg.max_waiting_slots
         return (len(self.wait_slots) < w and self.running_slots + len(self.wait_slots) < capacity + w
                 and self.outstanding < self.cfg.max_outstanding)
 
@@ -1632,6 +1772,7 @@ class MomoRunner:
                                      **(dict(commit='group', groups_done=self.groups_done,
                                              failure_bursts=self.failure_bursts,
                                              update_started_at_group=self.update_started_at_group,
+                                             **(dict(tree_groups=self.tree_groups) if self.cfg.explore_every else {}),
                                              open_jobs=[dict(job=j.job_id, phase=j.phase, slots=list(j.slot_rec))
                                                         for j in self.open_jobs.values()])
                                         if self.group else {}),
@@ -1695,6 +1836,11 @@ class MomoRunner:
         self.groups_done = int(d.get('groups_done', 0))
         self.failure_bursts = int(d.get('failure_bursts', 0))
         self.update_started_at_group = {m: int(v) for m, v in (d.get('update_started_at_group') or {}).items()}
+        if 'tree_groups' in d:
+            self.tree_groups = {t: int(v) for t, v in d['tree_groups'].items()}
+        else:                              # (a checkpoint from before explore_every: one selector trial per group)
+            for (t, _), (_, n) in self.sel.raw.items():
+                self.tree_groups[t] = self.tree_groups.get(t, 0) + int(n)
         for o in d.get('open_jobs') or []:
             recs = [dict(x) if x else None for x in o['slots']]
             if not any(recs):
@@ -1706,6 +1852,9 @@ class MomoRunner:
             job.slot_done, job.slot_rec = [x is not None for x in recs], recs
             job.slot_started = [None] * len(recs)
             job.slot_drawn, job.slot_known = [None] * len(recs), [None] * len(recs)
+            # (job.explore stays False: its uncommitted slots get normal draws; committed groups keep their `explore`)
+            if self.cfg.fill_idle:
+                job.slot_redraw = [bool(x.get('fill_redraw')) if x else False for x in recs]
             self.open_jobs[job.job_id] = job
             if all(job.slot_done):         # stopped between its last group's commit and its row: write the row now
                 self._finish_job_group(job)

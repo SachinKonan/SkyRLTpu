@@ -490,3 +490,34 @@ def test_a_model_in_backoff_holds_only_its_own_slots_and_the_run_ends(tmp_path):
     assert muse and all(g['t_started'] >= t0 + 0.39 for g in muse), 'a model in backoff starts nothing'
     assert any(g['t_committed'] < t0 + 0.3 for g in others), 'the other models did not wait for it'
     assert not r.pool.pending and r.outstanding == 0
+
+
+# ---------------------------------------------------------------- MOMO v8-fast spec keys (runner: test_momo.py)
+
+def test_v8fast_spec_keys_validate_and_dry_run(block, tmp_path):
+    spec, write = block
+    s = v7_spec(spec)
+    s.pop('tree_schedule')
+    for a in s['adapters']:                       # own adapters '<tree_id>-a12' (the block's trees are 'circuit-...')
+        a['name'] = 'circuit-' + a['name']
+    g = dict(s, commit='group', fill_idle=True, fill_idle_waiting_per_model=8, explore_every=3,
+             out_dir=str(tmp_path / 'out-fast'))
+    assert cli.main([write(g, 'fast.json'), '--dry-run']) == 0
+    out = Path(g['out_dir'])
+    rows, groups = jsonl(out / 'jobs.jsonl'), jsonl(out / 'groups.jsonl')
+    assert len(groups) == 160 and len(rows) > 20          # an exploration job has one parent per tree: 4 here
+    assert sorted(x['job'] for x in rows if x['explore']) == [f'j{n:05d}' for n in range(3, len(rows) + 1, 3)]
+    assert all(len(x['parents']) == 4 for x in rows if x['explore'])
+    assert all(x['adapter'] == x['tree'] + '-a12' for x in groups if x['explore'])
+    assert all(isinstance(x['fill_redraw'], bool) for x in groups)
+    for change, msg in [(dict(commit='job'), "needs commit 'group'"),
+                        (dict(fill_idle='yes'), 'fill_idle must be'),
+                        (dict(fill_idle=False), 'needs fill_idle true'),
+                        (dict(fill_idle_waiting_per_model={'nope': 3}), 'fill_idle_waiting_per_model'),
+                        (dict(explore_every=-1), 'explore_every must be'),
+                        (dict(adapters=s['adapters'][1:]), 'own adapter')]:
+        bad = dict(g, **change)
+        if change.get('commit') == 'job':
+            bad.pop('max_waiting_slots', None)
+        with pytest.raises(cli.SpecError, match=msg):
+            cli.load_spec(write(bad, 'bad.json'))

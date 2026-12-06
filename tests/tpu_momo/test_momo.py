@@ -446,3 +446,164 @@ def test_probing_a_model_does_not_advance_its_adapter_round_robin():
     assert sel.rr[m] == before
     first, second = sel.next_adapter(m), sel.next_adapter(m)
     assert sel.rr[m] == before + 2 and (len(sel.by_model[m]) == 1 or first != second)
+
+
+# ---------------------------------------------------------------- MOMO v8-fast: fill_idle, explore_every
+# (commit 'group' runs of the v7 test fakes: 3 models x 3 trees '<model>-s<N>', own adapters '<model>-s<N>-a12')
+
+import hashlib  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+
+
+def _mods():
+    """(test_group_commit, test_v7), imported lazily: they import this module's neighbours (a cycle at collection)."""
+    import test_group_commit
+    import test_v7
+    return test_group_commit, test_v7
+
+# sha256 of the draws (job, slot, parent, adapter), wins, child values and groups.jsonl keys, plus the selector RNG,
+# cells and checkpoint keys of v8_digest(), computed with the code at 77e763d9 (before fill_idle / explore_every).
+V8_DIGEST = '3934b40b16e3814ea41fce700684c929e22155306af52bd554fe56212e29f5cb'
+
+
+def v8_run(tmp_path, jobs, name, **kw):
+    gc, t7 = _mods()
+    kw.setdefault('max_out', 6)
+    kw.setdefault('slots', 1)
+    return gc.group_run(tmp_path, jobs, name=name, p_win=0.5, **kw)
+
+
+def v8_digest(tmp_path, name, **kw):
+    gc, t7 = _mods()
+    r, log, cfg = v8_run(tmp_path, 10, name, **kw)
+    asyncio.run(r.run())
+    g = sorted(gc.groups_of(cfg), key=lambda x: (x['job'], x['slot']))
+    blob = [[x['job'], x['slot'], x['parent'], x['adapter'], x['win'], x['child_values'], sorted(x)] for x in g]
+    ck = json.loads(Path(cfg.checkpoint_path).read_text())
+    blob = dict(groups=blob, rng=ck['selector_rng'], cells=ck['records']['cells'], keys=sorted(ck))
+    return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest(), cfg
+
+
+def test_v8fast_off_is_bit_identical_to_v8(tmp_path):
+    gc, t7 = _mods()
+    d0, cfg = v8_digest(tmp_path, 'off')
+    assert d0 == V8_DIGEST
+    d1, _ = v8_digest(tmp_path, 'explicit', fill_idle=False, explore_every=0)
+    assert d1 == V8_DIGEST
+    assert not any({'fill_redraw', 'explore'} & set(row) for row in gc.groups_of(cfg) + t7.rows_of(cfg))
+    # the selector's unrestricted draw consumes its RNG as before; a restricted one samples only allowed models
+    srcs = t7.sources(tmp_path)
+    a, b = t7.v7_selector(srcs, 3), t7.v7_selector(srcs, 3)
+    assert [a.choose('gemma-s1').name for _ in range(50)] == [b.choose('gemma-s1', None).name for _ in range(50)]
+    assert {a.choose('muse-s2', allowed_models={'inkling'}).model for _ in range(30)} == {'inkling'}
+    with pytest.raises(ValueError):
+        a.choose('muse-s2', allowed_models=set())
+
+
+def test_fill_idle_redirects_picks_of_a_full_model_and_stops_when_all_are_full(tmp_path):
+    gc, t7 = _mods()
+    gates = {m: asyncio.Event() for m in t7.MODELS}
+    r, log, cfg = v8_run(tmp_path, 12, 'fill', fill_idle=True, gates=gates, max_out=40)
+    normal = r.sel.choose
+
+    def choose(tree, allowed_models=None):    # the normal pick is always gemma; the redraw is the real one
+        return r.sel.by_name['gemma-s1-a12'] if allowed_models is None else normal(tree, allowed_models)
+    r.sel.choose = choose
+
+    async def main():
+        task = asyncio.create_task(r.run())
+        await t7.spin(lambda: all(v == 8 for v in r.out_model.values()))
+        for _ in range(50):
+            await asyncio.sleep(0)
+        # every model runs its 8 parents (slots 1); gemma also holds its quota of 8 waiting (job 2), so its later
+        # picks went to the other models; with no room anywhere nothing more is drawn (v8's capacity guard)
+        seq, waiting = r._seq, r._waiting_by_model()
+        assert waiting['gemma'] == 8 and all(waiting[m] <= 8 for m in t7.MODELS)
+        assert not r._dispatch_one() and r._seq == seq
+        assert r._may_draw() == any(waiting[m] < 8 for m in t7.MODELS)
+        full = r._waiting_by_model
+        r._waiting_by_model = lambda: Counter({m: 8 for m in t7.MODELS})
+        assert not r._may_draw()                                             # every model at its quota
+        r._waiting_by_model = full
+        for e in gates.values():
+            e.set()
+        return seq, await asyncio.wait_for(task, 30)
+    seq, out = asyncio.run(main())
+    assert out['completed_programs'] == cfg.budget_programs
+    groups = gc.groups_of(cfg)
+    first = [g for g in groups if g['job'] <= f'j{seq:05d}']
+    assert sum(g['model'] == 'gemma' for g in first) == 16                    # gemma: 8 running + its 8 waiting
+    assert all(g['fill_redraw'] == (g['model'] != 'gemma') for g in groups)   # (the normal pick is gemma)
+    assert {g['model'] for g in groups if g['fill_redraw']} == {'muse', 'inkling'}
+    # the selector recorded the adapter actually used
+    used = Counter((g['tree'], g['adapter']) for g in groups)
+    assert {(t, a): n for (t, a), (_, n) in r.sel.raw.items()} == dict(used)
+    rows = t7.rows_of(cfg)
+    assert all(len(x['fill_redraw']) == len(x['parents']) for x in rows)
+
+
+def test_fill_idle_quota_validation(tmp_path):
+    gc, t7 = _mods()
+    with pytest.raises(ValueError, match='fill_idle quotas'):
+        v8_run(tmp_path, 2, 'q', fill_idle=True, fill_idle_waiting={'gemma': 1, 'muse': 1, 'inkling': 1})
+    with pytest.raises(ValueError, match="commit 'group'"):
+        t7.build7(t7.sources(tmp_path), 2, tmp_path, fill_idle=True)
+
+
+def expected_explore_trees(groups_before, trees, seq, every, k=8):
+    counts = Counter(g['tree'] for g in groups_before)
+    turn = seq // every
+    order = trees[turn % len(trees):] + trees[:turn % len(trees)]
+    return sorted(order, key=lambda t: counts[t])[:k]
+
+
+def test_explore_every_n_jobs_takes_the_least_expanded_trees_with_their_own_adapters(tmp_path):
+    gc, t7 = _mods()
+    r, log, cfg = v8_run(tmp_path, 9, 'exp', explore_every=3, max_out=1)    # one job at a time: exact counts
+    trees = list(r.sel.tree_owner)
+    out = asyncio.run(r.run())
+    assert out['completed_programs'] == cfg.budget_programs
+    groups, rows = gc.groups_of(cfg), t7.rows_of(cfg)
+    assert [x['job'] for x in rows if x['explore']] == ['j00003', 'j00006', 'j00009']
+    for n in (3, 6, 9):
+        job = f'j{n:05d}'
+        mine = [g for g in groups if g['job'] == job]
+        assert all(g['explore'] for g in mine)
+        assert all(g['adapter'] == g['tree'] + '-a12' for g in mine)           # own adapter, no draw
+        assert len({g['tree'] for g in mine}) == len(mine) == 8                 # one parent per tree
+        before = [g for g in groups if g['job'] < job]
+        assert {g['tree'] for g in mine} == set(expected_explore_trees(before, trees, n - 1, 3))
+    assert not any(g['explore'] for g in groups if g['job'] not in ('j00003', 'j00006', 'j00009'))
+    # their outcomes went to the selector like any group's
+    assert sum(v[1] for v in r.sel.raw.values()) == len(groups) == 72
+    ck = json.loads(Path(cfg.checkpoint_path).read_text())
+    assert ck['tree_groups'] == dict(Counter(g['tree'] for g in groups))
+
+
+def test_explore_counts_survive_resume_and_are_derived_for_an_old_checkpoint(tmp_path):
+    gc, t7 = _mods()
+    r, log, cfg = v8_run(tmp_path, 4, 'res', explore_every=3, max_out=1)
+    asyncio.run(r.run())
+    ck = json.loads(Path(cfg.checkpoint_path).read_text())
+    counts = dict(Counter(g['tree'] for g in gc.groups_of(cfg)))
+    assert ck['tree_groups'] == counts and ck['dispatched_seq'] == 4
+    r2, _, cfg2 = v8_run(tmp_path, 7, 'res', explore_every=3, max_out=1, resume=True)
+    assert r2.tree_groups == counts and r2._seq == 4
+    asyncio.run(r2.run())
+    rows = t7.rows_of(cfg2)
+    assert [x['job'] for x in rows if x['explore']] == ['j00003', 'j00006']   # the job count continued
+    # a checkpoint from before explore_every: the counts come from the selector's raw trials
+    ck = json.loads(Path(cfg.checkpoint_path).read_text())
+    want = ck.pop('tree_groups')
+    Path(cfg.checkpoint_path).write_text(json.dumps(ck))
+    r3, _, _ = v8_run(tmp_path, 7, 'res', explore_every=3, max_out=1, resume=True)
+    assert r3.tree_groups == want
+
+
+def test_explore_needs_each_trees_own_adapter(tmp_path):
+    gc, t7 = _mods()
+    srcs = t7.sources(tmp_path, seeds=(1, 2, 4))                             # no adapter for '<model>-s4'
+    with pytest.raises(ValueError, match='own adapter'):
+        t7.build7(srcs, 2, tmp_path, commit='group', explore_every=12)
+    t7.build7(srcs, 2, tmp_path, commit='group', explore_every=0)            # off: no such requirement

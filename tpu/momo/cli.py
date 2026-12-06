@@ -34,6 +34,13 @@ Block spec (JSON; unknown keys are rejected):
                                                # max_outstanding only bounds open job records (default 4 x slots)
                                                # and max_failures counts failure BURSTS (a model's in-flight slots
                                                # failing together with one error count once)
+  "fill_idle": true,                           # commit "group" only (MOMO v8-fast, runner docstring; default false):
+  "fill_idle_waiting_per_model": 32,           # per-model waiting quotas (int for every model or {model: int};
+                                               # default slots x parents_per_job) replace max_waiting_slots; a pick
+                                               # for a model at its quota is redrawn among the models below theirs
+  "explore_every": 12,                         # commit "group" only (v8-fast; default 0 = off): every 12th job
+                                               # expands the least-expanded trees' best states with each tree's OWN
+                                               # adapter '<tree_id>-a12'
   "max_parents_per_adapter": 16,               # v7 only: parents in flight per adapter (default 2 x parents_per_job);
                                                # a model holds at most slots x parents_per_job. v7 refuses
                                                # max_waiting_per_model and max_block_seconds, and trains only with
@@ -167,7 +174,8 @@ TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'selection',
             'max_waiting_per_model', 'max_block_seconds', 'health',
             'checkpoint_every', 'max_failures', 'job_timeout_seconds', 'failure_backoff_seconds',
             'max_identical_failures', 'grading_model', 'trees', 'models', 'adapters', 'train', 'tree_schedule',
-            'max_parents_per_adapter', 'commit', 'max_waiting_slots'}
+            'max_parents_per_adapter', 'commit', 'max_waiting_slots', 'fill_idle', 'fill_idle_waiting_per_model',
+            'explore_every'}
 REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters', 'selection', 'eps'}
 SELECTION_KEYS = {'rule', 'home_prior', 'rho', 'k_own', 'k_off'}
 SELECTION_KEYS_V7 = {'rule', 'home_prior', 'rho', 'k', 'k_own', 'k_off', 'gamma', 'pool_share', 'off_prior'}
@@ -559,6 +567,25 @@ def _check_v7(spec: dict, v7: bool) -> None:
                         'group commits as soon as it is graded)')
     if 'max_waiting_slots' in spec and spec.get('commit', 'job') != 'group':
         raise SpecError("max_waiting_slots needs commit 'group' (its draw gate counts parent slots)")
+    for k in ('fill_idle', 'fill_idle_waiting_per_model', 'explore_every'):
+        if k in spec and spec.get('commit', 'job') != 'group':
+            raise SpecError(f"{k} needs commit 'group'")
+    if 'fill_idle' in spec and not isinstance(spec['fill_idle'], bool):
+        raise SpecError('fill_idle must be true or false')
+    if 'fill_idle_waiting_per_model' in spec:
+        w = spec['fill_idle_waiting_per_model']
+        if not (_pos_int(w) or isinstance(w, dict) and all(m in spec['models'] and _pos_int(v) for m, v in w.items())):
+            raise SpecError('fill_idle_waiting_per_model: expected a positive integer or {model: positive integer}')
+        if not spec.get('fill_idle'):
+            raise SpecError('fill_idle_waiting_per_model needs fill_idle true')
+    ee = spec.get('explore_every', 0)
+    if not isinstance(ee, int) or isinstance(ee, bool) or ee < 0:
+        raise SpecError('explore_every must be a non-negative integer (0 = off)')
+    if spec.get('explore_every'):
+        names = {a['name']: a['model'] for a in spec['adapters']}
+        bad = [t['tree_id'] for t in spec['trees'] if names.get(f"{t['tree_id']}-a12") != t['owner']]
+        if bad:
+            raise SpecError(f"explore_every: trees {bad} have no own adapter '<tree_id>-a12' of their owner model")
     if not v7:
         if spec.get('commit', 'job') != 'job':
             raise SpecError("commit 'group' needs selection.rule 'tree_adapter_ts'")
@@ -963,6 +990,12 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                     max_outstanding=int(spec.get('max_outstanding', 4 * sum(mc['slots'] for mc in spec['models'].values())
                                                  if spec.get('commit') == 'group' else 40 if v7 else 16)),
                     max_waiting_slots=int(spec.get('max_waiting_slots', 8)),
+                    fill_idle=bool(spec.get('fill_idle', False)),
+                    fill_idle_waiting=(dict(spec['fill_idle_waiting_per_model'])
+                                       if isinstance(spec.get('fill_idle_waiting_per_model'), dict) else
+                                       {m: int(spec['fill_idle_waiting_per_model']) for m in spec['models']}
+                                       if 'fill_idle_waiting_per_model' in spec else {}),
+                    explore_every=int(spec.get('explore_every', 0)),
                     tree_schedule=dict(spec['tree_schedule']) if 'tree_schedule' in spec else None,
                     max_parents_per_adapter=int(spec.get('max_parents_per_adapter', 0)),
                     adapter_caps=adapter_caps(spec) if v7 else {},

@@ -246,13 +246,18 @@ class TreeAdapterSelector:
         return a / (a + b)
 
     # ------------------------------------------------------------------ choice
-    def choose(self, tree: str) -> Adapter:
-        """The adapter for one parent of `tree`: the largest of one sample per cell, over all adapters."""
+    def choose(self, tree: str, allowed_models: set[str] | None = None) -> Adapter:
+        """The adapter for one parent of `tree`: the largest of one sample per cell, over all adapters.
+        allowed_models (MOMO v8-fast fill_idle's redraw): only the cells of adapters of these models are sampled."""
         best, best_draw = None, float('-inf')
         for a in self.adapters:                  # fixed order, every cell sampled: the RNG stream replays exactly
+            if allowed_models is not None and a.model not in allowed_models:
+                continue
             draw = self.rng.betavariate(*self.posterior(tree, a))
             if draw > best_draw:
                 best, best_draw = a, draw
+        if best is None:
+            raise ValueError(f'no adapter of the models {sorted(allowed_models or ())}')
         return best
 
     def record(self, tree: str, adapter: Adapter, win: bool) -> None:
