@@ -29,8 +29,28 @@ class RunBorrower(Borrower):
         if (lease and not lease.lost.is_set() and lease.attested
                 and time.monotonic() < self._deadline(lease)):
             return
-        self.preparing = asyncio.create_task(
-            self._prepare(self.phase, self.model, self.phase_archive))
+        self.preparing = self._start_task('preparing', self._prepare(self.phase, self.model, self.phase_archive))
+
+    def _start_task(self, slot, coroutine):
+        """Run ``coroutine`` as this borrower's ``slot`` task ('preparing' or 'syncing').
+
+        _prepare / _sync_adapters clear their slot in their own finally, but a task cancelled before its first step
+        never runs its body: end() reached in the event-loop step that created the task (the reconcile pass handing
+        an idle farm back, release_idle) left the slot set to a finished task, and every later acquire, publication
+        and sync skipped the member for good. The done callback clears it then, and a publication that never ran
+        loses the lease exactly as _prepare's own CancelledError handler does (the farm is released and leased
+        again with the current set)."""
+        task = asyncio.create_task(coroutine)
+
+        def done(task):
+            if getattr(self, slot) is not task:
+                return                      # the coroutine ran: its finally cleared the slot
+            setattr(self, slot, None)
+            self._event('task_cancelled_before_start', service=getattr(self, 'url', None), task=slot)
+            if slot == 'preparing' and self.lease:
+                self._lose(self.lease, 'publication cancelled')
+        task.add_done_callback(done)
+        return task
 
     def update_urls(self, model, urls):
         super().update_urls(model, urls)
@@ -113,7 +133,7 @@ class RunBorrower(Borrower):
             self.touch(phase)
             if expected_n <= self.settings.external_pool_max_n:
                 # Local requests need not wait for cross-region upload/compile.
-                self.preparing = asyncio.create_task(self._prepare(phase, model, archive))
+                self.preparing = self._start_task('preparing', self._prepare(phase, model, archive))
             return self.snapshot()
 
     def replace_phase_archive(self, archives, model, spare=False):
@@ -133,7 +153,7 @@ class RunBorrower(Borrower):
         if spare and lease.attested and self._make_before_break(lease, archives):
             self._start_sync()
             return True
-        self.preparing = asyncio.create_task(self._prepare(self.phase, model, archives))
+        self.preparing = self._start_task('preparing', self._prepare(self.phase, model, archives))
         return True
 
     def _make_before_break(self, lease, archive):
@@ -143,7 +163,7 @@ class RunBorrower(Borrower):
 
     def _start_sync(self):
         if self.syncing is None and self.lease is not None and self.phase:
-            self.syncing = asyncio.create_task(self._sync_adapters(self.lease, self.phase))
+            self.syncing = self._start_task('syncing', self._sync_adapters(self.lease, self.phase))
 
     def needs_sync(self):
         """make-before-break: the attested lease lacks an adapter the phase names, or still holds a replaced one

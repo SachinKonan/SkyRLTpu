@@ -87,7 +87,7 @@ class FarmBorrower(RunBorrower):
         if not self.parent.may_prepare(self):
             return
         if self.needs_publication():
-            self.preparing = asyncio.create_task(self._prepare(self.phase, self.model, self.phase_archive))
+            self.preparing = self._start_task('preparing', self._prepare(self.phase, self.model, self.phase_archive))
             return
         super().retry_preparation()
 
@@ -95,7 +95,7 @@ class FarmBorrower(RunBorrower):
         """Acquire (if needed) and publish the phase adapter; awaited by reconcile."""
         if self.closed or not self.phase or self.preparing is not None:
             return None
-        self.preparing = asyncio.create_task(self._prepare(self.phase, self.model, self.phase_archive))
+        self.preparing = self._start_task('preparing', self._prepare(self.phase, self.model, self.phase_archive))
         return self.preparing
 
     async def release_idle(self, reason):
@@ -476,8 +476,17 @@ class MultiRunBorrower:
                 break
             member = self.members.get(url)
             if (member is None or member in self.held() or member.preparing is not None
-                    or member.closed or time.monotonic() < member.uncertain_until or url in self.yielding):
+                    or member.closed or url in self.yielding):
                 continue
+            if time.monotonic() < member.uncertain_until:
+                if not member.pending_acquire:
+                    continue
+                # An ambiguous acquire (no reply in time: e.g. the farm queued it behind another run's upload)
+                # fences the farm until the farm acknowledges /cancel_acquire. Only reserve() asked for that, and
+                # this loop never reached reserve() for a fenced member: it stayed fenced forever. Ask every pass.
+                await member._reconcile_acquire()
+                if time.monotonic() < member.uncertain_until:
+                    continue
             self.acquiring = url
             try:
                 if self.phase is not None and member.phase == self.phase:

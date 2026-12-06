@@ -822,3 +822,124 @@ def test_farm_without_hot_swap_capability_swaps_in_place_as_before(tmp_path, mon
             assert done.status_code == 200 and done.json()['choices'][0]['text'].endswith(NEW_SHA)
             assert farm.hot_uploads == [] and farm.unloads == [] and farm.acquires['farm1'] >= 1
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------- a farm member never left stuck (2026-12-06)
+
+def held_on_demand(gateway):
+    """Drive the borrower's demand by hand: groups outstanding, and groups completed (once the phase generated one,
+    a farm with nothing outstanding is surplus)."""
+    demand = dict(outstanding=1, completed=0)
+    gateway.borrower.demand = lambda: demand['outstanding']
+    gateway.borrower.completed = lambda: demand['completed']
+    return demand
+
+
+def test_publication_cancelled_before_it_ran_does_not_leave_the_farm_stuck_preparing(tmp_path, monkeypatch):
+    """The reconcile pass that hands an idle farm back can run in the same event-loop step that created the farm's
+    publication task (an in-place hot swap: replace_phase_archive). end() then cancels a task that never started, so
+    _prepare's finally never cleared ``preparing``: the farm was unleased on the farm side but skipped by every later
+    acquire pass, with groups queued."""
+    async def run():
+        async with model_ingress(tmp_path, monkeypatch, urls=('http://farm1',),
+                                 external_pool_target_leases=1) as (http, gateway, farm, events, cfg):
+            names = await commit_all(http)
+            demand = held_on_demand(gateway)
+            await begin(http, gateway, cfg)
+            borrower, member = gateway.borrower, gateway.borrower.members['http://farm1']
+            await until(lambda: borrower.eligible_pools() != [], 10)
+            # Demand drops to zero while an in-place swap starts; reconcile runs before the swap's first step.
+            demand.update(outstanding=0, completed=1)
+            assert member.replace_phase_archive(dict(borrower.phase_archive), borrower.model)
+            assert member.preparing is not None
+            await borrower._reconcile_once()
+            await asyncio.sleep(0)
+            assert 'farm1' not in farm.owners, 'the idle farm was handed back'
+            assert member.preparing is None, 'a publication that never ran must not keep the member preparing'
+            assert any(e == 'borrow_task_cancelled_before_start' and f['task'] == 'preparing' for e, f in events)
+            # Work arrives again: the same farm is leased and serves the current set.
+            demand['outstanding'] = 1
+            borrower.wake.set()
+            await until(lambda: borrower.eligible_pools() != [], 10)
+            assert farm.acquires['farm1'] == 2
+            done = await asyncio.wait_for(http.post('/v1/completions', json=dict(
+                model=names['s1'], prompt=[1, 2], n=2, max_tokens=4)), 10)
+            assert done.status_code == 200 and done.json()['choices'][0]['text'].endswith(SHA['s1'])
+    asyncio.run(run())
+
+
+def test_adapter_sync_cancelled_before_it_ran_does_not_block_later_hot_swaps(tmp_path, monkeypatch):
+    """Make-before-break: the same race on the _sync_adapters task left ``syncing`` set forever, so the member never
+    loaded a later version (needs_sync / _start_sync both wait for syncing to be None)."""
+    async def run():
+        async with spare_ingress(tmp_path, monkeypatch, urls=('http://farm1',),
+                                 external_pool_target_leases=1) as (http, gateway, farm, events, cfg):
+            farm.max_loras.update(farm1=4)
+            names = await commit_all(http)
+            demand = held_on_demand(gateway)
+            await begin(http, gateway, cfg)
+            borrower, member = gateway.borrower, gateway.borrower.members['http://farm1']
+            await until(lambda: borrower.eligible_pools() != [], 10)
+            first, second = tmp_path / 'v1.tar', tmp_path / 'v2.tar'
+            first.write_bytes(NEW)
+            second.write_bytes(b'trained s1 version 2 ' * 60)
+            demand.update(outstanding=0, completed=1)
+            assert borrower.replace_adapter(names['s1'], NEW_NAME, str(first), model=NEW_NAME, spare=True) == 1
+            assert member.syncing is not None
+            await borrower._reconcile_once()
+            await asyncio.sleep(0)
+            assert 'farm1' not in farm.owners and member.syncing is None
+            demand['outstanding'] = 1
+            borrower.wake.set()
+            await until(lambda: borrower.eligible_pools() != [], 10)
+            assert farm.hot_uploads == [], 're-leased with the current set (a full publication, not a hot load)'
+            # The next version is loaded make-before-break on the re-leased farm.
+            assert borrower.replace_adapter(NEW_NAME, 'frozen-v2', str(second), model='frozen-v2', spare=True) == 1
+            sha = hashlib.sha256(second.read_bytes()).hexdigest()
+            await until(lambda: any(name.endswith(sha) for _, name, _, _ in farm.hot_uploads), 10)
+            await until(lambda: borrower.serving('frozen-v2') != [], 10)
+    asyncio.run(run())
+
+
+def test_ambiguous_acquire_is_reconciled_instead_of_fencing_the_farm_forever(tmp_path, monkeypatch):
+    """Two ingresses race for one free farm: the farm queues the loser's acquire behind the winner's upload and the
+    loser's request times out (an ambiguous acquire: fenced until the farm acknowledges /cancel_acquire). Only
+    reserve() asked for that acknowledgement, and the acquire loop never called reserve() on a fenced member: the farm
+    stayed fenced forever, unleased and idle. Now every pass asks; once acknowledged the farm is leased again."""
+    real = MultiLoraFarm.__call__
+    lose = {'farm1'}
+
+    async def acquire_protocol(farm, request):
+        host, path = request.url.host, request.url.path
+        if path == '/cancel_acquire':
+            body = json.loads(request.content)
+            farm.cancel_calls.append(host)
+            if farm.owners.get(host, {}).get('acquire_id') == body['acquire_id']:
+                del farm.owners[host]                      # the queued grant is withdrawn
+            return httpx.Response(200, json={'cancelled': True, 'acquire_id': body['acquire_id'],
+                                             'instance': farm.incarnation})
+        response = await real(farm, request)
+        if path == '/status' and 'X-Lease-ID' not in request.headers:
+            return httpx.Response(200, json={**response.json(), 'acquire_protocol': 1})
+        if path == '/acquire_lease' and not json.loads(request.content).get('lease_id') and host in lose:
+            lose.discard(host)
+            raise httpx.ReadTimeout('acquire queued behind another run', request=request)
+        return response
+    monkeypatch.setattr(MultiLoraFarm, '__call__', acquire_protocol)
+
+    async def run():
+        async with model_ingress(tmp_path, monkeypatch, urls=('http://farm1',),
+                                 external_pool_target_leases=1) as (http, gateway, farm, events, cfg):
+            names = await commit_all(http)
+            held_on_demand(gateway)
+            await begin(http, gateway, cfg)
+            borrower, member = gateway.borrower, gateway.borrower.members['http://farm1']
+            await until(lambda: farm.acquires.get('farm1') == 1, 10)
+            await until(lambda: farm.cancel_calls != [], 10)
+            await until(lambda: borrower.eligible_pools() != [], 10)
+            assert member.pending_acquire is None and member.uncertain_until == 0 and farm.acquires['farm1'] == 2
+            assert any(e == 'borrow_acquire_reconciled' for e, _ in events)
+            done = await asyncio.wait_for(http.post('/v1/completions', json=dict(
+                model=names['s3'], prompt=[1, 2], n=2, max_tokens=4)), 10)
+            assert done.status_code == 200
+    asyncio.run(run())
