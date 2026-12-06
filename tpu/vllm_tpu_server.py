@@ -56,6 +56,23 @@ def _add_upload_endpoint(app, lora_dir: Path, engine, *, max_loras: int = 1,
             adapters[name] = marker.read_text().strip() if marker.is_file() else None
         return {"adapters": adapters}
 
+    @app.post("/skyrl/v1/unload_lora_adapter")
+    async def _unload_lora_adapter(request: Request):
+        """Unload one adapter without loading another (make-before-break hot swap: the replaced version, once the
+        farm ingress has no request of it left). The same vLLM call the upload's previous_lora_name makes: the name
+        stops being served and the next adapter loaded takes a slot. Idempotent."""
+        lora_name = request.query_params.get("lora_name")
+        if not lora_name or "/" in lora_name or lora_name.startswith("."):
+            raise HTTPException(status_code=400, detail="valid 'lora_name' query param required")
+        models = request.app.state.openai_serving_models
+        was_loaded = lora_name in models.lora_requests
+        if was_loaded:
+            await models.unload_lora_adapter(UnloadLoRAAdapterRequest(lora_name=lora_name))
+            if lora_name in models.lora_requests:
+                raise HTTPException(status_code=500, detail=f"adapter {lora_name!r} is still loaded")
+        shutil.rmtree(lora_dir / lora_name, ignore_errors=True)
+        return {"status": "ok", "lora_name": lora_name, "unloaded": was_loaded}
+
     @app.post("/skyrl/v1/upload_lora_adapter")
     async def _upload_lora_adapter(request: Request):
         lora_name = request.query_params.get("lora_name")

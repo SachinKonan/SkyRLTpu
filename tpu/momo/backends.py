@@ -1088,8 +1088,11 @@ class ModelIngressPublisher(IngressPublisher):
     publish() of adapter X uploads its new tar to the model ingress with previous_lora_name = X's served version
     (ingress.ModelIngressSession.replace): the ingress swaps X's slot on every leased farm and nothing else. The
     model's other adapters keep their phase, their requests and their versions. X's own generations were drained or
-    killed by its expander before (the v6 kill window, as on the per-adapter path); whatever of X's old version is
-    still on the ingress is cancelled there. The guarantees are AdapterTrainExpander's, unchanged: journal before
+    killed by its expander before (the v6 kill window, as on the per-adapter path). On an ingress with a spare LoRA
+    slot the swap is make-before-break (DESIGN.md): the farms load the new version next to the old one, an old-version
+    request whose caller still waits finishes on the old version, and only those whose caller is gone (the killed
+    ones) are cancelled; without a spare slot whatever of X's old version is still on the ingress is cancelled there
+    and each farm drains before it swaps. The guarantees are AdapterTrainExpander's, unchanged: journal before
     the upload, adoption on restart if the ingress serves the journalled name, a sampling client on the new name,
     job versions.
 
