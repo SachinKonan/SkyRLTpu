@@ -57,6 +57,23 @@ class BadRequest(HTTPError):
     code = 400
 
 
+def _write_json(path, obj, indent=None):
+    """Atomic + durable JSON write (12-06): flush + fsync BEFORE os.replace. The old json.dump(obj, open(tmp, 'w')) left the
+    data in an unflushed buffer, so on ENOSPC the rename installed a 0-byte file (18 job records, /train JSONDecodeError);
+    now a failed write raises and the old file stays."""
+    path = str(path)
+    tmp = f'{path}.tmp{os.getpid()}'
+    try:
+        with open(tmp, 'w') as fh:
+            json.dump(obj, fh, indent=indent)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+
+
 def _now():
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
@@ -314,7 +331,7 @@ class Trainer:
                 old['key'] = new
                 _write_claim(str(mf), old)
         if old is None:
-            json.dump(dict(meta, key=self.owner_key, created=_now()), open(mf, 'w'), indent=1)
+            _write_json(mf, dict(meta, key=self.owner_key, created=_now()), indent=1)
         self.ledger = self.store / 'updates.jsonl'
         self.tc = None                     # tinker TrainingClient (lazy; resumed from self.state_path)
         self.service_client = None
@@ -401,9 +418,7 @@ class Trainer:
 
     def _save_job(self, job_id, sampler_path, n_parents):
         f = self._job_file(job_id)
-        tmp = f.with_suffix(f'.tmp{os.getpid()}')
-        json.dump(dict(sampler_path=sampler_path, n_parents=n_parents, at=_now()), open(tmp, 'w'))
-        os.replace(tmp, f)
+        _write_json(f, dict(sampler_path=sampler_path, n_parents=n_parents, at=_now()))
 
     def _load_job(self, job_id):
         return json.load(open(self._job_file(job_id)))
@@ -416,9 +431,15 @@ class Trainer:
     @staticmethod
     def _pickle(path, obj):
         tmp = path.with_suffix(f'.tmp{os.getpid()}')
-        with open(tmp, 'wb') as fh:
-            pickle.dump(obj, fh)
-        os.replace(tmp, path)
+        try:
+            with open(tmp, 'wb') as fh:
+                pickle.dump(obj, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
 
     @staticmethod
     def _unpickle(path):
@@ -597,9 +618,7 @@ class Trainer:
         m = json.load(open(self.meta_file))
         m.setdefault('key_history', []).append({'from': old, 'to': new, 'at': _now(), 'why': f'failover: {why}'})
         m['key'] = new
-        tmp = f'{self.meta_file}.tmp'
-        json.dump(m, open(tmp, 'w'), indent=1)
-        os.replace(tmp, self.meta_file)
+        _write_json(self.meta_file, m, indent=1)
         _log(f'FAILOVER training key {old} -> {new} (update {self.update}, state {self.state_path}): {why}')
 
     def _drop_tc(self):
@@ -639,9 +658,7 @@ class Trainer:
             return
         hist.append({'base': TRAIN_BASE_MODEL, 'rank': rank, 'from_update': self.update, 'state': self.state_path,
                      'key': self.owner_key, 'at': _now()})
-        tmp = f'{self.meta_file}.tmp'
-        json.dump(m, open(tmp, 'w'), indent=1)
-        os.replace(tmp, self.meta_file)
+        _write_json(self.meta_file, m, indent=1)
         _log(f'TRAINING BASE -> {TRAIN_BASE_MODEL} (rank {rank}) from update {self.update} on key {self.owner_key}')
 
     async def _client(self):
@@ -1171,8 +1188,7 @@ def _add_published(path):
     f = S.PUBLISHED_FILE
     d = json.load(open(f))
     d['paths'][f'momo-{path.rsplit("/", 1)[-1]}-{path.split("//")[1][:8]}'] = path
-    tmp = f + f'.tmp{os.getpid()}'
-    json.dump(d, open(tmp, 'w'), indent=1); os.replace(tmp, f)
+    _write_json(f, d, indent=1)
 
 
 def serve(args):
