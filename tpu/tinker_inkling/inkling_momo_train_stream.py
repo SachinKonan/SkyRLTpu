@@ -111,6 +111,10 @@ async def _aw(x):
 # ONE sample_async(num_samples=n) per parent for phase 1 (up to the 22k think budget), so the first return can take a
 # while on a slow-but-alive key: keep this well above the 'sample timing' max_s that every /sample now logs.
 SAMPLE_STALL_S = float(os.environ.get('INKLING_SAMPLE_STALL_S', 3600))
+# 12-07: /train waits up to this long for the in-flight stream tasks of its LISTED job ids before the cut. MOMO commits a
+# group when /sample returns and sends /train at once, while the group is persisted by a background stream task; without
+# the wait the last listed group usually missed the cut (circuit v8: 15 of 16 groups in 5 of 6 updates).
+STREAM_WAIT_S = float(os.environ.get('INKLING_STREAM_WAIT_S', 60))
 # Client creation (LoadWeights) reports its pauses to a separate SDK logger the pause exemption cannot see: own bound.
 CREATE_STALL_S = float(os.environ.get('INKLING_TRAIN_CREATE_STALL_S', 3600))
 # 12-02 (user-approved, training only, $1.3k cap): train on the PAID base, e.g. 'thinkingmachines/Inkling-2-Mini'. Same weights
@@ -347,6 +351,7 @@ class Trainer:
         self.fb_lock = asyncio.Lock()        # serialises the open-check + persist + enqueue of each streamed group
         self.fb_tasks = []                   # consumers of enqueued forward_backwards (they never raise)
         self.stream_tasks = set()            # per-group stream tasks spawned by /sample
+        self.stream_jobs = {}                # stream task -> its job id (/train waits for its listed ones)
         self.late_pending = False            # late groups persisted during a cut (count only if the version continues)
         self.counts = self._fresh_counts()
         persisted = list(self._vdir().glob('*.pkl'))
@@ -721,7 +726,9 @@ class Trainer:
         # A separate task: cancelling /sample (caller gone) can never stop it between persist and enqueue.
         t = asyncio.create_task(self._stream_group(group, job_id, idx, sampler_path))
         self.stream_tasks.add(t)
+        self.stream_jobs[t] = job_id
         t.add_done_callback(self.stream_tasks.discard)
+        t.add_done_callback(lambda task: self.stream_jobs.pop(task, None))
 
     async def _stream_group(self, group, job_id, idx, sampler_path):
         from ttt_discover.rl.data_processing import all_same
@@ -763,6 +770,19 @@ class Trainer:
                 self.dirty = True                                # persisted but not (surely) enqueued: rebuild at /train
             _log(f'stream {job_id} p{idx} failed ({"persisted -> rebuild" if persisted else "not persisted"}): '
                  f'{type(e).__name__}: {str(e)[:300]}')
+
+    async def _await_listed_streams(self, job_ids):
+        """Wait (<= STREAM_WAIT_S) for the stream tasks of the job ids this /train lists, so the groups MOMO counted are
+        persisted (or rejected) before the cut. Unlisted stream tasks are not waited for."""
+        listed = set(job_ids)
+        pending = [t for t, j in list(self.stream_jobs.items()) if j in listed and not t.done()]
+        if not pending:
+            return 0
+        t0 = time.time()
+        done, still = await asyncio.wait(pending, timeout=STREAM_WAIT_S)
+        _log(f'/train waited {time.time() - t0:.1f}s for {len(pending)} listed stream task(s) before the cut'
+             + (f'; {len(still)} still running (they go late)' if still else ''))
+        return len(pending)
 
     async def _persist_late(self, group, job_id, idx, sampler_path, locked=False):
         """A group of the current version graded during a cut: persisted but NOT enqueued. If the /train succeeds it is
@@ -866,6 +886,7 @@ class Trainer:
                 raise Conflict(f'{len(stale)} job(s) were sampled from another version than the newest {newest}: '
                                f'{dict(list(stale.items())[:3])}')
             t0 = time.time()
+            await self._await_listed_streams(job_ids)
             # 3. cut: no more groups for v; drain what was enqueued; rebuild if anything is off
             async with self.fb_lock:
                 self.stream_open = False
