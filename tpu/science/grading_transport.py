@@ -69,6 +69,45 @@ def wait_for_connection(seconds):
     return httpx.Timeout(seconds, pool=None)
 
 
+class BoundedAsyncHTTP:
+    """httpx.AsyncClient front that admits at most `limit` requests at a time (limit <= the client's max_connections).
+
+    Every farm pool shares one client, and each pool lets up to its own window of requests through (open farms: 20-32
+    each), so with tens of farms the windows add up to far more than the client's connections (70 open farms x 20 =
+    1,400 vs 256). The excess then waited inside httpcore's connection pool, whose assignment pass rescans every
+    queued request against every connection on each request and response: O(queued x connections) per event. A
+    qubit client with a large backlog spent ~95% of its event loop in AsyncConnectionPool._assign_requests_to_connections
+    and completed almost no grades (py-spy, 2026-12-10). Requests over the bound now wait here, on an asyncio
+    semaphore (O(1) per wake-up), so httpcore's queue stays empty. They still wait without a pool timeout, as before.
+    """
+
+    def __init__(self, client, limit):
+        self.client = client
+        self.limit = max(1, int(limit))
+        self.gate = asyncio.Semaphore(self.limit)
+        self.waiting = 0
+
+    async def _call(self, method, *args, **kwargs):
+        self.waiting += 1
+        try:
+            await self.gate.acquire()
+        finally:
+            self.waiting -= 1
+        try:
+            return await getattr(self.client, method)(*args, **kwargs)
+        finally:
+            self.gate.release()
+
+    async def get(self, *args, **kwargs):
+        return await self._call('get', *args, **kwargs)
+
+    async def post(self, *args, **kwargs):
+        return await self._call('post', *args, **kwargs)
+
+    async def aclose(self):
+        await self.client.aclose()
+
+
 class GradingInfrastructureError(RuntimeError):
     """No pool could run the candidate; the training step must not use a fake zero."""
     abort_training_step = True
@@ -816,8 +855,12 @@ class GradingTransport:
             return
         self._started = True
         if self.http is None:
-            self.http = httpx.AsyncClient(limits=httpx.Limits(max_connections=FARM_CONNECTIONS,
-                                                              max_keepalive_connections=FARM_CONNECTIONS))
+            # At most FARM_CONNECTIONS requests reach httpx at once (BoundedAsyncHTTP): the rest wait on a
+            # semaphore, not in httpcore's O(queued x connections) pool queue.
+            self.http = BoundedAsyncHTTP(
+                httpx.AsyncClient(limits=httpx.Limits(max_connections=FARM_CONNECTIONS,
+                                                      max_keepalive_connections=FARM_CONNECTIONS)),
+                FARM_CONNECTIONS)
         self.directory = FarmDirectory(self.farm_url, self.http, refresh_seconds=self.refresh_seconds,
                                        long_poll_seconds=self.long_poll_seconds, poll_seconds=self.poll_seconds,
                                        report=self.report)
