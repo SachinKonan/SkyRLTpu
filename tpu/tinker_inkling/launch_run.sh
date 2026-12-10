@@ -273,7 +273,9 @@ elif [[ "${TTD_RECIPE:-}" == qubit-fix ]]; then
   [[ "${TTD_MODEL:-}" == mini ]] || { echo "refused: qubit-fix runs the free Inkling-2-Mini (TTD_MODEL=mini)"; exit 2; }
   export WANDB_PROJECT=tinker-inkling-qubit
   [[ "$SCIENCE_ROUTING_EVALUATOR" == parallel-v3 ]] || { echo "refused: qubit-fix grades with parallel-v3 only"; exit 2; }
-  [ -n "${SKYRL_GRADING_FAMILIES:-}" ] || { echo "refused: qubit-fix needs SKYRL_GRADING_FAMILIES (routing box) from QUBIT_ENV_FILE"; exit 2; }
+  # The launcher's default family is math; the env file must replace it with the farms' routing box.
+  python3 -c 'import json,os,sys; f=json.loads(os.environ["SKYRL_GRADING_FAMILIES"]); sys.exit(0 if set(f)=={"routing"} else 1)' \
+    || { echo "refused: qubit-fix needs SKYRL_GRADING_FAMILIES = the routing box only, from QUBIT_ENV_FILE"; exit 2; }
   # No Ray, no trainer ingress (as circuit-fix): grades go through the open-grading transport to the registry farms.
   export SKYRL_GRADING_URL=http://127.0.0.1:9 SCIENCE_WORKER_ROOT="$RUN/science-worker"
 # --- TTD_RECIPE=newenvs (envs, 2026-11-28; launch only on the user's go): Kakeya-128 / AHC024 phase 1. Inkling's own
