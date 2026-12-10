@@ -571,7 +571,9 @@ def test_busy_local_and_full_farms_wait_for_the_first_pool_that_frees(frees):
             assert any(e == 'grading_no_pool' for e, _ in t.reports) and len(farm.refusals) <= 4
             if frees == 'local':
                 local.release()
-                assert (await first)['result'] == [0.0] and local.running == 0  # the slot frees at once
+                # The freed slot goes straight to the parked request (no 1 s poll in between), so the local pool
+                # is busy again at once; the next line checks that the waiting request took it.
+                assert (await first)['result'] == [0.0]
                 await until(lambda: len(local.calls) == 2)
                 local.release(1.0)
                 assert (await asyncio.wait_for(waiting, 5))['result'] == [1.0] and not farm.submits
