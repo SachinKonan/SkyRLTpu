@@ -47,7 +47,7 @@ def test_onprem_and_inkling_budgets_differ_as_specified():
         assert ink["LEARNING_RATE"] == "5.4e-5" and ink["LORA_RANK"] == "32"
         assert ink["TTD_REJECT_TRUNCATED"] == "0"
         assert ink["TTD_ADV_ESTIMATOR"] == "piecewise_valid_entropic_centered"
-        assert "12,000 characters" in ink["TTD_PROMPT_EXTRA_RULE"]
+        assert f"{R.PROBLEMS[problem].code_char_cap:,} characters" in ink["TTD_PROMPT_EXTRA_RULE"]
         assert R.profile_fields(problem, "inkling") == {}
     assert "C++" in R.client_env("ahc024", "inkling")["TTD_PROMPT_EXTRA_RULE"]
     assert "C++" not in R.client_env("kakeya", "inkling")["TTD_PROMPT_EXTRA_RULE"]
@@ -57,7 +57,8 @@ def test_onprem_and_inkling_budgets_differ_as_specified():
 def test_campaign_shape(problem):
     for model in ALL_MODELS:
         env = R.client_env(problem, model)
-        assert (env["GROUPS_PER_BATCH"], env["GROUP_SIZE"], env["NUM_EPOCHS"]) == ("16", "32", "25")
+        groups = "8" if problem == "janestreet" else "16"     # Jane Street: 8 x 32 per step (user)
+        assert (env["GROUPS_PER_BATCH"], env["GROUP_SIZE"], env["NUM_EPOCHS"]) == (groups, "32", "25")
         assert env["TTD_LOSS_FN"] == "importance_sampling" and env["TTD_ANSWER_ONLY_CODE"] == "1"
         assert env["TTD_ANSWER_MODEL_FAMILY"] == R.MODELS[model].answer_family
 
@@ -81,8 +82,15 @@ def test_registry_matches_the_grader_code():
     boot = (ROOT / "tpu/swarm/ray_train/seed_bootstrap.py").read_text()
     for p in R.PROBLEMS.values():
         assert p.grader_family in families
-        assert caps[p.grader_family] == p.grade_time_cap_s
         assert f"'{p.ttd_env}'" in boot
+        if p.grader_family == "janestreet":
+            # Its cap travels in each request (env.grade_farm time_cap_s), so grading_transport stays unchanged.
+            from tpu.science.janestreet import settings as js
+            w = js.WINDOWS["search"]
+            assert w["wall_limit_s"] == p.budget_s and w["wall_limit_s"] + js.GRADE_MARGIN_S == p.grade_time_cap_s
+            assert js.SOURCE_CAP == p.code_char_cap
+            continue
+        assert caps[p.grader_family] == p.grade_time_cap_s
     kakeya = (ROOT / "tpu/science/kakeya_env.py").read_text()
     assert f"CODE_CHAR_CAP = {R.PROBLEMS['kakeya'].code_char_cap}" in kakeya
     assert re.search(r"DEFAULT_BUDGET_S = 300\b", kakeya)
@@ -311,3 +319,19 @@ def test_kakeya_grading_only_farm_installs_bubblewrap():
     config = Config.from_dict(raw)
     assert science_tasks(config) == ["kakeya"] and config.grading_science_task is None   # generic package, slim hash
     assert "install -y -qq bubblewrap" in science_preparation(config)[1]
+
+
+def test_train_limit_below_context_samples_long_but_trains_short():
+    """11-29: AHC Gemma on v6e samples at 28,672 and trains only datums <= 24,576 (longer ones are dropped)."""
+    pytest.importorskip("jax")
+    import json as _json
+    from tpu.swarm.ray_train.config import Config
+    raw = R.build_profile(_json.loads(TEMPLATE.read_text()), "ahc024", "gemma", 1, "t")
+    raw["trainer"].update(sequence_length=24576, max_target_length=24576, seq_buckets="24576")
+    raw["client_env"].update(TTD_M0_TRAIN_MAX_SEQ="24576", TTD_TRAIN_MAX_SEQ="24576")
+    cfg = Config.from_dict(raw)
+    env = cfg.client_sampling_environment()
+    assert int(env["TTD_M0_CONTEXT_WINDOW"]) == 28672 and int(env["TTD_M0_TRAIN_MAX_SEQ"]) == 24576
+    raw["client_env"]["TTD_M0_TRAIN_MAX_SEQ"] = "28672"   # a training limit above the trainer's sequence length still fails
+    with pytest.raises(ValueError, match="client training limit"):
+        Config.from_dict(raw)

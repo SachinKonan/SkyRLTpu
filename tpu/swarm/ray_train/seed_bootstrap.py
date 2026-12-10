@@ -23,6 +23,7 @@ TASKS = {
     'science_placement': ('tpu.science.training_env', 'PlacementTrainingEnv'),
     'science_ahc': ('tpu.science.training_env', 'AHCTrainingEnv'),
     'kakeya_thin_triangles': ('tpu.science.kakeya_env', 'KakeyaEnv'),
+    'janestreet_online_update': ('tpu.science.janestreet.env', 'JaneStreetEnv'),
     'recurrent_gemma': ('pallas_arena.rl.env', 'RecurrentGemmaEnv'),
 }
 
