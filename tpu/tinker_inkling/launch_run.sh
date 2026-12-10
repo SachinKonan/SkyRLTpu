@@ -192,13 +192,16 @@ export TTD_GRADE_BUDGET_S="${TTD_GRADE_BUDGET_S:-1000}" TTD_ERDOS_PROMPT_CPUS=1
 # never fires in practice. A lost request is handled by the watchdog instead (restart after 6 h with grades pending).
 export TTD_GRADE_WAIT_TIMEOUT=172800
 unset SKYRL_GRADING_URL
-export SKYRL_GRADING_LOCAL_SLOTS=0 SKYRL_OPEN_GRADING=1 SKYRL_GRADING_REGISTRY="$REG" SKYRL_OPEN_GRADING_K="$NFARMS"
+# OPEN_GRADING_K (2026-12-10): farms one client may use at once (default: every listed farm). Concurrent seeds sharing
+# farms must use the SAME K: a seed launched after the list grew (K=44 vs 12) took nearly all slots in its first step.
+OPEN_K="${OPEN_GRADING_K:-$NFARMS}"
+export SKYRL_GRADING_LOCAL_SLOTS=0 SKYRL_OPEN_GRADING=1 SKYRL_GRADING_REGISTRY="$REG" SKYRL_OPEN_GRADING_K="$OPEN_K"
 # The transport's one httpx pool has 256 connections, shared by every open farm's request window (default 32 each).
 # With many farms (circuit: 66) thousands of requests queue in that pool and httpcore's O(queue x connections) assignment
 # scan eats the whole event loop -> ConnectTimeouts, no grades (2026-11-26 04:xxZ, py-spy: 99% in
 # _assign_requests_to_connections). Keep windows x farms <= ~240; 8 farms keep the old 32.
-if [[ -z "${SKYRL_OPEN_GRADING_HTTP_CONCURRENCY:-}" ]] && (( NFARMS > 8 )); then
-  export SKYRL_OPEN_GRADING_HTTP_CONCURRENCY=$(( 240 / NFARMS > 1 ? 240 / NFARMS : 1 ))
+if [[ -z "${SKYRL_OPEN_GRADING_HTTP_CONCURRENCY:-}" ]] && (( OPEN_K > 8 )); then   # windows per farm in use (K)
+  export SKYRL_OPEN_GRADING_HTTP_CONCURRENCY=$(( 240 / OPEN_K > 1 ? 240 / OPEN_K : 1 ))
 fi
 export SKYRL_GRADING_FAMILIES='{"math": {"cpus": 1, "memory_gib": 1, "memory_max_gib": 2, "slots_per_host": 1}}'
 
