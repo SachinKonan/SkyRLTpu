@@ -281,6 +281,8 @@ elif [[ "${TTD_RECIPE:-}" == qubit-fix ]]; then
     || { echo "refused: qubit-fix needs SKYRL_GRADING_FAMILIES = the routing box only, from QUBIT_ENV_FILE"; exit 2; }
   # No Ray, no trainer ingress (as circuit-fix): grades go through the open-grading transport to the registry farms.
   export SKYRL_GRADING_URL=http://127.0.0.1:9 SCIENCE_WORKER_ROOT="$RUN/science-worker"
+  # Grading events to grading-events.jsonl only, not also to client.log (needs a tree with 32d8ff18; ignored before).
+  export SKYRL_EVENTS_QUIET=1
 # --- TTD_RECIPE=newenvs (envs, 2026-11-28; launch only on the user's go): Kakeya-128 / AHC024 phase 1. Inkling's own
 # production settings come from the campaign registry (tpu/newenvs/registry.py run_client_env + grading routing), written
 # per run to NEWENVS_ENV_FILE; it is sourced LAST so it wins over everything above. Only the Tinker/client mechanics above
