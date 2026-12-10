@@ -17,6 +17,9 @@ import ray
 from .cpu_slots import acquire_slot, slot_cpus, validate_slots
 
 
+WORKER_FLUSH_FAILED = 120   # CPython's exit status when flushing stdout/stderr fails at shutdown
+
+
 def cleanup_builds(folder):
     """Discard reproducible private builds, retaining source, logs and outputs."""
     work = Path(folder) / 'evaluation'
@@ -123,6 +126,10 @@ def _grade_admitted(task, source, root, jobs, slot, slots_per_host, routing_suit
         if code:
             result=invalid(f'CPU task exited {code} (timeout, resource limit, or worker failure)',phase='worker')
             result['stdout']=(folder/'worker.log').read_text(errors='replace')[-4000:]
+            if code==WORKER_FLUSH_FAILED:
+                # CPython exits 120 when it cannot flush stdout/stderr at shutdown: the host could not write the
+                # worker's log (seen 2026-12-10 as ENOSPC on qubit farms). Not the candidate's fault: retry elsewhere.
+                result['failure_class']='infrastructure'
         else:result=json.loads((folder/'result.json').read_text())
     finally:
         # This also executes on cooperative Ray cancellation. A dead Ray worker
@@ -147,7 +154,12 @@ def _grade_admitted(task, source, root, jobs, slot, slots_per_host, routing_suit
     if resource_contract and case is None and result['correctness'] != 1 and 'case_statuses' not in result['metrics']:
         from .routing_parallel import partial_metrics
         result['metrics'].update(partial_metrics(folder/'evaluation'))
-    (folder/'verdict.json').write_text(json.dumps(result,allow_nan=False,indent=2)+'\n')
+    if case is not None:
+        # parallel-v3 per-case grades: the verdict goes back to the client; keep no per-case job folder on the
+        # host (each is 3-400 MB; 72 per candidate filled farm disks within hours on 2026-12-10).
+        shutil.rmtree(folder, ignore_errors=True)
+    else:
+        (folder/'verdict.json').write_text(json.dumps(result,allow_nan=False,indent=2)+'\n')
     if result.get('failure_class')=='infrastructure':
         raise RuntimeError('Routing grader infrastructure failed: '+result['msg'])
     return result
