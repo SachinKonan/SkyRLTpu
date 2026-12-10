@@ -349,7 +349,11 @@ def test_farm_requests_queue_for_a_connection_instead_of_failing():
     assert gt.FARM_CONNECTIONS >= 256
 
 
-def test_health_pause_keeps_in_flight_grades_and_a_retry_is_not_answered_by_a_cancelled_id():
+def test_health_pause_keeps_in_flight_grades_and_a_retry_is_not_answered_by_a_cancelled_id(monkeypatch):
+    # The test clears the farm's unhealthy mark by writing unhealthy_until directly, which no wake-up sees, so the parked
+    # retry re-checks at its safety-net timeout: keep that short so the 10 s wait below is never at the edge.
+    monkeypatch.setattr(gt, 'SLOT_WAIT_S', (0.2, 0.4))
+
     async def run():
         farm = GradingFarm()
         paused = set()

@@ -119,3 +119,37 @@ def test_recovery_by_time_alone_strands_nothing(monkeypatch):
     print('time-only recovery:', {k: round(v, 2) if isinstance(v, float) else v for k, v in stats.items()})
     assert stats['completed'] == n
     assert stats['parked_left'] == 0
+
+
+def test_open_directory_change_wakes_parked_requests_at_once(monkeypatch, tmp_path):
+    # A request parks because the only open farm is not ready yet. The farm then turns ready, which the open
+    # directory notices in its OWN refresh loop (no slot event, no refresh from _choose). With a 30 s safety-net wait,
+    # only the directory's on_change wake can get the request graded within a few seconds.
+    import json as _json
+    from tpu.science.grading_transport import OpenFarmPool
+    monkeypatch.setattr(gt, 'SLOT_WAIT_S', (30.0, 31.0))
+    state = {'ready': False}
+
+    async def probe(self):
+        self.capacities = {'routing': 4}
+        self.advertised = {'open': True, 'families': {'routing': {'total': 4, 'running': 0, 'queued': 0}}}
+        self.supported = self.ready = state['ready']
+        return self.supported
+
+    async def run(self, request, on_started, attempt=0, alternative=lambda: True, report=None, resume=None):
+        on_started(self, None)
+        return dict(correctness=1, reward=1.0, raw_score=1.0, msg='', metrics={})
+    monkeypatch.setattr(OpenFarmPool, 'probe_capacity', probe)
+    monkeypatch.setattr(OpenFarmPool, 'run', run)
+    registry = tmp_path / 'registry.json'
+    registry.write_text(_json.dumps(dict(time=time.time(), farms=[dict(
+        name='farm-a', url='http://127.0.0.1:9', ok=True, tunnel_ok=True, health='healthy')])))
+    transport = GradingTransport(families={}, local_capacity=0, retry_jitter_s=0, open_registry=str(registry),
+                                 open_k=1, refresh_seconds=0.1)
+    future = transport.submit(GradingRequest(task='routing', spec={}))
+    time.sleep(1.0)
+    assert not future.done() and len(transport._slot_waiters) == 1          # parked: no ready farm
+    t0 = time.monotonic()
+    state['ready'] = True                                                  # seen by the directory's next refresh
+    assert future.result(timeout=10)['correctness'] == 1
+    assert time.monotonic() - t0 < 5                                       # woken by on_change, not the 30 s timeout
