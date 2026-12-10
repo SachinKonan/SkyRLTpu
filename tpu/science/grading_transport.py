@@ -560,8 +560,11 @@ class OpenFarmDirectory:
     """Up to K open farms from the farm registry, re-ranked by advertised load on every refresh."""
 
     def __init__(self, registry, http, *, k=4, exclude=lambda: set(), refresh_seconds=10, long_poll_seconds=20,
-                 poll_seconds=2.0, report=None):
+                 poll_seconds=2.0, report=None, on_change=None):
         self.registry = registry
+        # Called when the active farm set changes (a farm appears, leaves, turns ready or enters the top K), from this
+        # directory's own refresh loop too, so requests parked in GradingTransport._choose re-choose at once.
+        self.on_change = on_change
         self.http = http
         self.k = max(1, int(k))
         self.exclude = exclude
@@ -629,6 +632,8 @@ class OpenFarmDirectory:
         if active != before:
             self.report('open_grading_farms', active=sorted(active),
                         load={p.name: round(p.load_ratio(), 2) for p in usable})
+            if self.on_change:
+                self.on_change()
 
     async def loop(self):
         while True:
@@ -879,7 +884,8 @@ class GradingTransport:
             self.open_directory = OpenFarmDirectory(self.open_registry, self.http, k=self.open_k, exclude=leased,
                                                     refresh_seconds=self.refresh_seconds,
                                                     long_poll_seconds=self.long_poll_seconds,
-                                                    poll_seconds=self.poll_seconds, report=self.report)
+                                                    poll_seconds=self.poll_seconds, report=self.report,
+                                                    on_change=lambda: self._wake_waiters(None))
             await self.open_directory.refresh()
             self.open_directory.task = asyncio.create_task(self.open_directory.loop())
 
