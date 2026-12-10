@@ -18,11 +18,13 @@ mkdir -p "$RUN"
 PIN="$RUN/code.pin"
 if [ -z "${LAUNCH_PINNED:-}" ]; then
   if [ ! -f "$PIN" ]; then
-    if [[ "${TTD_RECIPE:-}" == newenvs ]]; then
+    if [[ "${TTD_RECIPE:-}" == newenvs || "${TTD_RECIPE:-}" == qubit-fix ]]; then
+      # qubit-fix (2026-12-10) pins the parallel-v3 grader commit's frozen tree (QUBIT_FROZEN) the same way.
       # New-env campaign (envs, 2026-11-28): client code = the campaign's FROZEN SkyRL tree + its discover submodule
       # (NEWENVS_FROZEN), so prompts, cue, extra rule and grader hashes are the on-prem runs'. That tree has no
       # tpu/tinker_inkling, so this launcher and its helpers are snapshotted into the run dir (PIN_LAUNCH_DIR).
-      F=$(readlink -f "${NEWENVS_FROZEN:?TTD_RECIPE=newenvs needs NEWENVS_FROZEN}")
+      if [[ "$TTD_RECIPE" == qubit-fix ]]; then F=$(readlink -f "${QUBIT_FROZEN:?TTD_RECIPE=qubit-fix needs QUBIT_FROZEN}")
+      else F=$(readlink -f "${NEWENVS_FROZEN:?TTD_RECIPE=newenvs needs NEWENVS_FROZEN}"); fi
       [ -f "$F/tpu/run_ttd_ensemble.py" ] && [ -d "$F/third_party/discover/ttt_discover" ] \
         || { echo "refused: $F is not a SkyRL tree with third_party/discover"; exit 2; }
       SRC=$(dirname "$(readlink -f "$0")")
@@ -50,7 +52,7 @@ WT=$PIN_SKYRL
 DISC=$PIN_DISCOVER
 LDIR="${PIN_LAUNCH_DIR:-$WT/tpu/tinker_inkling}"
 O=/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling/ops
-if [[ "${TTD_RECIPE:-}" == newenvs ]]; then
+if [[ "${TTD_RECIPE:-}" == newenvs || "${TTD_RECIPE:-}" == qubit-fix ]]; then
   # The Inkling client needs two run_ttd_ensemble.py changes (67a422ed: '|' model-spec separator for the Mini id;
   # edef388b: no Ray connect for tpu.science.training_env envs = AHC). Refuse a frozen tree without them rather than
   # start a run that parses the model id wrong or hangs on Ray.
@@ -63,7 +65,7 @@ fi
 # Tinker key from ~/.bashrc (never printed).
 # TINKER_KEY=2 (user 2026-11-25): the second key (TINKER_API_KEY_2, the user's other org) -- its own free-tier training
 # slots. A run's checkpoints live in the org that wrote them, so a run must keep the same key for its whole life.
-if [[ "${TINKER_KEY:-1}" =~ ^([2-9]|TAI|HARISH)$ ]]; then  # TINKER_KEY=N -> TINKER_API_KEY_N (key 3, TAI, HARISH added 2026-11-25)
+if [[ "${TINKER_KEY:-1}" =~ ^([2-9]|TAI|HARISH|KARTHU|JON)$ ]]; then  # TINKER_KEY=N -> TINKER_API_KEY_N (key 3, TAI, HARISH added 2026-11-25)
   export TINKER_API_KEY="$(bash -ic "printf %s \"\$TINKER_API_KEY_${TINKER_KEY}\"" 2>/dev/null)"
 else
   export TINKER_API_KEY="$(bash -ic 'printf %s "$TINKER_API_KEY"' 2>/dev/null)"
@@ -96,6 +98,11 @@ elif [[ "$GRADE_FARMS" == inkc ]]; then
   REG=/scratch/gpfs/ZHUANGL/sk7524/tinker-inkling/ops/registry-inkc.json PORT_BASE=27880
   INK_FARMS_JSON="${INKC_FARMS_JSON:-/scratch/gpfs/ZHUANGL/sk7524/rq4-local/tvg/inkling/ink-circuit-farms.json}"
   [ -f "$INK_FARMS_JSON" ] || { echo "refused: $INK_FARMS_JSON missing"; exit 2; }
+elif [[ "$GRADE_FARMS" == qubit ]]; then
+  # GRADE_FARMS=qubit (2026-12-10): train-faster's parallel-v3 routing farms (list QUBIT_FARMS_JSON), tunnel ports 28401..
+  REG=$O/registry-qubit.json PORT_BASE=28400
+  INK_FARMS_JSON="${QUBIT_FARMS_JSON:?GRADE_FARMS=qubit needs QUBIT_FARMS_JSON}"
+  [ -f "$INK_FARMS_JSON" ] || { echo "refused: $INK_FARMS_JSON missing"; exit 2; }
 elif [[ "$GRADE_FARMS" == newenvs-kakeya || "$GRADE_FARMS" == newenvs-ahc || "$GRADE_FARMS" == newenvs-janestreet ]]; then
   # New-env grading (envs, 2026-11-28): Kakeya on the grading-only egl3 kgfarms (tunnel-newenvs kakeya, 28101..),
   # AHC on the 6iuv AHC farms (tunnel-newenvs ahc, 28201..). Same sticky ports as the tunnel (write_registry.py).
@@ -107,7 +114,7 @@ elif [[ "$GRADE_FARMS" == newenvs-kakeya || "$GRADE_FARMS" == newenvs-ahc || "$G
   else INK_FARMS_JSON=$NL/farms-newenvs-ahc.json PORT_BASE=28200; fi
   [ -f "$INK_FARMS_JSON" ] || { echo "refused: $INK_FARMS_JSON missing"; exit 2; }
 fi
-if [[ "$GRADE_FARMS" == newenvs-* ]]; then
+if [[ "$GRADE_FARMS" == newenvs-* || "$GRADE_FARMS" == qubit ]]; then
   python3 "$LDIR/write_registry.py" "$INK_FARMS_JSON" "$REG" "$PORT_BASE"
 else python3 - "$REG" "$GRADE_FARMS" "${INK_FARMS_JSON:-}" "$PORT_BASE" <<'PY'
 import json, os, sys, time
@@ -239,6 +246,36 @@ elif [[ "${TTD_RECIPE:-}" == circuit-fix ]]; then
   # No trainer ingress: a dead URL only makes science evaluate() take the transport path (farm-list refreshes from it
   # fail quietly; grades go to the open-grading registry farms). No Ray (run_ttd_ensemble skips connect without RAY_ADDRESS).
   export SKYRL_GRADING_URL=http://127.0.0.1:9 SCIENCE_WORKER_ROOT="$RUN/science-worker"
+# --- TTD_RECIPE=qubit-fix (user 2026-12-10, via blockana): Inkling qubit routing = the Inkling production recipe of
+# circuit-fix (fixed 22,000 thinking + 10,000 answer in 65,536, length rule, cut-offs trained as reward 0, same advantage
+# estimator) on the routing TASK, graded with the per-case contract parallel-v3 (4x4 trials, one farm request per routing
+# case, recombined client-side by tpu.science.routing_parallel.aggregate). The task prompt / seed pool are the Gemma/Qwen
+# qubit seeds' (QUBIT_ENV_FILE, sourced last for the TASK keys only). Refuses a code tree without parallel-v3.
+elif [[ "${TTD_RECIPE:-}" == qubit-fix ]]; then
+  grep -q "parallel-v3" "$WT/tpu/science/training_env.py" \
+    || { echo "refused: $WT/tpu/science/training_env.py has no parallel-v3 routing contract"; exit 2; }
+  export TTD_ENV=science_routing TTD_PROBLEM_TYPE=routing
+  export SCIENCE_ROUTING_EVALUATOR=parallel-v3 SCIENCE_ROUTING_SUITE=full
+  export CONTEXT_WINDOW=65536 TTD_M0_CONTEXT_WINDOW=65536 TTD_M0_TRAIN_MAX_SEQ=65536 TTD_M0_PHASE1_MAX_TOKENS=65536
+  export TTD_FIXED_THINK_TOKENS=22000 TTD_FIXED_TOTAL_TOKENS=32000 TTD_FIXED_BUDGET_FIT=1 TTD_REJECT_TRUNCATED=0
+  export TTD_PROMPT_EXTRA_RULE="${TTD_PROMPT_EXTRA_RULE:-Answer length: your final program must be at most ~600 lines (about 7,500 tokens); a longer answer is cut off and scores nothing.}"
+  # ScienceTrainingReward requires NUM_CPUS_PER_TASK=4 + the local eval backend; grading itself runs on the farms.
+  export TTD_EVAL_BACKEND=local EVAL_TIMEOUT=172800 NUM_CPUS_PER_TASK=4 TTD_ELITE_SLOTS=0 TTD_MIN_VALID_PER_GROUP=0
+  unset TTD_ERDOS_RECORD TTD_ERDOS_CVXPY_SOLVERS TTD_GRADE_SEED TTD_GRADE_BUDGET_S TTD_INIT_STATE_SEED TTD_ERDOS_PROMPT
+  if [ -n "${QUBIT_ENV_FILE:-}" ]; then
+    [ -f "$QUBIT_ENV_FILE" ] || { echo "refused: QUBIT_ENV_FILE=$QUBIT_ENV_FILE missing"; exit 2; }
+    # Task keys only (SCIENCE_ROUTING_* / TTD_INIT_STATE* / SKYRL_GRADING_FAMILIES): Inkling keeps its own model settings.
+    bad=$(grep -vE '^\s*(#|$)|^(export )?(SCIENCE_ROUTING_[A-Z_]+|TTD_INIT_STATE[A-Z_]*|SKYRL_GRADING_FAMILIES)=' "$QUBIT_ENV_FILE" || true)
+    [ -z "$bad" ] || { echo "refused: QUBIT_ENV_FILE sets non-task keys: $(echo "$bad" | head -3)"; exit 2; }
+    set -a; . "$QUBIT_ENV_FILE"; set +a
+  fi
+  [[ "$GRADE_FARMS" == qubit ]] || { echo "refused: qubit-fix grades on GRADE_FARMS=qubit"; exit 2; }
+  [[ "${TTD_MODEL:-}" == mini ]] || { echo "refused: qubit-fix runs the free Inkling-2-Mini (TTD_MODEL=mini)"; exit 2; }
+  export WANDB_PROJECT=tinker-inkling-qubit
+  [[ "$SCIENCE_ROUTING_EVALUATOR" == parallel-v3 ]] || { echo "refused: qubit-fix grades with parallel-v3 only"; exit 2; }
+  [ -n "${SKYRL_GRADING_FAMILIES:-}" ] || { echo "refused: qubit-fix needs SKYRL_GRADING_FAMILIES (routing box) from QUBIT_ENV_FILE"; exit 2; }
+  # No Ray, no trainer ingress (as circuit-fix): grades go through the open-grading transport to the registry farms.
+  export SKYRL_GRADING_URL=http://127.0.0.1:9 SCIENCE_WORKER_ROOT="$RUN/science-worker"
 # --- TTD_RECIPE=newenvs (envs, 2026-11-28; launch only on the user's go): Kakeya-128 / AHC024 phase 1. Inkling's own
 # production settings come from the campaign registry (tpu/newenvs/registry.py run_client_env + grading routing), written
 # per run to NEWENVS_ENV_FILE; it is sourced LAST so it wins over everything above. Only the Tinker/client mechanics above
@@ -271,6 +308,7 @@ export SKYRL_GRADING_MAX_INFRA_RETRIES=8 SKYRL_GRADING_LONG_POLL_SECONDS=20
 export SKYRL_GRADING_JOURNAL="$RUN/grading-journal.jsonl" SKYRL_GRADING_EVENTS="$RUN/grading-events.jsonl"
 
 env | grep -E '^(TTD_|GROUP|NUM_|LEARNING|LORA|CONTEXT|EVAL|SKYRL_|KL_|KAKEYA_|SCIENCE_|JANESTREET_)' | sort > "$RUN/env.txt"
+echo "TINKER_KEY_NAME=${TINKER_KEY:-1}" >> "$RUN/env.txt"   # which org trains/samples this run (name only, never the key)
 echo "CODE_SKYRL=$(readlink -f "$WT")" >> "$RUN/env.txt"; echo "CODE_DISCOVER=$(readlink -f "$DISC")" >> "$RUN/env.txt"
 echo "run $NAME steps $STEPS lora_seed $LORA_SEED grade_seed ${TTD_GRADE_SEED:-none (plain run())} -> $RUN"
 if [[ "${LAUNCH_DRY:-0}" == 1 ]]; then echo "[launch_run] LAUNCH_DRY=1: env written to $RUN/env.txt; client not started"; exit 0; fi
