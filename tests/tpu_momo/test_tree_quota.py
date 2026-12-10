@@ -34,7 +34,7 @@ def test_quota_counts_elite_and_respects_small_k(srcs):
     c = trees_of(pool, pool.select(8))
     assert c['lead'] == 8                         # quota is a minimum; merged PUCT still fills the rest from 'lead'
     pool = Pool.from_trees(srcs, tree_quota={'late': 3})
-    assert trees_of(pool, pool.select(2))['late'] == 1   # elite (lead) + min(3, 1 left) from 'late'
+    assert trees_of(pool, pool.select(2)) == {'late': 2}   # quota >= k: the quota takes every slot, no elite
 
 
 def test_quota_survives_checkpoint(srcs):
@@ -55,3 +55,17 @@ def test_quota_lineage_and_pending_cap_hold(srcs):
         ids = [p['id'] for p in job]
         for p in job:
             assert not (pool.lineage(p) - {p['id']}) & set(ids)
+
+
+def test_full_quota_takes_every_slot_from_the_tree(srcs):
+    pool = Pool.from_trees(srcs, tree_quota={'late': 8})
+    c = trees_of(pool, pool.select(8))
+    assert c == {'late': 8}                       # no elite slot from the leading tree
+
+
+def test_partial_quota_keeps_the_elite_slot(srcs):
+    pool = Pool.from_trees(srcs, tree_quota={'late': 5})
+    picked = pool.select(8)
+    best = max((s for s in pool.states if s['id'] not in pool.initial_ids and (s.get('code') or '').strip()),
+               key=lambda s: s['value'])
+    assert picked[0]['id'] == best['id'] and trees_of(pool, picked) == {'late': 5, 'lead': 3}

@@ -172,8 +172,10 @@ class Pool:
         if self.elite_per_job > 0:
             by_value = sorted((e for e in scored if e[2]['id'] not in self.initial_ids
                                and (e[2].get('code') or '').strip()), key=lambda e: e[1], reverse=True)
+            # the elite slots come out of the slots the tree quota leaves free (quota = k: no elite slot)
+            n_elite = min(self.elite_per_job, max(0, k - sum(self.tree_quota.values())))
             for _, _, s in by_value:
-                if len(picked) >= min(self.elite_per_job, k):
+                if len(picked) >= n_elite:
                     break
                 if s['id'] in blocked or not free(s):
                     continue
