@@ -175,7 +175,7 @@ TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'selection',
             'checkpoint_every', 'max_failures', 'job_timeout_seconds', 'failure_backoff_seconds',
             'max_identical_failures', 'grading_model', 'trees', 'models', 'adapters', 'train', 'tree_schedule',
             'max_parents_per_adapter', 'commit', 'max_waiting_slots', 'fill_idle', 'fill_idle_waiting_per_model',
-            'explore_every'}
+            'explore_every', 'tree_quota'}
 REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters', 'selection', 'eps'}
 SELECTION_KEYS = {'rule', 'home_prior', 'rho', 'k_own', 'k_off'}
 SELECTION_KEYS_V7 = {'rule', 'home_prior', 'rho', 'k', 'k_own', 'k_off', 'gamma', 'pool_share', 'off_prior'}
@@ -406,6 +406,13 @@ def load_spec(path: str, *, runtime_files: bool = True) -> dict:
               'max_waiting_slots'):
         if k in spec and not _pos_int(spec[k]):
             raise SpecError(f'{k} must be a positive integer')
+    if 'tree_quota' in spec:
+        tq, ids = spec['tree_quota'], {t['tree_id'] for t in spec['trees']}
+        per_job = spec['budget'].get('parents_per_job', 8) if isinstance(spec.get('budget'), dict) else 8
+        if (not isinstance(tq, dict) or not tq or any(t not in ids or not _pos_int(q) for t, q in tq.items())
+                or sum(tq.values()) > per_job):
+            raise SpecError(f'tree_quota must map tree ids of trees to positive slot counts summing to at most '
+                            f'parents_per_job ({per_job}); got {tq!r}')
     if 'max_waiting_per_model' in spec and (not isinstance(spec['max_waiting_per_model'], int)
                                             or isinstance(spec['max_waiting_per_model'], bool)
                                             or spec['max_waiting_per_model'] < 0):
@@ -652,7 +659,7 @@ def tree_schedule_jobs(spec: dict) -> tuple[int, int] | None:
 def load_pool(spec: dict) -> Pool:
     """The block's merged pool; every adapter's model must be a writer tag of it."""
     pool = Pool.from_trees([TreeSource(t['path'], t['tree_id'], t['owner']) for t in spec['trees']],
-                           pending_cap=int(spec.get('pending_cap', 1)))
+                           pending_cap=int(spec.get('pending_cap', 1)), tree_quota=spec.get('tree_quota'))
     check_writers(pool, spec)
     return pool
 
@@ -1138,6 +1145,7 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
         except ValueError as exc:      # selector records from another rule / settings (select.TableSelector.load)
             raise SpecError(f'--resume: {exc}') from exc
         runner.pool.pending_cap = int(spec.get('pending_cap', 1))
+        runner.pool.tree_quota = {str(t): int(q) for t, q in (spec.get('tree_quota') or {}).items()}
         check_writers(runner.pool, spec)
         if not dry_run:
             for m, mc in spec['models'].items():

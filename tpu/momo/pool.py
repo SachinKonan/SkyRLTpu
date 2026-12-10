@@ -59,7 +59,7 @@ class Pool:
     def __init__(self, states: list[dict], initial_ids: set[str], n: dict, m: dict, T: int,
                  writer: dict[str, str], tree: dict[str, str], *, puct_c: float = 1.0, topk_children: int = 2,
                  max_buffer_size: int = 9000, pending_cap: int = 1, elite_per_job: int = 1,
-                 tree_T: dict[str, int] | None = None):
+                 tree_T: dict[str, int] | None = None, tree_quota: dict[str, int] | None = None):
         self.states = states
         self.by_id = {s['id']: s for s in states}
         self.initial_ids = set(initial_ids)
@@ -76,6 +76,9 @@ class Pool:
         self.max_buffer_size = max_buffer_size
         self.pending_cap = pending_cap
         self.elite_per_job = elite_per_job
+        # tree bias: {tree_id: q} = at least q of every job's parents come from that tree (its own PUCT), the rest
+        # from the merged pool as usual. Empty = plain v8.
+        self.tree_quota = {str(t): int(q) for t, q in (tree_quota or {}).items()}
         self._children_map: dict[str, set[str]] | None = None
         self._codes = {s.get('code') for s in states if s.get('code')}
 
@@ -159,7 +162,8 @@ class Pool:
         return out
 
     def select(self, k: int, blocked: set[str] | None = None) -> list[dict]:
-        """k parents: elite_per_job top-value states first, then PUCT; skip states at the pending cap; at most one
+        """k parents: elite_per_job top-value states first, then each tree_quota tree's own PUCT up to its quota
+        (counting parents of that tree already picked), then the merged PUCT; skip states at the pending cap; at most one
         parent per lineage within the job. Does NOT reserve (call reserve()). blocked: state ids that may not be
         picked (the lineages of parents the job already has: MOMO v8 refilling a job's slots after --resume)."""
         free = lambda s: self.pending.get(s['id'], 0) < self.pending_cap
@@ -174,6 +178,14 @@ class Pool:
                 if s['id'] in blocked or not free(s):
                     continue
                 picked.append(s); blocked |= self.lineage(s)
+        for t, q in self.tree_quota.items():
+            want = min(q, k - len(picked)) - sum(1 for s in picked if self.tree.get(s['id']) == t)
+            for _, _, s in (self.scores(t) if want > 0 else ()):
+                if want <= 0:
+                    break
+                if s['id'] in blocked or not free(s):
+                    continue
+                picked.append(s); blocked |= self.lineage(s); want -= 1
         for _, _, s in scored:
             if len(picked) >= k:
                 break
@@ -312,7 +324,8 @@ class Pool:
                     **(dict(tree_T=self.tree_T) if self.tree_T is not None else {}),
                     params=dict(puct_c=self.puct_c, topk_children=self.topk_children,
                                 max_buffer_size=self.max_buffer_size, pending_cap=self.pending_cap,
-                                elite_per_job=self.elite_per_job))
+                                elite_per_job=self.elite_per_job,
+                                **(dict(tree_quota=self.tree_quota) if self.tree_quota else {})))
 
     @classmethod
     def from_dict(cls, d: dict) -> 'Pool':
