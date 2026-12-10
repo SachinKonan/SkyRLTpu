@@ -125,24 +125,37 @@ def task_prompt(task, *, include_starter=True, environment=None):
             'seconds per start. Precomputation is excluded; evaluator construction and search '
             'consume your budget. Return only the single best legal layout you found.\n')
     if task == 'routing':
-        if environment.get('SCIENCE_ROUTING_EVALUATOR') == 'parallel-v2':
-            from .routing_resources import GEMINI_TARGETS, CANDIDATE_SECONDS
+        from .routing_resources import selected, per_case, GEMINI_TARGETS
+        resources = selected(environment.get('SCIENCE_ROUTING_EVALUATOR'))
+        if resources:
             old_resources = ('Resources: four CPU cores, 8 GiB RAM, 1800 seconds total: up to 900 seconds for changed-policy compilation and routing all cases with 20 layout/20 routing trials, then up to 900 seconds for independent verification. No accelerator. Installed dependencies are prewarmed outside timing.')
             if old_resources not in prompt:
                 raise ValueError('routing prompt resource description changed; review parallel contract')
-            prompt = prompt.replace(old_resources,
-                'Resources: four concurrent case workers, each with 2 vCPU and 4 GiB RAM; '
-                'a 10-vCPU/20-GiB program allocation includes compilation and coordinator overhead. '
-                'One shared 1,900-second deadline includes workspace preparation, compilation, '
-                'all routing and independent verification, excluding queue wait. Each case uses '
-                '20 layout variants and 20 routing trials. No accelerator. Fixed dependencies are prewarmed.')
+            seconds = resources['candidate_seconds']
+            if per_case(resources):
+                # parallel-v3: every case is its own grading request (compile, route, verify) at 4x4 trials.
+                prompt = prompt.replace(old_resources,
+                    'Resources: each of the 72 cases is graded on its own with 1 vCPU and 4 GiB RAM '
+                    '(2 GiB for the router process). '
+                    f'Each case has its own {seconds:,}-second deadline, which includes workspace preparation, '
+                    'compilation, routing and independent verification, excluding queue wait. Each case uses '
+                    '4 layout variants and 4 routing trials. No accelerator. Fixed dependencies are prewarmed.')
+                budget = f'Every case must route and verify within its own {seconds:,}-second budget '
+            else:
+                prompt = prompt.replace(old_resources,
+                    'Resources: four concurrent case workers, each with 2 vCPU and 4 GiB RAM; '
+                    'a 10-vCPU/20-GiB program allocation includes compilation and coordinator overhead. '
+                    'One shared 1,900-second deadline includes workspace preparation, compilation, '
+                    'all routing and independent verification, excluding queue wait. Each case uses '
+                    '20 layout variants and 20 routing trials. No accelerator. Fixed dependencies are prewarmed.')
+                budget = f'Every case must route and verify within one shared {seconds:,}-second budget '
             prompt = (f'Produce one general policy evaluated on 72 cases, 24 each for Q20, Willow and Heron. '
                 f'Each case uses the minimum added SWAPs among successful routing attempts. '
                 f'Aim to beat the published SimpleTES Gemini topology totals: Q20 {GEMINI_TARGETS["q20"]:,}; '
                 f'Willow {GEMINI_TARGETS["willow"]:,}; Heron {GEMINI_TARGETS["heron_fez"]:,}. '
                 f'These are published references, not local Gemini reruns. Lower is better. Seek improvements '
                 f'on all three; use circuit structure and graph properties without hardcoding identities. '
-                f'Every case must route and verify within one shared {CANDIDATE_SECONDS:,}-second budget '
+                + budget +
                 f'including preparation and compilation, or the entire candidate receives zero reward. '
                 f'The scalar reward remains the SABRE-normalized weighted aggregate. '
                 f'gemini_target_swaps is the published topology total; gap_to_gemini = swaps minus target. '
@@ -225,12 +238,19 @@ def transport_requests(task, source, timeout):
     from .grading_transport import GradingRequest
     requests = []
     if task == 'routing':
-        from .routing_resources import contract
-        resources = contract() if os.environ.get('SCIENCE_ROUTING_EVALUATOR') == 'parallel-v2' else None
-        requests.append(GradingRequest(task='routing', spec=dict(
-            source=source, routing_suite=os.environ.get('SCIENCE_ROUTING_SUITE', 'full'),
-            resource_contract=resources, slots_per_host=int(os.environ.get('SCIENCE_ROUTING_SLOTS_PER_HOST', '2'))),
-            admission_timeout_s=int(timeout - resources['outer_seconds'] - 30 if resources else timeout)))
+        from .routing_resources import selected, per_case
+        resources = selected(os.environ.get('SCIENCE_ROUTING_EVALUATOR'))
+        spec = dict(source=source, routing_suite=os.environ.get('SCIENCE_ROUTING_SUITE', 'full'),
+                    resource_contract=resources, slots_per_host=int(os.environ.get('SCIENCE_ROUTING_SLOTS_PER_HOST', '2')))
+        admission = int(timeout - resources['outer_seconds'] - 30 if resources else timeout)
+        if per_case(resources):
+            # parallel-v3: one request per suite case, in manifest order (routing_parallel.aggregate_cases).
+            from .routing_suite import manifest
+            for case in manifest()['cases']:
+                requests.append(GradingRequest(task='routing', spec=dict(spec, case=case['id']),
+                                               admission_timeout_s=admission, time_cap_s=resources['outer_seconds']))
+        else:
+            requests.append(GradingRequest(task='routing', spec=spec, admission_timeout_s=admission))
     elif task == 'placement':
         from .challenge_contract import suite_cases
         from .placement_resources import contract
@@ -270,13 +290,17 @@ async def evaluate_via_transport(task, source, timeout):
     """Grade through the local+farm transport; same result and error contract."""
     from .grading_transport import GradingTransport
     transport = GradingTransport.instance()
-    futures = [transport.submit(request) for request in transport_requests(task, source, timeout)]
+    requests = transport_requests(task, source, timeout)
+    futures = [transport.submit(request) for request in requests]
     try:
         results = await asyncio.wait_for(asyncio.gather(*(asyncio.wrap_future(f) for f in futures)), timeout=timeout)
-        if task in ('routing', 'ahc'):
+        if 'case' not in requests[0].spec:
             result = results[0]
         else:
-            from .challenge_contract import aggregate
+            if task == 'routing':
+                from .routing_parallel import aggregate_cases as aggregate
+            else:
+                from .challenge_contract import aggregate
             result = aggregate(results)
             # Where the cases were graded, as scalars so they reach the trajectory row's metrics.
             for key in ('grading_cpu_model', 'grading_host_class', 'grading_farm', 'grading_pool'):
@@ -308,8 +332,10 @@ async def evaluate(task, source, timeout):
     try:
         if task == 'routing':
             from .ray_cpu import grade
-            from .routing_resources import contract
-            resources = contract() if os.environ.get('SCIENCE_ROUTING_EVALUATOR') == 'parallel-v2' else None
+            from .routing_resources import selected, per_case
+            resources = selected(os.environ.get('SCIENCE_ROUTING_EVALUATOR'))
+            if per_case(resources):
+                raise ValueError('parallel-v3 routing grades only through the grading transport')
             options = dict(scheduling_strategy='SPREAD')
             if resources: options.update(num_cpus=resources['program_cpus'], memory=resources['program_memory_gib']*1024**3)
             refs.append(grade.options(**options).remote(
