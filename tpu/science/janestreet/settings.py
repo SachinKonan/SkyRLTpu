@@ -38,7 +38,7 @@ JAX_VERSION = '0.4.38'
 
 BUCKET = 'gs://sk7524-tinker-tpu-us-east5/janestreet'
 SOURCE_CAP = 4000                     # characters; the worker rejects longer sources (invalid_output)
-PASS_CAP = 2.0                        # fwd+bwd passes per network per morning
+PASS_CAP = 3.0                        # fwd+bwd passes per network per morning
 SECRET = 0                            # dropout-key salt: keys derive from the date and this
 CAPACITY = 64                         # symbols per day (static shape)
 
