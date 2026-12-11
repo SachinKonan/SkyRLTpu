@@ -619,9 +619,15 @@ class Config:
     def trainer_serves_grading(self):
         """A serve_trainer_only trainer (MOMO-train) has no client of its own: the grading families it declares
         (and not farm_only) are served to other runs over the farm grading endpoint, from the same host core
-        pools, exactly like a farm's. Every other trainer grades for its own client only (unchanged)."""
-        return (not self.inference_only and self.serve_trainer_only and bool(self.grading_families)
-                and not self.grading.farm_only)
+        pools, exactly like a farm's. A farm_only parallel-v3 routing trainer that sets routing slots_per_host
+        explicitly also serves its routing pool (its own client still grades only on farms). Every other trainer
+        grades for its own client only (unchanged)."""
+        if self.inference_only or not self.grading_families:
+            return False
+        if self.grading.farm_only:
+            return bool(self.science_routing_evaluator == 'parallel-v3' and self.grading.farm_transport
+                        and (self.grading.families.get('routing') or {}).get('slots_per_host'))
+        return self.serve_trainer_only
 
     @property
     def borrows_inference(self):
