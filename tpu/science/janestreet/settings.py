@@ -3,10 +3,9 @@
 The evaluator itself (``evaluator/``) is vendored unchanged from js-online-eval (envsjs, branch agent/js-online-eval)
 at EVALUATOR_COMMIT. One persistent ``worker_service.py`` per TPU chip (4 per host) owns its chip, its window's
 resident days and six networks, and grades candidates sent over a Unix socket (NDJSON). A worker serves exactly one
-WINDOW (search or reward): 200 resident days plus the ~21 GB backward pass do not fit one 31 GiB chip, so the reward
-pass is its own 100-day worker configuration, never an extension of the search window.
+WINDOW: in v2 a window is a practice EPISODE (its own network set, 100 scored days), one episode per chip.
 
-Windows, models and day ranges are parameters (the search window is now the fold-0 models on 1298-1498): edit WINDOWS / CHIP_WINDOWS here. Every file of this package except the client env is covered by
+Episodes, models and day ranges are parameters: edit PRACTICE_CUTOFFS / CHIP_WINDOWS here. Every file of this package except the client env is covered by
 ``family_sha256`` and every grade request names it, so a farm never grades with another window or evaluator.
 
 No imports beyond the standard library (the client, the farm's Ray tasks and the supervisor all load it).
@@ -18,9 +17,9 @@ import os
 from pathlib import Path
 
 FAMILY = 'janestreet'
-CONTRACT = 'janestreet-v1'
+CONTRACT = 'janestreet-v2'
 TTD_ENV = 'janestreet_online_update'
-EVALUATOR_COMMIT = 'bc54f07'          # js-online-eval agent/js-online-eval, vendored byte-identical into evaluator/
+EVALUATOR_COMMIT = '9ab0c9e'          # js-online-eval agent/js-online-eval, vendored byte-identical into evaluator/
 HERE = Path(__file__).resolve().parent
 EVALUATOR = HERE / 'evaluator'
 SEED_RULE = EVALUATOR / 'prompts' / 'seed_evgenia_rule.py'
@@ -38,32 +37,36 @@ VENV_PYTHON = '3.10'
 JAX_VERSION = '0.4.38'
 
 BUCKET = 'gs://sk7524-tinker-tpu-us-east5/janestreet'
-SOURCE_CAP = 8000                     # characters; the worker rejects longer sources (invalid_output)
-PASS_CAP = 4.0                        # fwd+bwd passes per network per morning
+SOURCE_CAP = 4000                     # characters; the worker rejects longer sources (invalid_output)
+PASS_CAP = 2.0                        # fwd+bwd passes per network per morning
 SECRET = 0                            # dropout-key salt: keys derive from the date and this
 CAPACITY = 64                         # symbols per day (static shape)
 
-# One entry per worker configuration. 'calibration' is the make_calibration.py JSON (production path, envsjs) the
-# worker reads for the reward and the feedback (r2_noadapt, r2_base, day lists); a worker whose calibration object is
-# missing does not start (the farm stays not ready). wall_limit_s bounds one candidate's whole window (envsjs: 1200 s
-# for 201 days, 600 s for 100; the pass cap is the real compute control). stream_days keeps the window in host RAM and
-# stages one day at a time (any window over ~120 days: 201 resident days + the ~21 GB backward do not fit 31 GiB).
-WINDOWS = {
-    # User decision 2026-11-28: search = the fold-0 models (trained on 700-1297, fixed 8 epochs, so fitted.npz is
-    # epoch 8) on days 1298-1498 (201 days). Superseded: fold-1 epoch-8 on 1499-1598.
-    'search': dict(first=1298, last=1498, days='days-cv', normalization='days-cv/fold0-normalization.npz',
-                   ckpt='ckpt-fold0', pattern='{arch}-seed{seed}-fold0', checkpoint='fitted.npz',
-                   calibration='calibration/calibration-1298-1498-fold0.json', wall_limit_s=1200, stream_days=True),
-    # Finalists only (after a run): the reward models trained on 700-1598, scored on the untouched 1599-1698.
-    'reward': dict(first=1599, last=1698, days='days-cv', normalization='reward-normalization.npz',
-                   ckpt='ckpt-reward', pattern='{arch}-seed{seed}-reward', checkpoint='fitted.npz',
-                   calibration='calibration/calibration-1599-1698-reward.json', wall_limit_s=600, stream_days=False),
-}
+# v2 (user, 2026-12-11): practice episodes. Episode pT = the six networks trained on days 700..T (normalization from
+# 700..T only, cutoff-day tail masked), scored on the next 100 days. One worker configuration per episode; a rule is
+# screened on one episode and, if promoted, graded on the other three (env.py). Every episode has its own calibration
+# (r2_noadapt, r2_base and the baseline's per-day sse/energy for the per-rule paired s.e.), made on DEVICE_KIND.
+# The selection episode (T=1397) and the finals (T=1498 fresh seeds on 1499-1598; 1599-1698) are never served by a
+# farm: envsjs grades them offline after a run.
+EPISODE_DAYS = 100
+PRACTICE_CUTOFFS = (997, 1097, 1197, 1297)
+
+
+def _episode(cutoff):
+    tag = f't{cutoff}'
+    return dict(first=cutoff + 1, last=cutoff + EPISODE_DAYS, days='days-cv',
+                normalization=f'sets/{tag}/normalization.npz', ckpt=f'sets/{tag}/ckpt',
+                pattern='{arch}-seed{seed}-' + tag, checkpoint='fitted.npz',
+                calibration=f'calibration/v2/{tag}-{cutoff + 1}-{cutoff + EPISODE_DAYS}.json',
+                wall_limit_s=600, stream_days=False)
+
+
+WINDOWS = {f'p{cutoff}': _episode(cutoff) for cutoff in PRACTICE_CUTOFFS}
+PRACTICE = tuple(WINDOWS)             # ('p997', 'p1097', 'p1197', 'p1297'), the order of every per-episode vector
 # The client's per-grade cap on top of the window's wall limit (queueing on a busy chip, worker startup).
 GRADE_MARGIN_S = 600
-# Window of each chip's worker on a grading host (4 chips). All four grade the search window by default; set a chip
-# to 'reward' (and rebuild) for the finalist pass.
-CHIP_WINDOWS = ('search', 'search', 'search', 'search')
+# Window of each chip's worker on a grading host (4 chips): one practice episode per chip.
+CHIP_WINDOWS = PRACTICE
 ARCHS = ('stacked', 'dense')
 MEMBERS = 3
 

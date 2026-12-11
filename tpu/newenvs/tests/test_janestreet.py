@@ -20,7 +20,7 @@ def js(tmp_path, monkeypatch):
         S.staged(name).mkdir(parents=True)
         w = S.WINDOWS[name]
         (S.staged(name) / 'calibration.json').write_text(json.dumps(
-            dict(first=w['first'], last=w['last'], r2_base=0.021, r2_noadapt=0.018, paired_se_vs_base=0.0007,
+            dict(first=w['first'], last=w['last'], r2_base=0.021, r2_noadapt=0.018,
                  device_kind='TPU v6 lite')))
     return S
 
@@ -42,7 +42,8 @@ def fake_worker(S, chip, r2, seen, status='ok'):
                 request = json.loads(stream.readline())
                 seen.append((chip, request))
                 ok = status == 'ok'
-                record = dict(status=status, days=201, weighted_r2=r2 if ok else None, u=1.0 if ok else None,
+                record = dict(status=status, days=100, weighted_r2=r2 if ok else None, u=1.0 if ok else None,
+                              delta_r2_vs_base=0.0 if ok else None, paired_se=0.0002 if ok else None,
                               daily=[dict(weighted_r2=0.02), dict(weighted_r2=-0.01)] if ok else [],
                               failure=None if ok else dict(status=status, message='replaying one morning gave '
                                                            'different parameters', where='adapt, stacked'))
@@ -57,15 +58,18 @@ def fake_worker(S, chip, r2, seen, status='ok'):
 def test_grade_routes_to_a_ready_chip_and_readiness_checks_r2_base(js):
     from tpu.science.janestreet import grade as G
     seen = []
-    listener = fake_worker(js, 2, 0.021, seen)       # only chip 2 is ready
+    listener = fake_worker(js, 2, 0.021, seen)       # chip 2 serves p1197; the other episodes have no worker
     try:
-        result = G.grade_janestreet_admitted(dict(source='x = 1', window='search', admission_timeout_s=5,
+        result = G.grade_janestreet_admitted(dict(source='x = 1', window='p1197', admission_timeout_s=5,
                                                   family_sha256=js.family_sha256()))
     finally:
         listener.close()
     assert seen and seen[0][0] == 2 and seen[0][1]['source'] == 'x = 1'
     assert result['status'] == 'ok' and result['metrics']['chip'] == 2 and result['daily_r2'] == [0.02, -0.01]
-    assert result['calibration']['r2_base'] == 0.021
+    assert result['calibration']['r2_base'] == 0.021 and result['window'] == 'p1197'
+    assert (result['delta_r2'], result['paired_se']) == (0.0, 0.0002)
+    with pytest.raises(G.GradingInfrastructureFailure, match='admission timed out'):      # p997 is chip 0 only
+        G.grade_janestreet_admitted(dict(source='x = 1', window='p997', admission_timeout_s=1))
     assert G.check_reference(result) is None
     assert 'differs' in G.check_reference(dict(result, weighted_r2=0.021 + 2e-9))     # tolerance 1e-9
     v5p = dict(result, calibration=dict(result['calibration'], device_kind='TPU v5'))
@@ -75,9 +79,9 @@ def test_grade_routes_to_a_ready_chip_and_readiness_checks_r2_base(js):
 def test_no_ready_worker_is_infrastructure_not_a_zero(js):
     from tpu.science.janestreet import grade as G
     with pytest.raises(G.GradingInfrastructureFailure, match='admission timed out'):
-        G.grade_janestreet_admitted(dict(source='x = 1', admission_timeout_s=1))
+        G.grade_janestreet_admitted(dict(source='x = 1', window='p997', admission_timeout_s=1))
     with pytest.raises(G.GradingInfrastructureFailure, match='family hash mismatch'):
-        G.grade_janestreet_admitted(dict(source='x = 1', family_sha256='0' * 64, admission_timeout_s=1))
+        G.grade_janestreet_admitted(dict(source='x = 1', window='p997', family_sha256='0' * 64, admission_timeout_s=1))
 
 
 def test_service_validates_and_fences_the_family_hash():
@@ -95,7 +99,7 @@ def test_service_validates_and_fences_the_family_hash():
         service = GradingService(config, ['10.0.0.1'], warmup=False)
         service.dispatch = lambda task, spec: asyncio.sleep(3600)
         lease = dict(lease_id=None, owner_run='r', token='k')
-        base = dict(request_id='a' * 32, task='janestreet', spec=dict(source='def adapt(): pass'))
+        base = dict(request_id='a' * 32, task='janestreet', spec=dict(source='def adapt(): pass', window='p997'))
         bad, _ = await service.submit(lease, dict(base, spec=dict(base['spec'], family_sha256='0' * 64)))
         wrong, _ = await service.submit(lease, dict(base, spec=dict(base['spec'], window='holdout')))
         ok, view = await service.submit(lease, dict(base, spec=dict(base['spec'], family_sha256=S.family_sha256())))
@@ -113,13 +117,15 @@ def test_client_static_check_and_seed():
     seed = E.S.SEED_RULE.read_text()
     assert E.static_check(seed) is None
     assert 'not allowed' in E.static_check('import jax\n' + seed)[0]
-    assert 'cap is 8,000' in E.static_check(seed + '#' * 8000)[0]
+    assert 'cap is 4,000' in E.static_check(seed + '#' * 4000)[0]
     assert 'adapt' in E.static_check('def init_memory(p, t):\n    return {}\n')[0]
-    prompt = E.render_prompt(seed, '=== Evaluator feedback ===', 0.021, 0.021, dict(r2_base=0.021, r2_noadapt=0.018))
-    assert '201 consecutive days' in prompt and 'within 1200 s' in prompt and '8,000 characters' in prompt
-    assert not any('{' + k + '}' in prompt for k in ('N_DAYS', 'WALL_LIMIT_S', 'SOURCE_CAP', 'PARENT_CODE'))
+    prompt = E.render_prompt(seed, '=== Evaluator feedback ===', 0.021, dict(r2_base=0.021, r2_noadapt=0.018))
+    assert 'within 600 s' in prompt and '4,000 characters' in prompt and 'At most 2 passes' in prompt
+    assert not any('{' + k + '}' in prompt for k in ('N_DAYS', 'WALL_LIMIT_S', 'SOURCE_CAP', 'PASS_CAP', 'PARENT_CODE'))
+    import re                                   # v2: the model is never told how many days an episode has
+    assert not re.search(r'\b(100|201)\b', prompt.replace(seed.strip(), '')) and 'p997' not in prompt
     assert 'only `numpy` and `math`' in prompt and seed.strip() in prompt and prompt.endswith('is the one used.\n')
-    assert 'positive on 50% of days' in E.daily_line([0.02, -0.01])
+    assert E.daily_line([0.02, -0.01]).startswith('daily R^2: median') and 'positive on 50% of days' in E.daily_line([0.02, -0.01])
 
 
 def test_family_lives_outside_the_hashed_grader_modules():
@@ -141,9 +147,12 @@ def test_supervisor_worker_env_is_one_chip():
     assert env['TPU_VISIBLE_CHIPS'] == '3' and env['TPU_PROCESS_BOUNDS'] == env['TPU_CHIPS_PER_PROCESS_BOUNDS'] == '1,1,1'
     assert env['ALLOW_MULTIPLE_LIBTPU_LOAD'] == 'true' and env['PATH'] == '/bin'
     assert not {'TPU_PROCESS_ADDRESSES', 'CLOUD_TPU_TASK_ID', 'JAX_PLATFORMS'} & set(env)
-    command = supervise.worker_command('py', 0, 'search')
-    assert command[command.index('--checkpoint') + 1] == supervise.S.WINDOWS['search']['checkpoint']
-    assert command[command.index('--first') + 1] == str(supervise.S.WINDOWS['search']['first'])
+    command = supervise.worker_command('py', 0, 'p997')
+    assert command[command.index('--checkpoint') + 1] == supervise.S.WINDOWS['p997']['checkpoint']
+    assert command[command.index('--first') + 1] == str(supervise.S.WINDOWS['p997']['first'])
+    assert command[command.index('--pass-cap') + 1] == '2.0' and command[command.index('--source-cap') + 1] == '4000'
+    assert supervise.S.CHIP_WINDOWS == ('p997', 'p1097', 'p1197', 'p1297')
+    assert [(w['first'], w['last']) for w in supervise.S.WINDOWS.values()] == [(998, 1097), (1098, 1197), (1198, 1297), (1298, 1397)]
 
 
 def _install(records, root, tmp_path, tag):
@@ -196,9 +205,9 @@ def test_nondeterministic_is_a_reward_zero_candidate_failure(js):
     seen = []
     listener = fake_worker(js, 0, None, seen, status='nondeterministic')
     try:
-        row = E.grade_code(E.S.SEED_RULE.read_text(), grade=lambda code, key: (
-            G.grade_janestreet_admitted(dict(source=code, admission_timeout_s=5, family_sha256=js.family_sha256())),
-            False))
+        row = E.grade_code(E.S.SEED_RULE.read_text(), 'p997', grade=lambda code, key, episode: (
+            G.grade_janestreet_admitted(dict(source=code, window=episode, admission_timeout_s=5,
+                                             family_sha256=js.family_sha256())), False))
     finally:
         listener.close()
     assert (row['reward'], row['correctness'], row['raw_score']) == (0.0, 0.0, 0.0)
@@ -213,3 +222,52 @@ def test_phase1js_starts_four_seed1_runs_and_holds_seeds_2_3():
     runs = R.run_list('phase1js')
     assert sorted(r['run'] for r in runs) == [f'phase1js-janestreet-{m}-s1' for m in ('gemma', 'inkling', 'muse', 'qwen')]
     assert R.PHASES['phase1js']['held_seeds'] == (2, 3)
+
+
+def test_v2_screen_on_one_episode_then_promote_to_all():
+    """Screening grades one episode (in the cache key and the observation header); promotion grades all four, value =
+    mean u; a candidate failure on any episode fails the program; an infrastructure loss is never averaged away."""
+    pytest.importorskip('ttt_discover')
+    from types import SimpleNamespace
+    from tpu.science.janestreet import env as E
+    seed = E.S.SEED_RULE.read_text()
+    u_of = dict(p997=1.2, p1097=0.9, p1197=1.1, p1297=1.0)
+    calls = []
+
+    def grade(code, key, episode, bad=None):
+        calls.append((episode, key))
+        if episode == bad:
+            return dict(status='timeout', window=episode, feedback='=== Evaluator feedback ===\nstatus: timeout\n=== end feedback ===',
+                        summary=dict(failure=dict(message='too slow'))), False
+        return dict(status='ok', window=episode, weighted_r2=0.018 + 0.003 * u_of[episode], u=u_of[episode], reward=0.5,
+                    delta_r2=0.003 * (u_of[episode] - 1), paired_se=0.0003, daily_r2=[0.02, -0.01],
+                    calibration=dict(r2_base=0.021, r2_noadapt=0.018, sha256='c'),
+                    feedback=f'=== Evaluator feedback ===\nblock of {episode}\n=== end feedback ==='), False
+
+    row = E.grade_code(seed, 'p1097', grade)
+    assert row['episode'] == 'p1097' and row['raw_score'] == 0.9 and row['result_construction'] == [0.9]
+    assert row['stdout'].startswith('### episode p1097 r2=') and row['metrics']['janestreet/episode'] == 'p1097'
+    assert E.cache_key(seed, 'p997') != E.cache_key(seed, 'p1097')
+    promoted = E.grade_episodes(seed, grade=grade)
+    assert promoted['ok'] and promoted['construction'] == [1.2, 0.9, 1.1, 1.0] and abs(promoted['value'] - 1.05) < 1e-12
+    blocks = E.split_blocks(promoted['observation'])
+    assert list(blocks) == list(E.PRACTICE) and blocks['p1197']['u'] == 1.1 and 'block of p1197' in blocks['p1197']['feedback']
+    assert '###' not in blocks['p1197']['feedback']
+    # a child is compared with its promoted parent on the SAME episode, in u
+    parent = SimpleNamespace(observation=promoted['observation'], code=seed, js_episode='p1197')
+    assert E.episode_of(parent) == 'p1197'
+    child = E.grade_code(seed + '\n# child', 'p1197', lambda c, k, e: (dict(grade(c, k, e)[0], u=1.3), False))
+    cmp = E.compare_with_parent(child, parent)
+    assert abs(cmp['delta_u'] - 0.2) < 1e-12 and cmp['parent_u'] == 1.1 and abs(cmp['se_u'] - 0.1) < 1e-9
+    # a screened-only program has one block, so its children could only be screened there (it is not a parent anyway)
+    assert E.episode_of(SimpleNamespace(observation=row['stdout'], code=seed)) == 'p1097'
+    failed = E.grade_episodes(seed, grade=lambda c, k, e: grade(c, k, e, bad='p1197'))
+    assert not failed['ok'] and failed['failed'] == ['p1197'] and failed['value'] == 0.0 and failed['mean_u'] is None
+    assert failed['status'] == 'timeout' and failed['construction'] is None
+
+    def lost(code, key, episode):
+        if episode == 'p1297':
+            raise RuntimeError('farm lost the grade')
+        return grade(code, key, episode)
+    with pytest.raises(RuntimeError, match='farm lost'):
+        E.grade_episodes(seed, grade=lost)

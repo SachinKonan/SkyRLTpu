@@ -56,7 +56,7 @@ def main():
     p.add_argument('--source', type=Path)
     p.add_argument('--no-adapt', action='store_true')
     p.add_argument('--secret', type=int, default=0)
-    p.add_argument('--pass-cap', type=float, default=4.0)
+    p.add_argument('--pass-cap', type=float, default=2.0)
     p.add_argument('--wall-limit-s', type=float, default=None)
     p.add_argument('--calibration', type=Path)
     p.add_argument('--label', default='')
@@ -75,8 +75,8 @@ def main():
     compile_s = sum(w.precompile(store.arrays(args.first)) for w in workers.values())
 
     source = args.source.read_text() if args.source else None
-    if source is not None and len(source) > 8000:
-        raise SystemExit(f'source is {len(source)} characters; cap is 8,000')
+    if source is not None and len(source) > 4000:
+        raise SystemExit(f'source is {len(source)} characters; cap is 4,000')
     record = run_window(store, workers, source=source, secret=args.secret,
                         pass_cap=args.pass_cap, wall_limit_s=args.wall_limit_s)
     record.update({

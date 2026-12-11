@@ -29,7 +29,7 @@ from jsonline.run import run_window, reward_from
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from grade import build_workers
 
-SOURCE_CHARACTER_CAP = 8000
+SOURCE_CHARACTER_CAP = 4000
 
 
 def metrics_line(request, response, state):
@@ -130,6 +130,8 @@ def serve_one(request, state):
                                 state['calibration']['r2_noadapt'],
                                 state['calibration']['r2_base'])
         record['reward'] = reward; record['u'] = u
+        record['delta_r2_vs_base'] = record['weighted_r2'] - state['calibration']['r2_base']
+        record['paired_se'] = fb.paired_se_vs_baseline(record, state['calibration'])
     return {'status': record['status'], 'reward': reward,
             'weighted_r2': record.get('weighted_r2'),
             'feedback': fb.render(record, state['calibration'],
@@ -151,7 +153,7 @@ def main():
                    help='keep days in host RAM and stage one at a time, so the '
                         'window length does not compete with the backward pass for HBM')
     p.add_argument('--secret', type=int, default=0)
-    p.add_argument('--pass-cap', type=float, default=4.0)
+    p.add_argument('--pass-cap', type=float, default=2.0)
     p.add_argument('--wall-limit-s', type=float, default=None)
     p.add_argument('--source-cap', type=int, default=SOURCE_CHARACTER_CAP)
     p.add_argument('--calibration', type=Path)

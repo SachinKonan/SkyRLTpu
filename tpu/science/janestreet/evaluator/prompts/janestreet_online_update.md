@@ -5,8 +5,9 @@ of each trading day. Two architectures, three random seeds each. The networks ar
 already trained and **frozen** — you do not train them.
 
 Every morning, yesterday's true values arrive. Your rule decides what each network
-learns from them. Then the networks forecast today. This repeats for
-{N_DAYS} consecutive days, and the forecasts are scored against what really happened.
+learns from them. Then the networks forecast today. This repeats day after day over a
+stretch of consecutive days (its length is not given, and it changes between
+evaluations), and the forecasts are scored against what really happened.
 
 The current rule is crude: a fresh AdamW optimizer every morning, one gradient step
 on the main signal only, the same step for every network. Beat it.
@@ -91,7 +92,7 @@ no dropout. Architecture B is one wider recurrent layer with dense heads and dro
 
 - Imports: only `numpy` and `math`.
 - No files, network, threads, subprocesses, or global state between calls.
-- **At most 4.0 passes per network per morning.** Replayed days and extra steps count.
+- **At most {PASS_CAP} passes per network per morning.** Replayed days and extra steps count.
 - The whole window must finish within {WALL_LIMIT_S} s, your Python time included.
 - `memory` may be at most 3x the size of `params`, and must keep the structure and
   shapes it had after `init_memory`.
@@ -119,5 +120,8 @@ updating and `R²_base` is the current rule. The reward is
 `max(1e-6, sigmoid(4*(u - 1)))`, so the current rule scores 0.5, never updating scores
 about 0.02, and a failure scores 0.
 
-Gains smaller than the day-sampling error shown in your feedback are ties, not
-progress. Final results come from other days you never see.
+Your feedback gives the difference from the current rule and the standard error of that
+difference. A gain smaller than one standard error is a tie, not progress. Rules are
+evaluated on several different stretches of days with different sets of networks, so a
+rule tuned to one stretch, to a fixed number of days, or to one network does not carry
+over. Final results come from other days and other networks you never see.

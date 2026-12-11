@@ -42,7 +42,7 @@ def calibration_of(name):
     path = S.staged(name) / 'calibration.json'
     data = json.loads(path.read_text())
     return dict(r2_base=data['r2_base'], r2_noadapt=data['r2_noadapt'],
-                paired_se_vs_base=data.get('paired_se_vs_base'), first=data['first'], last=data['last'],
+                first=data['first'], last=data['last'], pass_cap=data.get('pass_cap'),
                 device_kind=data.get('device_kind'), jax_version=data.get('jax_version'),
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
@@ -76,8 +76,8 @@ def acquire(name, deadline):
 
 
 def grade_janestreet_admitted(spec, families=None, root=None):
-    """spec: source, window ('search' | 'reward'), request_id, admission_timeout_s, family_sha256."""
-    name = spec.get('window') or 'search'
+    """spec: source, window (an episode name of settings.PRACTICE), request_id, admission_timeout_s, family_sha256."""
+    name = spec.get('window') or ''
     S.window(name)
     wanted = spec.get('family_sha256')
     if wanted and wanted != S.family_sha256():
@@ -103,6 +103,8 @@ def grade_janestreet_admitted(spec, families=None, root=None):
         record = response.get('record') or {}
         result = dict(status=status, reward=float(response.get('reward') or 0.0) if status == 'ok' else 0.0,
                       weighted_r2=response.get('weighted_r2'), u=record.get('u'), window=name,
+                      # Rule minus baseline on this episode, and the day-sampling s.e. of that difference (per rule).
+                      delta_r2=record.get('delta_r2_vs_base'), paired_se=record.get('paired_se'),
                       feedback=response.get('feedback') or '',
                       summary={k: record[k] for k in SUMMARY_KEYS if k in record},
                       daily_r2=[d.get('weighted_r2') for d in record.get('daily') or []],
