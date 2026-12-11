@@ -113,6 +113,25 @@ class BoundedAsyncHTTP:
         await self.client.aclose()
 
 
+# A failed grade whose message says the grading host's disk was full is the host's failure, never the
+# candidate's (2026-12-11: per-case routing grades on full qfarm disks were scored as zero). Client-side, so it
+# applies against every farm build; the farm that answered sits out DISK_FULL_BACKOFF_S.
+DISK_FULL_MARKERS = ('No space left on device', '[Errno 28]', 'ENOSPC')
+DISK_FULL_BACKOFF_S = 600
+
+
+def disk_full_result(result):
+    """Whether ``result`` is a failed grade that failed because the grading host's disk was full."""
+    if not isinstance(result, dict) or result.get('correctness') == 1:
+        return False
+    text = str(result.get('msg', '')) + str(result.get('stdout', ''))
+    return any(marker in text for marker in DISK_FULL_MARKERS)
+
+
+class GradingDiskFullError(RuntimeError):
+    """A farm answered with a disk-full failure: retry the grade elsewhere and bench that farm."""
+
+
 class GradingInfrastructureError(RuntimeError):
     """No pool could run the candidate; the training step must not use a fake zero."""
     abort_training_step = True
@@ -1029,6 +1048,8 @@ class GradingTransport:
                                         resume=(resume or {}).get('wire_id'))
                 from .placement_runtime import reject_infrastructure_result
                 reject_infrastructure_result(result)
+                if disk_full_result(result):
+                    raise GradingDiskFullError(f'farm {pool.name} disk full: ' + str(result.get('msg', ''))[-300:])
             except asyncio.CancelledError:
                 await pool.cancel(request.request_id)
                 raise
@@ -1061,11 +1082,13 @@ class GradingTransport:
                     return self._give_up(request, attempts, exc)
                 continue
             except Exception as exc:
-                if not isinstance(exc, GradingInfrastructureError) and not is_infrastructure(exc):
+                disk_full = isinstance(exc, GradingDiskFullError)
+                if not disk_full and not isinstance(exc, GradingInfrastructureError) and not is_infrastructure(exc):
                     raise
                 attempts += 1
                 resume = None
-                pool.unhealthy_until = time.monotonic() + (30 if pool.kind == 'farm' else 5)
+                pool.unhealthy_until = time.monotonic() + (DISK_FULL_BACKOFF_S if disk_full else
+                                                           30 if pool.kind == 'farm' else 5)
                 self._wake_when_healthy(pool)
                 self.report('grading_retry', **{**context, 'attempt': attempts}, from_pool=pool.name,
                             reason=f'{type(exc).__name__}: {exc}'[:300])

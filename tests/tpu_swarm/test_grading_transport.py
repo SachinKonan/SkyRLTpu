@@ -628,3 +628,31 @@ def test_busy_local_sends_new_grades_to_farms_with_room():
         finally:
             await t.close()
     asyncio.run(run())
+
+
+def test_disk_full_case_result_retries_on_another_farm_and_benches_the_farm():
+    # 2026-12-11: routing cases that hit ENOSPC on a full qfarm disk came back as correctness 0 and were scored.
+    async def run():
+        farm = GradingFarm()
+        full = {'reward': 0.0, 'correctness': 0.0, 'raw_score': 0.0, 'metrics': {},
+                'msg': "Error: [('/a/router-target/x.d', '/b/x.d', \"[Errno 28] No space left on device: '/a/x.d'\")]"}
+        good = {'reward': 0.0, 'correctness': 1.0, 'raw_score': 0.0, 'metrics': {}, 'msg': 'ok'}
+        farm.outcomes['a'] = done(full)
+        farm.outcomes['b'] = done(good)
+        t = transport(farm, ['a', 'b'], max_infra_retries=2)
+        try:
+            result = await t.grade(request())
+            assert result['correctness'] == 1.0
+            retries = [f for e, f in t.reports if e == 'grading_retry']
+            assert retries and 'disk full' in retries[0]['reason'] and retries[0]['from_pool'].endswith('a')
+            bench = {p.name: p.unhealthy_until - time.monotonic() for p in t.pools()}
+            assert max(bench.values()) > gt.DISK_FULL_BACKOFF_S - 60
+        finally:
+            await t.close()
+    asyncio.run(run())
+
+
+def test_disk_full_markers_only_on_failed_results():
+    assert gt.disk_full_result({'correctness': 0.0, 'msg': 'RuntimeError: isolated process exited 101: No space left on device'})
+    assert not gt.disk_full_result({'correctness': 0.0, 'msg': 'RuntimeError: isolated process exited 101: error[E0425]'})
+    assert not gt.disk_full_result({'correctness': 1, 'msg': 'No space left on device'})
