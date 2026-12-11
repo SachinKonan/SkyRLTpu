@@ -369,12 +369,23 @@ def seed_state_fields(grade=grade_farm):
 class JaneStreetEnv(Environment):
     reward_function = JaneStreetReward
     state_type = State
+    # The loop (ttt_discover.rl.episode_rotation) rotates parent groups over these episodes (state.js_episode) and
+    # promotes the best children with ``promote``; only promoted states may be parents (PUCTSampler).
+    episode_rotation = PRACTICE
+
+    @staticmethod
+    def promote(code, screened):
+        """grade_episodes on every practice episode; value = mean u off the ``screened`` episode (raises on an
+        infrastructure loss; the loop retries the whole call)."""
+        return grade_episodes(code, PRACTICE, screened=screened)
 
     @classmethod
     def create_initial_state(cls, problem_type='', *, seed=None):
         fields = seed_state_fields()
         return State(timestep=-1, code=fields['code'], value=fields['value'], construction=fields['construction'],
-                     observation=fields['observation'])
+                     # The seed was never screened: its selection value u_sel is its mean over all four.
+                     observation=fields['observation'], promoted=True, u_mean=fields['value'], u_sel=fields['value'],
+                     u_by_episode=dict(zip(PRACTICE, fields['construction'])))
 
     def is_maximize(self):
         return True

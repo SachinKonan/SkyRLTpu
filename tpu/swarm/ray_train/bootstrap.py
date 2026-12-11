@@ -17,6 +17,20 @@ import time
 from .config import Config
 
 
+def janestreet_token(episode):
+    """Ray resource of one Jane Street chip serving ``episode`` (a grade for that episode books one)."""
+    return f"grading_janestreet_{episode}"
+
+
+def janestreet_episode_tokens():
+    """{grading_janestreet_<episode>: chips of a host serving it}: one per chip, from settings.CHIP_WINDOWS."""
+    from tpu.science.janestreet.settings import CHIP_WINDOWS
+    tokens = {}
+    for episode in CHIP_WINDOWS:
+        tokens[janestreet_token(episode)] = tokens.get(janestreet_token(episode), 0) + 1
+    return tokens
+
+
 def workload_resources(config, rank):
     if rank in config.idle_ranks:
         # An omitted TPU key enables Ray's automatic hardware detection.
@@ -28,6 +42,9 @@ def workload_resources(config, rank):
         tokens = {f"grading_{name}": spec["slots_per_host"] for name, spec in families.items()}
         if "placement" in families:
             tokens["placement_cpu_host"] = families["placement"]["slots_per_host"]
+        if "janestreet" in families:
+            # Jane Street v2: every chip serves one practice episode, so grades book an episode token.
+            tokens.update(janestreet_episode_tokens())
         return {"TPU": config.chips_per_host, **tokens}
     if config.science_task == "placement":
         if config.science_placement_backend == 'cpu':

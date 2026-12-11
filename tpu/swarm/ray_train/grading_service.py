@@ -32,6 +32,7 @@ import re
 import socket
 import time
 
+from .bootstrap import janestreet_token
 from .request_protocol import Config as ProtocolConfig
 from tpu.science.core_pool import RAY_CPUS_PER_CORE  # physical-core grades book both threads
 
@@ -305,9 +306,11 @@ class GradingService:
         source = spec.get('source')
         if not isinstance(source, str) or not source or len(source.encode()) > MAX_PROGRAM_BYTES:
             raise ValueError('source must be a nonempty string of at most 1 MiB')
-        window = spec.get('window', 'search')
-        if window not in set(js.CHIP_WINDOWS):
-            raise ValueError(f'window must be one this farm serves: {sorted(set(js.CHIP_WINDOWS))}')
+        # v2: the episode is required (no default) and must be a practice episode one of this farm's chips serves.
+        window = spec.get('window')
+        served = [name for name in js.PRACTICE if name in set(js.CHIP_WINDOWS)]
+        if window not in served:
+            raise ValueError(f'window must be a practice episode this farm serves: {served}')
         admission = spec.get('admission_timeout_s', 1800)
         if type(admission) is not int or admission < 1:
             raise ValueError('admission_timeout_s must be a positive integer')
@@ -341,10 +344,11 @@ class GradingService:
                                         resources={'grading_kakeya': 1}, scheduling_strategy='SPREAD'
                                         ).remote(spec, self.families, root)
         if task == 'janestreet':
-            # One token per TPU chip; the task itself only talks to the chip's persistent worker socket.
+            # One token per TPU chip and episode (grading_janestreet_<episode>): a grade only lands on a host whose
+            # chip for that episode is free. The task itself only talks to the chip's persistent worker socket.
             from tpu.science.janestreet.grade import grade_janestreet
-            return grade_janestreet.options(resources={'grading_janestreet': 1}, scheduling_strategy='SPREAD'
-                                            ).remote(spec, self.families, root)
+            return grade_janestreet.options(resources={janestreet_token(spec['window']): 1},
+                                            scheduling_strategy='SPREAD').remote(spec, self.families, root)
         if task == 'routing':
             from tpu.science.ray_cpu import grade
             family = self.families['routing']
@@ -726,7 +730,8 @@ class GradingService:
                         # worker, its window's resident days, models and calibration must reproduce r2_base there.
                         from tpu.science.janestreet import settings as js
                         from tpu.science.janestreet.grade import grade_janestreet, reference_program, check_reference
-                        refs = [grade_janestreet.options(resources={'grading_janestreet': 1}, scheduling_strategy=strategy)
+                        refs = [grade_janestreet.options(resources={janestreet_token(window): 1},
+                                                         scheduling_strategy=strategy)
                                 .remote(dict(source=reference_program(), window=window, admission_timeout_s=5400,
                                              label='readiness', request_id=f'readiness-{ip}-{i}',
                                              family_sha256=self.janestreet_sha256()), self.families, self.worker_root)
