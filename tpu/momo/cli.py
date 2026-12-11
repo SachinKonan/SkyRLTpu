@@ -877,6 +877,56 @@ def process_environment(spec: dict, envs: dict[str, dict] | None = None) -> tupl
     return env, info, warnings
 
 
+PREFLIGHT_FAMILY = {'kakeya': 'kakeya', 'erdos': 'math'}
+
+
+def grading_preflight(problem: str, environ=os.environ, get=None) -> dict:
+    """Before any work: the grader hash this process will send must match the LIVE hash the registry's farms
+    advertise on /skyrl/v1/grading/capacity (never what we believe was deployed). 2026-12-11: every kkfarm refused
+    the Kakeya runners (client 7c111ef5 vs farms 0e0f9900) and Gemma/Muse graded nothing for 2.4 h.
+    Raises SpecError unless at least MOMO_GRADING_PREFLIGHT_MIN (1) ready farms serving the problem's family match;
+    a client whose hash cannot be computed also fails here. Returns the counts it found."""
+    if environ.get('SKYRL_OPEN_GRADING') != '1' or not environ.get('SKYRL_GRADING_REGISTRY') \
+            or environ.get('MOMO_GRADING_PREFLIGHT', '1') == '0':
+        return {}
+    from tpu.science.grading_transport import local_grader_sha256
+    client = local_grader_sha256()
+    family = PREFLIGHT_FAMILY.get(problem)
+    farms = json.loads(Path(environ['SKYRL_GRADING_REGISTRY']).read_text()).get('farms', [])
+    if get is None:
+        import httpx
+
+        def get(url):
+            r = httpx.get(url, timeout=10, headers={'x-grading-run': 'momo-preflight', 'x-grading-token': 'preflight'})
+            r.raise_for_status()
+            return r.json()
+    seen = {}
+    for farm in farms:
+        url = (farm.get('internal_url') or farm.get('url') or '').rstrip('/')
+        if not url:
+            continue
+        try:
+            capacity = get(url + '/skyrl/v1/grading/capacity')
+        except Exception as exc:
+            seen[farm.get('name', url)] = f'unreachable ({type(exc).__name__})'
+            continue
+        if family and family not in (capacity.get('families') or {}):
+            continue
+        farm_hash = str(capacity.get('grader_sha256'))
+        seen[farm.get('name', url)] = 'match' if farm_hash == client and capacity.get('ready', True) else \
+            ('not ready' if farm_hash == client else f'grader {farm_hash[:16]}')
+    matched = sum(1 for v in seen.values() if v == 'match')
+    need = int(environ.get('MOMO_GRADING_PREFLIGHT_MIN', '1'))
+    summary = {}
+    for v in seen.values():
+        summary[v] = summary.get(v, 0) + 1
+    if matched < need:
+        raise SpecError(f'grading preflight: {matched} of {len(seen)} {family or "any"} farms in '
+                        f'{environ["SKYRL_GRADING_REGISTRY"]} accept client grader {client[:16]} (need {need}): '
+                        f'{summary}. Fix SKYRL_GRADER_HASH_FILES in the client env (the farms\' shipped modules).')
+    return dict(client_grader=client[:16], family=family, matched=matched, farms=len(seen), summary=summary)
+
+
 def apply_process_environment(env: dict, environ=os.environ) -> list[str]:
     """Set `env` in this process; returns the keys whose ambient value it replaced."""
     replaced = sorted(k for k, v in env.items() if k in environ and environ[k] != v)
@@ -1091,6 +1141,9 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
             atomic_write_json(str(out / 'process-env.json'), dict(info, replaced_ambient=replaced, warnings=warnings))
             logger.info('process environment from %s (grading via %s): %d keys', info['routing_from'],
                         info['grading_url'], len(info['applied_keys']))
+        preflight = grading_preflight(spec['problem'])
+        if preflight:
+            logger.info('grading preflight: %s', preflight)
         expanders, families = {}, {}
         for m, mc in spec['models'].items():
             if mc['kind'] in FARM_KINDS:

@@ -139,6 +139,7 @@ def test_real_build_applies_the_environment_and_checks_ingresses(block, monkeypa
     prepared = []   # build() builds each model's env class up front (science: ray.init before the signal handlers)
     monkeypatch.setattr(FarmExpander, 'prepare', lambda self: prepared.append(self.spec.model_name))
     clean_environ['HF_HOME'] = '/ambient'
+    clean_environ['MOMO_GRADING_PREFLIGHT'] = '0'   # (fake /R registry; the preflight has its own tests)
     clean_environ.pop('TTD_ANSWER_ONLY_CODE', None)
     clean_environ.pop('SKYRL_BORROWING_URL', None)
     runner, cfg = cli.build(cli.load_spec(write(s)))

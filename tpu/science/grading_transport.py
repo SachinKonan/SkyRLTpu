@@ -35,6 +35,7 @@ import contextlib
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import random
@@ -72,6 +73,7 @@ CONTROL_CONNECTIONS = 16
 FARM_HTTP_CONCURRENCY = int(os.environ.get('SKYRL_GRADING_FARM_HTTP_CONCURRENCY') or 64)
 # Open farms are shared by every run on this host through the same tunnel, so each run polls
 # an open farm through a smaller window than its leased ones.
+STARVED_ALARM_S = int(os.environ.get('SKYRL_GRADING_STARVED_ALARM_S') or 600)
 OPEN_FARM_HTTP_CONCURRENCY = int(os.environ.get('SKYRL_OPEN_GRADING_HTTP_CONCURRENCY') or 32)
 
 
@@ -113,7 +115,13 @@ def time_cap(request):
     return float(DEFAULT_TIME_CAPS.get(request.task, 600))
 
 
+class GraderHashError(RuntimeError):
+    """The client cannot compute its grader hash: never send unverified grades (2026-12-11)."""
+
+
 def local_grader_sha256():
+    """The grader hash this client sends with every grade. Raises GraderHashError instead of returning None: a
+    request without a hash is accepted unverified by any farm, whatever grading code it runs."""
     try:
         from tpu.swarm.ray_train.grading_service import grader_sha256
         root = Path(__file__).resolve().parent
@@ -127,8 +135,8 @@ def local_grader_sha256():
                     shutil.copy2(root / name.strip(), Path(tmp) / name.strip())
                 return grader_sha256(Path(tmp))
         return grader_sha256(root)
-    except Exception:
-        return None
+    except Exception as exc:
+        raise GraderHashError(f'cannot compute the local grader hash: {type(exc).__name__}: {exc}') from exc
 
 
 @dataclass
@@ -517,6 +525,13 @@ class OpenFarmPool(FarmPool):
         self.supported = bool(advertised.get('open'))
         if self.supported and self.grader_sha256 and advertised.get('grader_sha256') not in (None, self.grader_sha256):
             self.supported = False
+            if not getattr(self, 'mismatch_reported', False):
+                # Loud, once per farm (2026-12-11: every kkfarm was dropped here silently for 2.4 h).
+                self.mismatch_reported = True
+                report = getattr(self, 'report', None)
+                if report:
+                    report('grading_contract_mismatch', farm=self.name, client_grader=self.grader_sha256[:16],
+                           farm_grader=str(advertised.get('grader_sha256'))[:16])
         if not self.supported:
             self.ready = False
         return self.supported
@@ -603,6 +618,7 @@ class OpenFarmDirectory:
                                                 control_http=self.control_http, data_gate=self.data_gate)
                 self.pools[name].directory_healthy = (
                     lambda name=name: bool(self.listable(self.entries.get(name) or {})))
+                self.pools[name].report = self.report
         live = [p for p in self.pools.values() if not p.retired]
         await asyncio.gather(*(p.probe_capacity() for p in live), return_exceptions=True)
         usable = sorted((p for p in live if getattr(p, 'supported', False) and p.ready),
@@ -899,6 +915,17 @@ class GradingTransport:
             if waited == 0 or int(waited) % 60 == 0:
                 self.report('grading_no_pool', request_id=request.request_id, task=request.task,
                             waited_seconds=round(waited, 1))
+            if int(waited) == STARVED_ALARM_S:
+                # Watchdog (2026-12-11): a grade with no usable pool for 10 min is an outage, not a queue. Logged
+                # loudly with what the open directory saw, so a monitor can alarm on one event name.
+                listed = sorted(self.open_directory.pools) if self.open_directory else []
+                supported = [n for n, p in (self.open_directory.pools.items() if self.open_directory else [])
+                             if getattr(p, 'supported', False)]
+                self.report('grading_starved', request_id=request.request_id, task=request.task,
+                            waited_seconds=round(waited, 1), open_listed=len(listed), open_supported=len(supported))
+                logging.getLogger(__name__).error('grading starved: %s request %s has had no usable pool for %d s '
+                                                  '(%d open farms listed, %d accept this client grader)',
+                                                  request.task, request.request_id, waited, len(listed), len(supported))
             await asyncio.sleep(1)
             waited += 1
             if self.directory and self.farm_url and time.monotonic() - self.directory.last_refresh > 5:

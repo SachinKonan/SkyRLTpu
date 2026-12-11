@@ -332,6 +332,7 @@ def test_real_build_makes_one_model_ingress_expander(block, tmp_path, monkeypatc
     spec, write = block
     s = model_ingress_spec(spec, tmp_path, models=('gemma',))
     saved = dict(os.environ)
+    monkeypatch.setenv('MOMO_GRADING_PREFLIGHT', '0')   # (fake /R registry; the preflight has its own tests)
     try:
         for m, env in _envs().items():
             Path(s['models'][m]['client_env']).write_text(json.dumps(env))
