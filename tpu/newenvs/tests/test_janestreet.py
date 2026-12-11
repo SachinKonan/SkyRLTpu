@@ -120,7 +120,7 @@ def test_client_static_check_and_seed():
     assert 'cap is 4,000' in E.static_check(seed + '#' * 4000)[0]
     assert 'adapt' in E.static_check('def init_memory(p, t):\n    return {}\n')[0]
     prompt = E.render_prompt(seed, '=== Evaluator feedback ===', 0.021, dict(r2_base=0.021, r2_noadapt=0.018))
-    assert 'within 600 s' in prompt and '4,000 characters' in prompt and 'At most 2 passes' in prompt
+    assert 'within 600 s' in prompt and '4,000 characters' in prompt and 'At most 3 passes' in prompt
     assert not any('{' + k + '}' in prompt for k in ('N_DAYS', 'WALL_LIMIT_S', 'SOURCE_CAP', 'PASS_CAP', 'PARENT_CODE'))
     import re                                   # v2: the model is never told how many days an episode has
     assert not re.search(r'\b(100|201)\b', prompt.replace(seed.strip(), '')) and 'p997' not in prompt
@@ -150,7 +150,7 @@ def test_supervisor_worker_env_is_one_chip():
     command = supervise.worker_command('py', 0, 'p997')
     assert command[command.index('--checkpoint') + 1] == supervise.S.WINDOWS['p997']['checkpoint']
     assert command[command.index('--first') + 1] == str(supervise.S.WINDOWS['p997']['first'])
-    assert command[command.index('--pass-cap') + 1] == '2.0' and command[command.index('--source-cap') + 1] == '4000'
+    assert command[command.index('--pass-cap') + 1] == '3.0' and command[command.index('--source-cap') + 1] == '4000'
     assert supervise.S.CHIP_WINDOWS == ('p997', 'p1097', 'p1197', 'p1297')
     assert [(w['first'], w['last']) for w in supervise.S.WINDOWS.values()] == [(998, 1097), (1098, 1197), (1198, 1297), (1298, 1397)]
 
