@@ -33,6 +33,7 @@ from ttt_discover import Environment, State
 from ttt_discover.environments.base_reward_evaluator import BaseRewardEvaluator
 
 from . import settings as S
+from .evaluator.jsonline.feedback import PAIRED_BLOCK, block_bootstrap_se      # numpy only
 
 TTD_ENV = S.TTD_ENV
 FAMILY = S.FAMILY
@@ -154,16 +155,14 @@ def split_blocks(observation):
 
 
 def episode_of(state):
-    """The episode a parent's children are screened on. The loop sets ``state.js_episode`` (balanced rotation across
-    parent groups); without it: the parent's only graded episode, else a fixed draw from the parent's code."""
+    """The episode a parent's children are screened on: ``state.js_episode``, set by the loop on the parent state of
+    each group (balanced rotation, 2 groups per episode per step). Missing or unknown is a hard error: a silent
+    fallback would unbalance the rotation and compare children with the wrong parent value."""
     episode = getattr(state, 'js_episode', None)
-    if episode in S.WINDOWS:
-        return episode
-    have = split_blocks(getattr(state, 'observation', None))
-    if len(have) == 1:
-        return next(iter(have))
-    code = getattr(state, 'code', None) or S.SEED_RULE.read_text()
-    return PRACTICE[int(hashlib.sha256(code.encode()).hexdigest(), 16) % len(PRACTICE)]
+    if episode not in S.WINDOWS:
+        raise RuntimeError(f'janestreet: the parent state has no valid js_episode ({episode!r}); the loop must set '
+                           f'one of {list(PRACTICE)} per parent group')
+    return episode
 
 
 # ---- feedback -----------------------------------------------------------------------------------
@@ -233,7 +232,8 @@ def result_row(result, block, cache_key, hit=False, episode=None):
                 msg=msg, result_construction=[u] if ok else None,
                 stdout=header(episode, result.get('weighted_r2') if ok else None, u) + '\n' + block, metrics=metrics,
                 calibration=calibration, episode=episode, u=u, weighted_r2=result.get('weighted_r2') if ok else None,
-                delta_r2=result.get('delta_r2'), paired_se=result.get('paired_se'), status=status)
+                delta_r2=result.get('delta_r2'), paired_se=result.get('paired_se'), status=status,
+                daily=(result.get('daily_sse'), result.get('daily_energy')) if ok else None)
 
 
 # ---- grading ------------------------------------------------------------------------------------
@@ -270,39 +270,56 @@ def grade_code(code, episode, grade=grade_farm):
     return result_row(result, feedback_block(result), key, hit, episode=episode)
 
 
-def grade_episodes(code, episodes=PRACTICE, grade=grade_farm):
-    """Promote one source: grade it on every episode of ``episodes`` (one already screened is a cache hit).
+def grade_episodes(code, episodes=PRACTICE, screened=None, grade=grade_farm):
+    """Promote one source: grade it on every episode of ``episodes`` (the one already screened is a cache hit).
 
     Returns dict(status, ok, per_episode={name: row}, u={name: u}, mean_u, value, construction, observation).
+    - ``value`` is the PARENT VALUE of the pre-registration: the mean u over the episodes the program was NOT
+      screened on (``screened``), so the selection that promoted it does not inflate it. ``mean_u`` (all episodes)
+      is for reporting only. Without ``screened`` both are the same.
     - A candidate failure on ANY episode fails the program: ok False, mean_u None, value 0 (never a parent).
     - An infrastructure loss raises out of here (the transport has already regraded): the caller retries the whole
       promotion. A mean over fewer episodes is never returned.
-    ``value`` (mean u), ``construction`` (u per episode, in ``episodes`` order) and ``observation`` (every block under
-    its header) are what a promoted program's State holds.
+    ``construction`` (u per episode, in ``episodes`` order) and ``observation`` (every block under its header) are
+    what a promoted program's State holds besides ``value``.
     """
     from concurrent.futures import ThreadPoolExecutor
     episodes = tuple(episodes)
+    if screened is not None and screened not in episodes:
+        raise ValueError(f'screened episode {screened!r} is not one of {episodes}')
     with ThreadPoolExecutor(max_workers=len(episodes)) as pool:
         rows = dict(zip(episodes, pool.map(lambda name: grade_code(code, name, grade), episodes)))
     failed = [name for name, row in rows.items() if not row['correctness']]
     us = {name: row['u'] for name, row in rows.items()}
     ok = not failed
     mean = float(np.mean([us[name] for name in episodes])) if ok else None
+    held = [name for name in episodes if name != screened]
     return dict(status='ok' if ok else rows[failed[0]]['status'], ok=ok, failed=failed, per_episode=rows, u=us,
-                mean_u=mean, value=mean if ok else 0.0, construction=[us[name] for name in episodes] if ok else None,
+                mean_u=mean, value=float(np.mean([us[name] for name in held])) if ok else 0.0, screened=screened,
+                construction=[us[name] for name in episodes] if ok else None,
                 observation='\n'.join(rows[name]['stdout'] for name in episodes))
 
 
-def compare_with_parent(row, state):
-    """Child against its parent ON THE SAME EPISODE, in u: dict(parent_u, delta_u, se_u), values None if unknown.
-    se_u is the row's paired s.e. (rule minus baseline, in R^2) divided by the episode's calibration gap."""
-    parent = split_blocks(getattr(state, 'observation', None)).get(row.get('episode')) or {}
+def compare_with_parent(row, parent_row):
+    """Child against its parent ON THE SAME EPISODE, in u: dict(parent_u, delta_u, se_u), None where unknown.
+
+    se_u is the day-sampling s.e. of (child R^2 - parent R^2) on that episode's days (paired day-block bootstrap
+    over both programs' per-day sse/energy), divided by the episode's calibration gap. It is the denominator of the
+    trained arm's advantage, A = clip(delta_u / se_u, -2, 2). Not the feedback's s.e., which is child vs BASELINE.
+    """
+    out = dict(parent_u=None, delta_u=None, se_u=None)
+    if not parent_row or not parent_row.get('correctness') or parent_row.get('episode') != row.get('episode'):
+        return out
+    out['parent_u'] = parent_row['u']
+    if not row.get('correctness'):
+        return out
+    out['delta_u'] = row['u'] - parent_row['u']
     calibration = row.get('calibration') or {}
     gap = (calibration.get('r2_base') or 0.0) - (calibration.get('r2_noadapt') or 0.0)
-    by_episode = getattr(state, 'u_by_episode', None) or {}      # the loop's State field, when it has one
-    parent_u, u = by_episode.get(row.get('episode'), parent.get('u')), row.get('u')
-    return dict(parent_u=parent_u, delta_u=u - parent_u if u is not None and parent_u is not None else None,
-                se_u=row['paired_se'] / gap if row.get('paired_se') and gap else None)
+    (c_sse, c_energy), (p_sse, p_energy) = row.get('daily') or (None, None), parent_row.get('daily') or (None, None)
+    if gap > 0 and c_sse and p_sse and len(c_sse) == len(p_sse):
+        out['se_u'] = block_bootstrap_se(c_sse, c_energy, p_sse, p_energy, draws=1000, block=PAIRED_BLOCK) / gap
+    return out
 
 
 class JaneStreetReward(BaseRewardEvaluator):
@@ -312,8 +329,16 @@ class JaneStreetReward(BaseRewardEvaluator):
             raise ValueError('Jane Street grades only on its TPU farms (TTD_EVAL_BACKEND=farm)')
 
     def get_reward(self, code, state):
-        row = grade_code(code, episode_of(state))
-        for key, value in compare_with_parent(row, state).items():
+        episode = episode_of(state)
+        row = grade_code(code, episode)
+        # The parent on the same episode: a promoted parent was graded there, so this is a transport cache hit (one
+        # regrade per group after a client restart). It supplies the parent's per-day terms for the paired s.e.
+        parent = grade_code(state.code or S.SEED_RULE.read_text(), episode)
+        if not parent['correctness']:
+            raise RuntimeError(f'janestreet: the parent does not grade ok on episode {episode}: {parent["msg"]}')
+        compared = compare_with_parent(row, parent)
+        row.update(compared)
+        for key, value in compared.items():
             if value is not None:
                 row['metrics']['janestreet/' + key] = float(value)
         return row
@@ -330,7 +355,7 @@ def seed_state_fields(grade=grade_farm):
     with _SEED_LOCK:
         if not _SEED:
             code = S.SEED_RULE.read_text()
-            graded = grade_episodes(code, PRACTICE, grade)
+            graded = grade_episodes(code, PRACTICE, grade=grade)
             if not graded['ok']:
                 bad = graded['per_episode'][graded['failed'][0]]
                 raise RuntimeError(f"the seed rule did not grade ok on the janestreet farm ({graded['failed']}): "

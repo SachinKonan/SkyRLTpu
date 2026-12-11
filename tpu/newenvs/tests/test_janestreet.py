@@ -241,6 +241,7 @@ def test_v2_screen_on_one_episode_then_promote_to_all():
                         summary=dict(failure=dict(message='too slow'))), False
         return dict(status='ok', window=episode, weighted_r2=0.018 + 0.003 * u_of[episode], u=u_of[episode], reward=0.5,
                     delta_r2=0.003 * (u_of[episode] - 1), paired_se=0.0003, daily_r2=[0.02, -0.01],
+                    daily_sse=[0.98 - 0.001 * u_of[episode]] * 20, daily_energy=[1.0] * 20,
                     calibration=dict(r2_base=0.021, r2_noadapt=0.018, sha256='c'),
                     feedback=f'=== Evaluator feedback ===\nblock of {episode}\n=== end feedback ==='), False
 
@@ -253,14 +254,20 @@ def test_v2_screen_on_one_episode_then_promote_to_all():
     blocks = E.split_blocks(promoted['observation'])
     assert list(blocks) == list(E.PRACTICE) and blocks['p1197']['u'] == 1.1 and 'block of p1197' in blocks['p1197']['feedback']
     assert '###' not in blocks['p1197']['feedback']
-    # a child is compared with its promoted parent on the SAME episode, in u
+    # parent value = mean u over the episodes it was NOT screened on (pre-registration); mean_u is all four
+    held = E.grade_episodes(seed, screened='p997', grade=grade)
+    assert abs(held['value'] - 1.0) < 1e-12 and abs(held['mean_u'] - 1.05) < 1e-12
+    # a child is compared with its parent on the SAME episode, in u, with the s.e. of child minus parent
     parent = SimpleNamespace(observation=promoted['observation'], code=seed, js_episode='p1197')
     assert E.episode_of(parent) == 'p1197'
-    child = E.grade_code(seed + '\n# child', 'p1197', lambda c, k, e: (dict(grade(c, k, e)[0], u=1.3), False))
-    cmp = E.compare_with_parent(child, parent)
-    assert abs(cmp['delta_u'] - 0.2) < 1e-12 and cmp['parent_u'] == 1.1 and abs(cmp['se_u'] - 0.1) < 1e-9
-    # a screened-only program has one block, so its children could only be screened there (it is not a parent anyway)
-    assert E.episode_of(SimpleNamespace(observation=row['stdout'], code=seed)) == 'p1097'
+    with pytest.raises(RuntimeError, match='js_episode'):                  # no silent fallback
+        E.episode_of(SimpleNamespace(observation=row['stdout'], code=seed))
+    rng = __import__('numpy').random.default_rng(0)
+    noisy = lambda c, k, e: (dict(grade(c, k, e)[0], u=1.3, daily_sse=list(0.97 + 0.01 * rng.random(20))), False)
+    child = E.grade_code(seed + '\n# child', 'p1197', noisy)
+    cmp = E.compare_with_parent(child, promoted['per_episode']['p1197'])
+    assert abs(cmp['delta_u'] - 0.2) < 1e-12 and cmp['parent_u'] == 1.1 and 0 < cmp['se_u'] < 5
+    assert E.compare_with_parent(child, promoted['per_episode']['p997'])['delta_u'] is None     # another episode
     failed = E.grade_episodes(seed, grade=lambda c, k, e: grade(c, k, e, bad='p1197'))
     assert not failed['ok'] and failed['failed'] == ['p1197'] and failed['value'] == 0.0 and failed['mean_u'] is None
     assert failed['status'] == 'timeout' and failed['construction'] is None
