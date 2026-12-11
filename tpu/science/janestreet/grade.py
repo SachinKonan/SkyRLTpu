@@ -106,6 +106,10 @@ def grade_janestreet_admitted(spec, families=None, root=None):
                       feedback=response.get('feedback') or '',
                       summary={k: record[k] for k in SUMMARY_KEYS if k in record},
                       daily_r2=[d.get('weighted_r2') for d in record.get('daily') or []],
+                      # Per-day terms of the window score: R^2 = 1 - sum(sse)/sum(energy), so paired s.e. and
+                      # sub-window pooling need these, not the per-day ratios. Journal only (not env.py metrics).
+                      daily_sse=[d.get('sse') for d in record.get('daily') or []],
+                      daily_energy=[d.get('energy') for d in record.get('daily') or []],
                       stdout_tail=(record.get('stdout_tail') or '')[-2000:] if isinstance(record.get('stdout_tail'), str) else '',
                       calibration=calibration_of(name))
         result['metrics'] = dict(host=socket.gethostname(), chip=chip, window=name, contract=S.CONTRACT,
