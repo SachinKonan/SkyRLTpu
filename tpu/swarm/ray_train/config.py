@@ -598,6 +598,15 @@ class Config:
                 "science_ahc": "ahc"}.get(self.client_env.get("TTD_ENV"))
 
     @property
+    def science_host_setup(self):
+        """The science task whose trainer-side setup runs (role split + reference grades on the slice's own hosts).
+        Routing parallel-v3 (one request per case) is farm-graded: a farm-only parallel-v3 run holds no routing box,
+        the routing farms run the readiness grade (bcdb1be0; here for routing only, the AHC rule is not merged)."""
+        if self.science_routing_evaluator == 'parallel-v3' and self.grading.farm_only:
+            return None
+        return self.science_task
+
+    @property
     def borrows_inference(self):
         return self.inference.external_pool_updates or bool(self.inference.external_pool_urls.get(self.model))
 
@@ -610,11 +619,13 @@ class Config:
     def grading_families(self):
         """Normalized {family: {slots_per_host, cpus, memory_gib}} with defaults."""
         parallel = self.science_routing_evaluator == 'parallel-v2'
+        per_case = self.science_routing_evaluator == 'parallel-v3'  # one 1-CPU / 4-GiB box per suite case
         modern = self.science_placement_runtime == 'cpu300-4g-v1'
         defaults = {
             'math': dict(slots_per_host=16, cpus=2, memory_gib=MATH_RESERVED_GIB, memory_max_gib=MATH_KILL_GIB),
             'routing': dict(slots_per_host=self.science_routing_slots_per_host,
-                            cpus=10 if parallel else 4, memory_gib=12 if parallel else 8),
+                            cpus=10 if parallel else 1 if per_case else 4,
+                            memory_gib=12 if parallel else 4 if per_case else 8),
             'placement': dict(slots_per_host=self.science_placement_slots_per_host,
                               cpus=4, memory_gib=4 if modern else 8),
             # One AHC candidate = one box of 64 one-core case slots + a coordinator core (ahc_resources), each a
@@ -1195,8 +1206,18 @@ class Config:
         if routing_suite not in ('full', 'q20') or (routing_suite != 'full' and self.science_task != 'routing'):
             raise ValueError('SCIENCE_ROUTING_SUITE must be full or q20 for science routing')
         slots = self.science_routing_slots_per_host
-        if self.science_routing_evaluator not in ('serial-v1', 'parallel-v2'):
+        if self.science_routing_evaluator not in ('serial-v1', 'parallel-v2', 'parallel-v3'):
             raise ValueError('unknown routing evaluator')
+        if self.science_routing_evaluator == 'parallel-v3':
+            from tpu.science.routing_resources import CASE_OUTER_SECONDS
+            # Per-case requests exist only in the grading transport; the trainer host holds no routing box.
+            if (self.science_task != 'routing' or routing_suite != 'full' or not self.grading.farm_only
+                    or 'routing' not in self.grading_families):
+                raise ValueError('parallel-v3 routing requires the full suite and a farm_only routing grading family')
+            if int(self.client_env.get('EVAL_TIMEOUT', '0')) < 2 * CASE_OUTER_SECONDS + 30:
+                raise ValueError('parallel-v3 routing needs queue allowance plus the per-case outer runtime')
+            if self.client_env.get('SCIENCE_ROUTING_EVALUATOR', 'parallel-v3') != 'parallel-v3':
+                raise ValueError('routing evaluator override conflicts with profile')
         if self.science_routing_evaluator == 'parallel-v2':
             if self.science_task != 'routing' or routing_suite != 'full' or not self.systemd_runtime:
                 raise ValueError('parallel routing requires full suite and systemd runtime')
@@ -1295,10 +1316,10 @@ class Config:
                 # AHC results carry correctness 0/1 and an invalid reward of exactly 0, as the adaptive estimator needs.
                 or self.science_task == 'ahc'
                 or (self.science_task == 'routing' and (routing_suite == 'q20'
-                    or routing_suite == 'full' and self.science_routing_evaluator == 'parallel-v2'))
+                    or routing_suite == 'full' and self.science_routing_evaluator in ('parallel-v2', 'parallel-v3')))
                 or (self.science_task == 'placement' and self.science_placement_backend == 'cpu'
                     and self.client_env.get('SCIENCE_PLACEMENT_HELPER') == 'fast_proxy_v1')):
-            raise ValueError("adaptive PWC is enabled only for Erdos, AC1/AC2, circle packing, RG-LRU, AHC, Q20 or parallel-v2 full-suite qubit, or helper-enabled CPU circuit")
+            raise ValueError("adaptive PWC is enabled only for Erdos, AC1/AC2, circle packing, RG-LRU, AHC, Q20 or parallel-v2/v3 full-suite qubit, or helper-enabled CPU circuit")
         if self.training_smoke and (self.inference_only or self.adapter_count != 1 or self.client_env.get('NUM_EPOCHS') != '1'):
             raise ValueError('training smoke requires one adapter and exactly one training step')
         if self.arena_grader_rank is not None:
