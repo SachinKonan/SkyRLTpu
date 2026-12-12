@@ -118,7 +118,28 @@ RETURN = '''
 First, up to five sentences on what you are changing and why it should help. Then one ```python
 block that defines `init_memory` and `adapt`, with any helpers and imports. The last such block
 in your reply is the one used.
+
+Two limits decide whether your reply is graded at all:
+- **At most {SOURCE_CAP} characters** in that block. Comments, blank lines and docstrings count.
+  The rule above is {PARENT_CHARS} characters, so you have room, but only if you stay terse:
+  rules over the cap are rejected unread and score 0.
+- **At most {PASS_CAP} passes per network per morning.** `loss_and_grad` costs 1 and `forward`
+  0.35, so count them before you add a replayed day or an extra step: the rule above already
+  uses {PARENT_PASSES}. Over the cap the whole run fails and scores 0.
 '''
+
+
+def passes_of(code):
+    """What the pass meter charges this rule per morning, counted statically: `loss_and_grad` 1,
+    `forward` 0.35 (jsonline/tools_impl.py). Calls inside an `if` are counted, as the meter counts
+    them on the mornings the branch is taken; it is a reminder, not a guarantee."""
+    tree = ast.parse(code)
+    cost = 0.0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = getattr(node.func, 'attr', None) or getattr(node.func, 'id', None)
+            cost += {'loss_and_grad': 1.0, 'forward': 0.35}.get(name, 0.0)
+    return round(cost, 2)
 
 
 def r2_text(value):
@@ -143,7 +164,15 @@ def render_prompt(code, feedback, parent_r2, calibration):
         parent = parent.replace('{' + key + '}', value)
     # Code and feedback last, so their own braces are never treated as placeholders.
     parent = parent.replace('{PARENT_FEEDBACK}', feedback.strip('\n')).replace('{PARENT_CODE}', code.strip('\n'))
-    return base_prompt() + parent + RETURN
+    # The two limits that reject a reply before it is graded, restated where the reply is asked
+    # for, with the size and pass count of the rule in front of the model (user, 2026-12-12: a
+    # third of Qwen's rules and a fifth of Gemma's were rejected unread on the source cap).
+    close = RETURN
+    for key, value in dict(SOURCE_CAP=f'{CODE_CHAR_CAP:,}', PASS_CAP=f'{S.PASS_CAP:g}',
+                           PARENT_CHARS=f'{len(code.strip()):,}',
+                           PARENT_PASSES=f'{passes_of(code):g}').items():
+        close = close.replace('{' + key + '}', value)
+    return base_prompt() + parent + close
 
 
 # ---- episodes -----------------------------------------------------------------------------------

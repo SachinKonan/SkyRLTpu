@@ -103,7 +103,8 @@ no dropout. Architecture B is one wider recurrent layer with dense heads and dro
   global `np.random`.
 - Learn only from what you are given. There are no dates or day numbers anywhere, and
   handles carry none.
-- At most {SOURCE_CAP} characters of source.
+- At most {SOURCE_CAP} characters of source. Comments, blank lines and docstrings all
+  count: the limit is on the characters you return, not on the code that runs.
 - An error, a non-finite value, a changed structure or an exceeded limit fails the
   whole run and scores 0.
 
