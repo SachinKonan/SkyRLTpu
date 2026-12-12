@@ -268,7 +268,13 @@ def test_v2_screen_on_one_episode_then_promote_to_all():
     cmp = E.compare_with_parent(child, promoted['per_episode']['p1197'])
     assert abs(cmp['delta_u'] - 0.2) < 1e-12 and cmp['parent_u'] == 1.1 and 0 < cmp['se_u'] < 5
     assert E.compare_with_parent(child, promoted['per_episode']['p997'])['delta_u'] is None     # another episode
+    # v3 replacement test: gain and its s.e. over the 3 episodes the child was not screened on
+    better = E.grade_episodes(seed + '\n# better', screened='p997', grade=lambda c, k, e: (dict(
+        grade(c, k, e)[0], u=u_of[e] + 0.1, daily_sse=list(0.9785 - 0.001 * u_of[e] + 0.002 * rng.random(20))), False))
+    g = E.heldout_gain(better, promoted, screened='p997')
+    assert g['episodes'] == ['p1097', 'p1197', 'p1297'] and abs(g['gain'] - 0.1) < 1e-9 and g['se'] > 0 and g['z'] > 0
     failed = E.grade_episodes(seed, grade=lambda c, k, e: grade(c, k, e, bad='p1197'))
+    assert E.heldout_gain(failed, promoted, screened='p997')['gain'] is None
     assert not failed['ok'] and failed['failed'] == ['p1197'] and failed['value'] == 0.0 and failed['mean_u'] is None
     assert failed['status'] == 'timeout' and failed['construction'] is None
 
@@ -278,3 +284,31 @@ def test_v2_screen_on_one_episode_then_promote_to_all():
         return grade(code, key, episode)
     with pytest.raises(RuntimeError, match='farm lost'):
         E.grade_episodes(seed, grade=lost)
+
+
+def test_initial_rule_override_keeps_the_seed_as_baseline(tmp_path, monkeypatch):
+    """v3 starts from another rule (JANESTREET_INITIAL_RULE); the seed rule stays the baseline and readiness rule."""
+    pytest.importorskip('ttt_discover')
+    from tpu.science.janestreet import env as E
+    seed = E.S.SEED_RULE.read_text()
+    assert E.initial_rule() == seed
+    other = tmp_path / 'champion.py'
+    other.write_text(seed + '\n# champion\n')
+    monkeypatch.setenv('JANESTREET_INITIAL_RULE', str(other))
+    assert E.initial_rule() == seed + '\n# champion\n' and E.S.SEED_RULE.read_text() == seed
+    graded = []
+
+    def grade(code, key, episode):
+        graded.append(code)
+        return dict(status='ok', window=episode, weighted_r2=0.022, u=1.08, reward=0.6, delta_r2=0.0002, paired_se=0.0001,
+                    daily_r2=[0.02], daily_sse=[0.97] * 4, daily_energy=[1.0] * 4,
+                    calibration=dict(r2_base=0.021, r2_noadapt=0.018, sha256='c'), feedback='=== Evaluator feedback ===\n=== end feedback ==='), False
+    monkeypatch.setattr(E, '_SEED', {})
+    fields = E.seed_state_fields(grade)
+    assert fields['code'].endswith('# champion\n') and all(c == fields['code'] for c in graded) and len(graded) == 4
+    assert abs(fields['value'] - 1.08) < 1e-12
+    bad = tmp_path / 'bad.py'
+    bad.write_text('import os\n' + seed)
+    monkeypatch.setenv('JANESTREET_INITIAL_RULE', str(bad))
+    with pytest.raises(RuntimeError, match='not a gradable rule'):
+        E.initial_rule()

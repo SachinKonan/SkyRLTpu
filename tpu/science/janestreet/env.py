@@ -88,10 +88,15 @@ def loop_mode():
     return mode
 
 
+# The rule the search starts from (the gen-0 parent / first champion). Default: the seed rule, which is also the
+# calibration baseline (u = 1) and the farms' readiness reference; those never change with this override.
+# JANESTREET_INITIAL_RULE=<path to a rule source> starts from another rule (v3: a Qwen v1 rule variant) while u stays
+# measured against the seed rule. Client-only: it does not enter the family hash. (envsjs 2bd50012; train-faster added:
+# a relative path is resolved against the tree/bundle root, and the champion loop requires the override.)
+
+
 def initial_rule_path():
-    """The start rule: JANESTREET_INITIAL_RULE (client-only override) or settings.SEED_RULE. The champion loop requires
-    the override (its start champion is not the baseline)."""
-    path = os.environ.get('JANESTREET_INITIAL_RULE', '').strip()
+    path = (os.environ.get('JANESTREET_INITIAL_RULE') or '').strip()
     if not path:
         if loop_mode() == 'champion':
             raise RuntimeError('TTD_JS_LOOP=champion needs JANESTREET_INITIAL_RULE=<path of the start champion>')
@@ -103,6 +108,15 @@ def initial_rule_path():
     if not p.is_file():
         raise RuntimeError(f'JANESTREET_INITIAL_RULE={path!r} is not a file')
     return p
+
+
+def initial_rule():
+    path = os.environ.get('JANESTREET_INITIAL_RULE')
+    code = initial_rule_path().read_text()
+    rejected = static_check(code)
+    if rejected:
+        raise RuntimeError(f'JANESTREET_INITIAL_RULE {path!r} is not a gradable rule: {rejected[0]}')
+    return code
 
 
 # ---- static check -------------------------------------------------------------------------------
@@ -358,29 +372,6 @@ def grade_episodes(code, episodes=PRACTICE, screened=None, grade=grade_farm):
                 observation='\n'.join(rows[name]['stdout'] for name in episodes))
 
 
-def confirm_vs_parent(graded, parent_code, grade=grade_farm):
-    """Champion loop: the child's paired comparison with ``parent_code`` on each episode it was NOT screened on.
-    Returns dict(confirm_delta = mean delta_u, confirm_se = sqrt(sum se_u^2) / n (episodes are independent), per
-    episode {name: (delta_u, se_u)}); None entries when the child failed or an s.e. is missing."""
-    held = [name for name in graded['per_episode'] if name != graded.get('screened')]
-    out = dict(confirm_delta=None, confirm_se=None, confirm_paired={})
-    if not graded['ok'] or not held:
-        return out
-    deltas, ses = [], []
-    for name in held:
-        parent = grade_code(parent_code, name, grade)
-        if not parent['correctness']:
-            raise RuntimeError(f'janestreet: the champion does not grade ok on episode {name}: {parent["msg"]}')
-        c = compare_with_parent(graded['per_episode'][name], parent)
-        out['confirm_paired'][name] = (c['delta_u'], c['se_u'])
-        deltas.append(c['delta_u'])
-        ses.append(c['se_u'])
-    out['confirm_delta'] = float(np.mean(deltas))
-    if all(se is not None for se in ses):
-        out['confirm_se'] = float(np.sqrt(np.sum(np.square(ses)))) / len(ses)
-    return out
-
-
 def compare_with_parent(row, parent_row):
     """Child against its parent ON THE SAME EPISODE, in u: dict(parent_u, delta_u, se_u), None where unknown.
 
@@ -403,6 +394,24 @@ def compare_with_parent(row, parent_row):
     return out
 
 
+def heldout_gain(child, champion, screened=None):
+    """v3 replacement test. ``child`` and ``champion`` are grade_episodes results. Over the episodes the child was NOT
+    screened on: dict(gain = mean of (u_child - u_champion), se = s.e. of that mean, z, episodes). The s.e. combines
+    each episode's paired day-block s.e. of child minus champion (independent episodes). None values if either
+    program failed. The loop replaces the champion only if gain > margin AND gain > k * se (it owns margin and k).
+    """
+    out = dict(gain=None, se=None, z=None, episodes=[])
+    if not child.get('ok') or not champion.get('ok'):
+        return out
+    names = [name for name in child['per_episode'] if name != screened and name in champion['per_episode']]
+    parts = [compare_with_parent(child['per_episode'][name], champion['per_episode'][name]) for name in names]
+    if not names or any(part['delta_u'] is None or part['se_u'] is None for part in parts):
+        return out
+    gain = float(np.mean([part['delta_u'] for part in parts]))
+    se = float(np.sqrt(sum(part['se_u'] ** 2 for part in parts)) / len(parts))
+    return dict(gain=gain, se=se, z=gain / se if se else None, episodes=names)
+
+
 class JaneStreetReward(BaseRewardEvaluator):
     def __init__(self, problem_type='', log_dir='', eval_timeout=None, num_cpus_per_task=1, eval_backend=None):
         backend = (eval_backend or os.environ.get('TTD_EVAL_BACKEND', 'farm')).lower()
@@ -414,7 +423,7 @@ class JaneStreetReward(BaseRewardEvaluator):
         row = grade_code(code, episode)
         # The parent on the same episode: a promoted parent was graded there, so this is a transport cache hit (one
         # regrade per group after a client restart). It supplies the parent's per-day terms for the paired s.e.
-        parent = grade_code(state.code or initial_rule_path().read_text(), episode)
+        parent = grade_code(state.code or initial_rule(), episode)
         if not parent['correctness']:
             raise RuntimeError(f'janestreet: the parent does not grade ok on episode {episode}: {parent["msg"]}')
         compared = compare_with_parent(row, parent)
@@ -436,11 +445,11 @@ def seed_state_fields(grade=grade_farm):
     every practice episode (cached for this process)."""
     with _SEED_LOCK:
         if not _SEED:
-            code = initial_rule_path().read_text()
+            code = initial_rule()
             graded = grade_episodes(code, PRACTICE, grade=grade)
             if not graded['ok']:
                 bad = graded['per_episode'][graded['failed'][0]]
-                raise RuntimeError(f"the seed rule did not grade ok on the janestreet farm ({graded['failed']}): "
+                raise RuntimeError(f"the initial rule did not grade ok on the janestreet farm ({graded['failed']}): "
                                    f"{bad['msg']}")
             check_initial_u(graded['u'])
             _SEED.update(code=code, value=graded['value'], construction=graded['construction'],
@@ -479,10 +488,13 @@ class JaneStreetEnv(Environment):
     def promote(code, screened, parent_code=None):
         """grade_episodes on every practice episode; value = mean u off the ``screened`` episode (raises on an
         infrastructure loss; the loop retries the whole call). With ``parent_code`` (champion loop) also the paired
-        comparison with that parent on the confirm episodes (confirm_delta, confirm_se)."""
+        comparison with that parent on the confirm episodes (heldout_gain: confirm_delta, confirm_se)."""
         graded = grade_episodes(code, PRACTICE, screened=screened)
         if parent_code is not None:
-            graded.update(confirm_vs_parent(graded, parent_code))
+            # the champion's rows on every episode (transport cache hits: it was graded on all four when it took over)
+            held = heldout_gain(graded, grade_episodes(parent_code, PRACTICE), screened=screened)
+            graded.update(confirm_delta=held['gain'], confirm_se=held['se'], confirm_z=held['z'],
+                          confirm_episodes=held['episodes'])
         return graded
 
     @classmethod
