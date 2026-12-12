@@ -99,7 +99,13 @@ def observation(task, result):
             for row in metrics['case_statuses']:
                 status=row['status']
                 feedback['status_counts'][status]=feedback['status_counts'].get(status,0)+1
-            feedback['case_errors']={name:detail[-240:] for name,detail in metrics.get('case_errors',{}).items()}
+            errors={name:detail[-240:] for name,detail in metrics.get('case_errors',{}).items()}
+            if len(errors)>1 and len(set(errors.values()))==1:
+                # parallel-v3: a candidate that fails every case the same way (it does not compile) is reported
+                # once with the count, not once per case (72 x 240 chars overflowed the routing feedback budget).
+                feedback['case_errors']={f'all {len(errors)} failed cases':next(iter(errors.values()))}
+            else:
+                feedback['case_errors']=errors
     if task == 'placement' and 'cases' in metrics:
         from .challenge_contract import CASES, CANDIDATE_LIMIT_SECONDS
         by_case = {row['metrics'].get('case'): row for row in metrics['cases']}
@@ -128,6 +134,10 @@ def observation(task, result):
         for case in feedback.get('cases', []):
             if isinstance(case, dict) and 'message' in case:
                 case['message'] = case['message'][:160]
+        errors = feedback.get('case_errors')
+        if isinstance(errors, dict) and len(errors) > 8:
+            # Many different per-case failures: keep the first 8 and a count.
+            feedback['case_errors'] = dict(list(errors.items())[:8], more_failed_cases=len(errors) - 8)
         encoded = json.dumps(value, separators=(',', ':'), ensure_ascii=False)
     if len(encoded) > feedback_limit(task):
         raise ValueError('science feedback exceeded its diagnostic budget')
