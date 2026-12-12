@@ -861,9 +861,6 @@ def process_environment(spec: dict, envs: dict[str, dict] | None = None) -> tupl
             # the env class comes from TTD_ENV, not from 'problem': a mismatch would run another problem's env on these trees
             raise SpecError(f"{m}: client env TTD_ENV {ttd_env!r} does not match problem {spec['problem']!r} "
                             f"(expects {PROBLEM_ENV[spec['problem']]!r})")
-    if spec['problem'] == 'qubit' and env.get('TTD_EVAL_BACKEND') not in ('hybrid', 'farm'):
-        raise SpecError("problem qubit needs TTD_EVAL_BACKEND hybrid|farm in the client environment: 72 routing cases "
-                        "per program must fan out to the qfarms, never grade on the MOMO host")
     if spec['problem'] == 'kakeya' and not env.get('SKYRL_GRADER_HASH_FILES'):
         raise SpecError('problem kakeya needs SKYRL_GRADER_HASH_FILES (the slim kakeya list) in the client environment: '
                         'without it the local grader hash covers all of tpu/science and matches no kkfarm')

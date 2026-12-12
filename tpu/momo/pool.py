@@ -90,7 +90,12 @@ class Pool:
             snap = json.load(open(src.path))
             for s in snap['states']:
                 if s['id'] in tree:
-                    raise ValueError(f'state id {s["id"]} appears in two trees ({tree[s["id"]]}, {src.tree_id})')
+                    first = next(x for x in states if x['id'] == s['id'])
+                    if (first.get('code'), first.get('value')) == (s.get('code'), s.get('value')):
+                        continue   # a shared seed state (qubit: all seeds start from the same 120-state pool): keep one,
+                        #            owned by the first tree; its visit counts still merge by id below
+                    raise ValueError(f'state id {s["id"]} appears in two trees ({tree[s["id"]]}, {src.tree_id}) '
+                                     f'with different content')
                 states.append(s)
                 tree[s['id']] = src.tree_id
                 writer[s['id']] = s.get('origin') or src.owner
