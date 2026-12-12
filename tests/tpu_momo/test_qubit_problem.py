@@ -30,3 +30,15 @@ def test_shared_id_with_different_content_still_refused(tmp_path):
     with pytest.raises(ValueError):
         Pool.from_trees([TreeSource(str(tmp_path / 'a.json'), 'ta', 'gemma'),
                          TreeSource(str(tmp_path / 'b.json'), 'tb', 'qwen')])
+
+
+def test_context_window_and_phase1_are_per_model():
+    assert cli._per_model('CONTEXT_WINDOW') and cli._per_model('PHASE1_MAX_TOKENS')
+    spec = {'models': {'gemma': {'kind': 'farm'}, 'qwen': {'kind': 'farm'}}, 'grading_model': 'gemma', 'problem': 'qubit'}
+    base = {'TTD_ENV': 'science_routing', 'SKYRL_OPEN_GRADING': '1'}
+    envs = {'gemma': dict(base, CONTEXT_WINDOW='24576', PHASE1_MAX_TOKENS='18432'),
+            'qwen': dict(base, CONTEXT_WINDOW='28672', PHASE1_MAX_TOKENS='20480')}
+    env, _, _ = cli.process_environment(spec, envs)
+    assert 'CONTEXT_WINDOW' not in env and 'PHASE1_MAX_TOKENS' not in env
+    m = cli.model_spec_from_env(dict(envs['qwen'], TTD_ENSEMBLE_MODELS='Qwen/x:qwen', NUM_CPUS_PER_TASK='4'), 'qwen')
+    assert m.context_window == 28672 and m.phase1_max_tokens == 20480

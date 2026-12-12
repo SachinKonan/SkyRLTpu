@@ -764,6 +764,9 @@ DROPPED_KEYS = frozenset({'SKYRL_BORROWING_URL', 'TTD_FROZEN_BASE_URL', 'TTD_FRO
 # init seed: MOMO starts from the step-12 trees; NUM_EPOCHS: the trained run's loop length (MOMO's budget rules)
 # Per model, handled by MOMO: read into ModelSpec (model_spec_from_env) or switched per env.step (answer_family_env).
 PER_MODEL_KEYS = frozenset({'TTD_ENSEMBLE_MODELS', 'TTD_ANSWER_MODEL_FAMILY'}) | frozenset({
+    # sampling budgets: read into each model's ModelSpec (model_spec_from_env), never from os.environ by MOMO's
+    # rollout path, so models may differ (qubit: Gemma 24576/18432, Qwen 28672/20480 as in their seed runs)
+    'CONTEXT_WINDOW', 'PHASE1_MAX_TOKENS'}) | frozenset({
     # trainer settings of a model's own run: MOMO passes them per model (TrainSettings / Config), never via os.environ
     'LEARNING_RATE', 'LORA_RANK', 'KL_PENALTY_COEF', 'LOSS_FN', 'SAVE_EVERY', 'TTD_TRAIN_MAX_SEQ',
     'TTD_ADV_ESTIMATOR', 'TTD_ADV_ESTIMATOR_BETA'})
