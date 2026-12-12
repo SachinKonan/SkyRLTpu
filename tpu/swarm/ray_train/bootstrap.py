@@ -69,15 +69,34 @@ def workload_resources(config, rank):
     return {"TPU": config.chips_per_host}
 
 
-def janestreet_cpus(config, pool):
-    """CPUs of the Jane Street workers on a farm that also grades a CPU family: every thread of each physical core
-    wholly inside the pool's service block (core_pool.physical_cores). None (unpinned, as before) on a JS-only farm,
-    without a pool, or when the service block holds no whole core."""
-    if not pool or set(config.grading_families) <= {"janestreet"}:
+def janestreet_cohost_split(config, allowed=None, cpu_root=None):
+    """(JS cpus, pool cpus) on a Jane Street farm that also grades a CPU family (JS v3: qubit routing), else None.
+
+    The pool is the fewest WHOLE physical cores (highest-numbered) holding every other family's slots x cpus, one grade
+    per thread; the JS supervisor, its chip workers and their CPU children get every other CPU. No core is shared, so a
+    pool grade never takes CPU time from a JS grade's wall limit. v6e (cpu i ~ i+90), 64 routing slots: pool = cores
+    58-89 = cpus 58-89 + 148-179, JS = 0-57 + 90-147 (116 threads)."""
+    families = config.grading_families
+    if not (config.grading_only and "janestreet" in families and set(families) - {"janestreet"}):
         return None
     from tpu.science import core_pool
-    cpus = sorted(c for _, siblings in core_pool.physical_cores(pool["service"]) for c in siblings)
-    return cpus or None
+    allowed = sorted(os.sched_getaffinity(0) if allowed is None else allowed)
+    cores = core_pool.physical_cores(allowed, cpu_root)
+    tpc = max(len(siblings) for _, siblings in cores)
+    need = sum(spec["slots_per_host"] * spec["cpus"] for name, spec in families.items() if name != "janestreet")
+    count = -(-need // tpc)
+    if count >= len(cores):
+        raise SystemExit(f"JS + {sorted(set(families) - {'janestreet'})}: {need} pool CPUs leave no core for Jane Street")
+    pool = sorted(c for _, siblings in cores[len(cores) - count:] for c in siblings)
+    return sorted(set(allowed) - set(pool)), pool
+
+
+def janestreet_cpus(config, pool):
+    """CPUs the Jane Street supervisor is pinned to (janestreet_cohost_split), or None (unpinned, as before) on a
+    JS-only farm or without a pool. Every CPU of the host that is not in the published grading pool."""
+    if not pool or janestreet_cohost_split(config) is None:
+        return None
+    return sorted(set(os.sched_getaffinity(0)) - set(pool["grading"]))
 
 
 def janestreet_host(config, rank):
@@ -443,8 +462,13 @@ def main():
             # Publish this host's grading core pool, then give Ray exactly that
             # many CPUs and GiB for grades on top of its service actors.
             from tpu.science import core_pool
-            pool = core_pool.install(config.grading_service_cpus, config.grading_memory_gib,
-                                     minimum=core_pool.SERVICE_MIN if config.engines_per_host else 1)
+            split = janestreet_cohost_split(config)
+            if split:   # JS + a CPU family: the pool is exactly the whole cores left to that family (one service CPU)
+                pool = core_pool.install(1, config.grading_memory_gib, affinity={split[0][0], *split[1]}, minimum=1)
+                assert pool["grading"] == split[1], (pool["grading"], split[1])
+            else:
+                pool = core_pool.install(config.grading_service_cpus, config.grading_memory_gib,
+                                         minimum=core_pool.SERVICE_MIN if config.engines_per_host else 1)
             from .config import PHYSICAL_CORE_FAMILIES
             # A farm_only host grades nothing itself (its families only route grades to farms): no host gate.
             for name in (() if config.grading.farm_only else PHYSICAL_CORE_FAMILIES):
@@ -500,8 +524,8 @@ def main():
         if janestreet_host(config, rank):
             # One persistent grading worker per TPU chip (tpu.science.janestreet.supervise), owned by this unit.
             # With a CPU family on the same host (JS v3: qubit routing on the JS farms), the supervisor, its chip
-            # workers and their CPU children are pinned to the WHOLE physical cores of the service block, so no
-            # pool grade (AllowedCPUs from the pool) ever shares a core with them (the 600 s wall limit counts CPU).
+            # workers and their CPU children are pinned to every core outside the grading pool, so no pool grade
+            # (AllowedCPUs from the pool) ever shares a core with them (the 600 s wall limit counts CPU time).
             js_cpus = janestreet_cpus(config, pool)
             command = [sys.executable, "-m", "tpu.science.janestreet.supervise"]
             if js_cpus:
