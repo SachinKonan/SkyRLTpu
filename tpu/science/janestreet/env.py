@@ -26,6 +26,7 @@ import ast
 import hashlib
 import json
 import os
+from pathlib import Path
 import threading
 
 import numpy as np
@@ -45,6 +46,21 @@ BANNED_ATTRIBUTES = frozenset({'__globals__', '__builtins__', '__subclasses__', 
                                '__getattribute__', '__dict__', '__bases__', '__mro__', '__loader__', '__spec__',
                                '_ref', '_token', '_call'})
 PRACTICE = S.PRACTICE
+# The rule the search starts from (the gen-0 parent / first champion). Default: the seed rule, which is also the
+# calibration baseline (u = 1) and the farms' readiness reference; those never change with this override.
+# JANESTREET_INITIAL_RULE=<path to a rule source> starts from another rule (v3: the Qwen v1 rule) while u stays
+# measured against the seed rule. Client-only: it does not enter the family hash.
+
+
+def initial_rule():
+    path = os.environ.get('JANESTREET_INITIAL_RULE')
+    code = (Path(path) if path else S.SEED_RULE).read_text()
+    rejected = static_check(code)
+    if rejected:
+        raise RuntimeError(f'JANESTREET_INITIAL_RULE {path!r} is not a gradable rule: {rejected[0]}')
+    return code
+
+
 MARK = '### episode '
 
 
@@ -322,6 +338,24 @@ def compare_with_parent(row, parent_row):
     return out
 
 
+def heldout_gain(child, champion, screened=None):
+    """v3 replacement test. ``child`` and ``champion`` are grade_episodes results. Over the episodes the child was NOT
+    screened on: dict(gain = mean of (u_child - u_champion), se = s.e. of that mean, z, episodes). The s.e. combines
+    each episode's paired day-block s.e. of child minus champion (independent episodes). None values if either
+    program failed. The loop replaces the champion only if gain > margin AND gain > k * se (it owns margin and k).
+    """
+    out = dict(gain=None, se=None, z=None, episodes=[])
+    if not child.get('ok') or not champion.get('ok'):
+        return out
+    names = [name for name in child['per_episode'] if name != screened and name in champion['per_episode']]
+    parts = [compare_with_parent(child['per_episode'][name], champion['per_episode'][name]) for name in names]
+    if not names or any(part['delta_u'] is None or part['se_u'] is None for part in parts):
+        return out
+    gain = float(np.mean([part['delta_u'] for part in parts]))
+    se = float(np.sqrt(sum(part['se_u'] ** 2 for part in parts)) / len(parts))
+    return dict(gain=gain, se=se, z=gain / se if se else None, episodes=names)
+
+
 class JaneStreetReward(BaseRewardEvaluator):
     def __init__(self, problem_type='', log_dir='', eval_timeout=None, num_cpus_per_task=1, eval_backend=None):
         backend = (eval_backend or os.environ.get('TTD_EVAL_BACKEND', 'farm')).lower()
@@ -333,7 +367,7 @@ class JaneStreetReward(BaseRewardEvaluator):
         row = grade_code(code, episode)
         # The parent on the same episode: a promoted parent was graded there, so this is a transport cache hit (one
         # regrade per group after a client restart). It supplies the parent's per-day terms for the paired s.e.
-        parent = grade_code(state.code or S.SEED_RULE.read_text(), episode)
+        parent = grade_code(state.code or initial_rule(), episode)
         if not parent['correctness']:
             raise RuntimeError(f'janestreet: the parent does not grade ok on episode {episode}: {parent["msg"]}')
         compared = compare_with_parent(row, parent)
@@ -354,11 +388,11 @@ def seed_state_fields(grade=grade_farm):
     """The gen-0 parent: Evgenia's rule, graded once on every practice episode (cached for this process)."""
     with _SEED_LOCK:
         if not _SEED:
-            code = S.SEED_RULE.read_text()
+            code = initial_rule()
             graded = grade_episodes(code, PRACTICE, grade=grade)
             if not graded['ok']:
                 bad = graded['per_episode'][graded['failed'][0]]
-                raise RuntimeError(f"the seed rule did not grade ok on the janestreet farm ({graded['failed']}): "
+                raise RuntimeError(f"the initial rule did not grade ok on the janestreet farm ({graded['failed']}): "
                                    f"{bad['msg']}")
             _SEED.update(code=code, value=graded['value'], construction=graded['construction'],
                          observation=graded['observation'],
