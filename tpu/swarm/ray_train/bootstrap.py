@@ -69,6 +69,17 @@ def workload_resources(config, rank):
     return {"TPU": config.chips_per_host}
 
 
+def janestreet_cpus(config, pool):
+    """CPUs of the Jane Street workers on a farm that also grades a CPU family: every thread of each physical core
+    wholly inside the pool's service block (core_pool.physical_cores). None (unpinned, as before) on a JS-only farm,
+    without a pool, or when the service block holds no whole core."""
+    if not pool or set(config.grading_families) <= {"janestreet"}:
+        return None
+    from tpu.science import core_pool
+    cpus = sorted(c for _, siblings in core_pool.physical_cores(pool["service"]) for c in siblings)
+    return cpus or None
+
+
 def janestreet_host(config, rank):
     """Whether this host runs the Jane Street per-chip grading workers: a grading-only farm declaring the family."""
     return bool(config.inference_only and config.grading_only and "janestreet" in config.grading_families
@@ -410,6 +421,7 @@ def main():
     signal.signal(signal.SIGINT, signal_stop)
     driver = None
     janestreet = None
+    pool = None
     code = 1
     from .checkpoint_retention import acquire_run_lease
     run_lease = acquire_run_lease(config, root)
@@ -487,9 +499,15 @@ def main():
         emit(log, "ray_node_ready", rank=rank, address=f"{ips[0]}:{p.ray}")
         if janestreet_host(config, rank):
             # One persistent grading worker per TPU chip (tpu.science.janestreet.supervise), owned by this unit.
-            janestreet = Process([sys.executable, "-m", "tpu.science.janestreet.supervise"],
-                                 run / f"janestreet-supervisor-{rank}.log", term_grace=30)
-            emit(log, "janestreet_supervisor_started", rank=rank)
+            # With a CPU family on the same host (JS v3: qubit routing on the JS farms), the supervisor, its chip
+            # workers and their CPU children are pinned to the WHOLE physical cores of the service block, so no
+            # pool grade (AllowedCPUs from the pool) ever shares a core with them (the 600 s wall limit counts CPU).
+            js_cpus = janestreet_cpus(config, pool)
+            command = [sys.executable, "-m", "tpu.science.janestreet.supervise"]
+            if js_cpus:
+                command = ["taskset", "-c", ",".join(map(str, js_cpus))] + command
+            janestreet = Process(command, run / f"janestreet-supervisor-{rank}.log", term_grace=30)
+            emit(log, "janestreet_supervisor_started", rank=rank, cpus=js_cpus or "all")
         if rank == 0:
             profile = args.config
             if host_sized or moved != (None, None):
