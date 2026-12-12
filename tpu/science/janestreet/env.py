@@ -19,6 +19,15 @@ prompt shows the model only the block of the episode its children are screened o
 
 The gen-0 parent is Evgenia's rule, graded on every practice episode through the same farm path.
 TTD_EVAL_BACKEND must be 'farm' (or 'hybrid'): there is no local TPU grader.
+
+v3 (user, 2026-12-12), TTD_JS_LOOP=champion: one current-best rule (ttt_discover.rl.champion). Every group edits the
+champion; the top 2 per group are confirmed on the other 3 episodes; a child replaces the champion iff its mean gain
+over the champion on its confirm episodes clears the margin. The start rule is JANESTREET_INITIAL_RULE (a path; the
+client only, not in the family hash; settings.SEED_RULE stays the readiness/calibration reference). Default
+TTD_JS_LOOP=rotation is the v2 loop, unchanged.
+
+The loop's episodes are the practice episodes ONLY: the selection episode (days 1398-1497) and the finals
+(1499-1598, 1599-1698) are never graded by the loop (check_loop_episodes, asserted at import and on every grade).
 """
 from __future__ import annotations
 
@@ -46,6 +55,54 @@ BANNED_ATTRIBUTES = frozenset({'__globals__', '__builtins__', '__subclasses__', 
                                '_ref', '_token', '_call'})
 PRACTICE = S.PRACTICE
 MARK = '### episode '
+
+# Held-out day ranges (inclusive) the loop must never grade on: the selection episode (T=1397) and the finals.
+HELD_OUT_DAYS = {'selection': (1398, 1497), 'final-1499': (1499, 1598), 'final-1599': (1599, 1698)}
+LOOPS = ('rotation', 'champion')
+
+
+def check_loop_episodes(episodes):
+    """Every loop episode is a practice window whose days lie entirely before the selection episode and overlap no
+    held-out range. Raises otherwise (the selection episode and finals are graded offline only)."""
+    first_held = min(lo for lo, _ in HELD_OUT_DAYS.values())
+    for name in episodes:
+        if name not in S.WINDOWS or name not in PRACTICE:
+            raise RuntimeError(f'janestreet loop: episode {name!r} is not a practice episode {list(PRACTICE)}')
+        w = S.WINDOWS[name]
+        if not (w['first'] <= w['last'] < first_held):
+            raise RuntimeError(f'janestreet loop: episode {name} days {w["first"]}-{w["last"]} reach the held-out '
+                               f'days (>= {first_held})')
+        for label, (lo, hi) in HELD_OUT_DAYS.items():
+            if w['first'] <= hi and lo <= w['last']:
+                raise RuntimeError(f'janestreet loop: episode {name} overlaps the {label} days {lo}-{hi}')
+    return tuple(episodes)
+
+
+check_loop_episodes(PRACTICE)
+
+
+def loop_mode():
+    mode = (os.environ.get('TTD_JS_LOOP') or 'rotation').strip().lower()
+    if mode not in LOOPS:
+        raise ValueError(f'TTD_JS_LOOP must be one of {LOOPS}; got {mode!r}')
+    return mode
+
+
+def initial_rule_path():
+    """The start rule: JANESTREET_INITIAL_RULE (client-only override) or settings.SEED_RULE. The champion loop requires
+    the override (its start champion is not the baseline)."""
+    path = os.environ.get('JANESTREET_INITIAL_RULE', '').strip()
+    if not path:
+        if loop_mode() == 'champion':
+            raise RuntimeError('TTD_JS_LOOP=champion needs JANESTREET_INITIAL_RULE=<path of the start champion>')
+        return S.SEED_RULE
+    from pathlib import Path
+    p = Path(path)
+    if not p.is_absolute():      # relative = to the tree root (the bundle), e.g. tpu/science/janestreet/champions/...
+        p = S.HERE.parents[2] / p
+    if not p.is_file():
+        raise RuntimeError(f'JANESTREET_INITIAL_RULE={path!r} is not a file')
+    return p
 
 
 # ---- static check -------------------------------------------------------------------------------
@@ -260,6 +317,7 @@ def grade_farm(code, request_id, episode, label=''):
 def grade_code(code, episode, grade=grade_farm):
     """Screen one source on one episode: the row the loop trains on (reward, u, feedback under its header)."""
     S.window(episode)
+    check_loop_episodes((episode,))
     key = cache_key(code, episode)
     rejected = static_check(code)
     if rejected:
@@ -300,6 +358,29 @@ def grade_episodes(code, episodes=PRACTICE, screened=None, grade=grade_farm):
                 observation='\n'.join(rows[name]['stdout'] for name in episodes))
 
 
+def confirm_vs_parent(graded, parent_code, grade=grade_farm):
+    """Champion loop: the child's paired comparison with ``parent_code`` on each episode it was NOT screened on.
+    Returns dict(confirm_delta = mean delta_u, confirm_se = sqrt(sum se_u^2) / n (episodes are independent), per
+    episode {name: (delta_u, se_u)}); None entries when the child failed or an s.e. is missing."""
+    held = [name for name in graded['per_episode'] if name != graded.get('screened')]
+    out = dict(confirm_delta=None, confirm_se=None, confirm_paired={})
+    if not graded['ok'] or not held:
+        return out
+    deltas, ses = [], []
+    for name in held:
+        parent = grade_code(parent_code, name, grade)
+        if not parent['correctness']:
+            raise RuntimeError(f'janestreet: the champion does not grade ok on episode {name}: {parent["msg"]}')
+        c = compare_with_parent(graded['per_episode'][name], parent)
+        out['confirm_paired'][name] = (c['delta_u'], c['se_u'])
+        deltas.append(c['delta_u'])
+        ses.append(c['se_u'])
+    out['confirm_delta'] = float(np.mean(deltas))
+    if all(se is not None for se in ses):
+        out['confirm_se'] = float(np.sqrt(np.sum(np.square(ses)))) / len(ses)
+    return out
+
+
 def compare_with_parent(row, parent_row):
     """Child against its parent ON THE SAME EPISODE, in u: dict(parent_u, delta_u, se_u), None where unknown.
 
@@ -333,7 +414,7 @@ class JaneStreetReward(BaseRewardEvaluator):
         row = grade_code(code, episode)
         # The parent on the same episode: a promoted parent was graded there, so this is a transport cache hit (one
         # regrade per group after a client restart). It supplies the parent's per-day terms for the paired s.e.
-        parent = grade_code(state.code or S.SEED_RULE.read_text(), episode)
+        parent = grade_code(state.code or initial_rule_path().read_text(), episode)
         if not parent['correctness']:
             raise RuntimeError(f'janestreet: the parent does not grade ok on episode {episode}: {parent["msg"]}')
         compared = compare_with_parent(row, parent)
@@ -351,19 +432,37 @@ _SEED_LOCK = threading.Lock()
 
 
 def seed_state_fields(grade=grade_farm):
-    """The gen-0 parent: Evgenia's rule, graded once on every practice episode (cached for this process)."""
+    """The gen-0 parent: the start rule (initial_rule_path: Evgenia's rule, or the v3 start champion), graded once on
+    every practice episode (cached for this process)."""
     with _SEED_LOCK:
         if not _SEED:
-            code = S.SEED_RULE.read_text()
+            code = initial_rule_path().read_text()
             graded = grade_episodes(code, PRACTICE, grade=grade)
             if not graded['ok']:
                 bad = graded['per_episode'][graded['failed'][0]]
                 raise RuntimeError(f"the seed rule did not grade ok on the janestreet farm ({graded['failed']}): "
                                    f"{bad['msg']}")
+            check_initial_u(graded['u'])
             _SEED.update(code=code, value=graded['value'], construction=graded['construction'],
                          observation=graded['observation'],
                          calibration={name: row['calibration'] for name, row in graded['per_episode'].items()})
         return dict(_SEED)
+
+
+def check_initial_u(us):
+    """Optional start-rule check (TTD_JS_INITIAL_EXPECT_U = comma list in PRACTICE order, TTD_JS_INITIAL_EXPECT_TOL,
+    default 0.002): the start rule must reproduce its recorded per-episode u (wrong file or pass cap -> hard error)."""
+    want = os.environ.get('TTD_JS_INITIAL_EXPECT_U', '').strip()
+    if not want:
+        return
+    tol = float(os.environ.get('TTD_JS_INITIAL_EXPECT_TOL', '0.002'))
+    want = [float(x) for x in want.split(',')]
+    if len(want) != len(PRACTICE):
+        raise ValueError(f'TTD_JS_INITIAL_EXPECT_U needs {len(PRACTICE)} values ({list(PRACTICE)})')
+    bad = {name: (us.get(name), w) for name, w in zip(PRACTICE, want)
+           if us.get(name) is None or abs(float(us[name]) - w) > tol}
+    if bad:
+        raise RuntimeError(f'janestreet: the start rule does not reproduce its recorded u (got, want): {bad}')
 
 
 class JaneStreetEnv(Environment):
@@ -372,12 +471,19 @@ class JaneStreetEnv(Environment):
     # The loop (ttt_discover.rl.episode_rotation) rotates parent groups over these episodes (state.js_episode) and
     # promotes the best children with ``promote``; only promoted states may be parents (PUCTSampler).
     episode_rotation = PRACTICE
+    # 'rotation' (v2: PUCT tree of promoted programs) or 'champion' (v3: ttt_discover.rl.champion), from TTD_JS_LOOP.
+    loop = loop_mode()
+    check_loop_episodes = staticmethod(check_loop_episodes)
 
     @staticmethod
-    def promote(code, screened):
+    def promote(code, screened, parent_code=None):
         """grade_episodes on every practice episode; value = mean u off the ``screened`` episode (raises on an
-        infrastructure loss; the loop retries the whole call)."""
-        return grade_episodes(code, PRACTICE, screened=screened)
+        infrastructure loss; the loop retries the whole call). With ``parent_code`` (champion loop) also the paired
+        comparison with that parent on the confirm episodes (confirm_delta, confirm_se)."""
+        graded = grade_episodes(code, PRACTICE, screened=screened)
+        if parent_code is not None:
+            graded.update(confirm_vs_parent(graded, parent_code))
+        return graded
 
     @classmethod
     def create_initial_state(cls, problem_type='', *, seed=None):

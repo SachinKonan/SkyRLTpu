@@ -1,0 +1,81 @@
+import numpy as np
+
+def init_memory(params, tools):
+    """Called once before the first update. Return a dict of handles and/or small NumPy arrays."""
+    state = tools.adamw_init(params)
+    return {"state": state, "step": 0}
+
+def adapt(params, memory, day, tools, key):
+    """
+    Adapt network parameters using history replay.
+    Strategy:
+    1. Combine gradients from current day + 3 history days.
+    2. Use auxiliary channels (3,4) with slightly higher weight to regularize.
+    3. Tune LR, WD, and scales to balance stability vs adaptation.
+    """
+    state = memory["state"]
+    step = memory["step"]
+    
+    # Channel weights: Ch 0 (signal) 1.0, masked Ch 1/2 0.10, reliable Ch 3/4 0.60.
+    # Increased weight on 3/4 to leverage their signal for regularization.
+    ch_w = np.array([1.0, 0.10, 0.10, 0.60, 0.60])
+    
+    entries = []
+    weights = []
+    
+    # 1. Current day (Day T-1)
+    # Pass key=None to disable dropout during forward pass for stability.
+    _, grads_curr = tools.loss_and_grad(params, day, ch_w, day.weight, key=None)
+    entries.append(grads_curr)
+    weights.append(0.70)
+    
+    # 2. History 1 (Day T-2)
+    h1 = tools.history(1)
+    if h1 is not None:
+        _, grads_h1 = tools.loss_and_grad(params, h1, ch_w, h1.weight, key=None)
+        entries.append(grads_h1)
+        weights.append(0.15)
+        
+    # 3. History 2 (Day T-3)
+    h2 = tools.history(2)
+    if h2 is not None:
+        _, grads_h2 = tools.loss_and_grad(params, h2, ch_w, h2.weight, key=None)
+        entries.append(grads_h2)
+        weights.append(0.10)
+        
+    # Combine gradients
+    total_w = sum(weights)
+    combined_grads = None
+    
+    for i, g in enumerate(entries):
+        scale_val = weights[i] / total_w
+        scaled_g = tools.tree.scale(g, scale_val)
+        if combined_grads is None:
+            combined_grads = scaled_g
+        else:
+            combined_grads = tools.tree.add(combined_grads, scaled_g)
+            
+    grads = combined_grads
+    grads = tools.tree.clip_by_global_norm(grads, 0.25)
+    
+    # Hyperparameters
+    lr = 6.0e-4 * (0.999 ** min(step, 200))
+    wd = 0.010 # Increased slightly to counter drift
+    
+    # Scales
+    # Increased heads scale (0.60) to allow faster output adaptation.
+    scale_handle = tools.group_scale(
+        gru=0.55, heads=0.60, out=1.0,
+        branch=(0.50, 1.00, 1.00, 0.50)
+    )
+    
+    params, state = tools.adamw_step(
+        params, grads, state,
+        lr=lr, b1=0.0, b2=0.999, wd=wd, eps=1e-8,
+        scale=scale_handle
+    )
+    
+    memory["state"] = state
+    memory["step"] = step + 1
+    
+    return params, memory
