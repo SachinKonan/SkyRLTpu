@@ -122,9 +122,18 @@ def test_client_static_check_and_seed():
     prompt = E.render_prompt(seed, '=== Evaluator feedback ===', 0.021, dict(r2_base=0.021, r2_noadapt=0.018))
     assert 'within 600 s' in prompt and '4,000 characters' in prompt and 'At most 3 passes' in prompt
     assert not any('{' + k + '}' in prompt for k in ('N_DAYS', 'WALL_LIMIT_S', 'SOURCE_CAP', 'PASS_CAP', 'PARENT_CODE'))
+    # v3 (12-12): the two rejecting limits are restated where the reply is asked for, with the
+    # shown rule's own size and pass count, and the champion file is comment-free.
+    assert prompt.count('At most 3 passes per network per morning') == 2 and 'Comments, blank lines and docstrings count' in prompt
+    champ = ROOT / 'tpu/science/janestreet/champions/qwen_s1_2pass_slim.txt'
+    code = champ.read_text()
+    assert E.static_check(code) is None and len(code) < 1500 and '#' not in code and '"""' not in code
+    assert E.passes_of(code) == 2.0 and E.passes_of(seed) == 1.0
+    p2 = E.render_prompt(code, '=== Evaluator feedback ===', 0.025, dict(r2_base=0.021, r2_noadapt=0.018))
+    assert f'The rule above is {len(code.strip()):,} characters' in p2 and 'already\n  uses 2' in p2
     import re                                   # v2: the model is never told how many days an episode has
     assert not re.search(r'\b(100|201)\b', prompt.replace(seed.strip(), '')) and 'p997' not in prompt
-    assert 'only `numpy` and `math`' in prompt and seed.strip() in prompt and prompt.endswith('is the one used.\n')
+    assert 'only `numpy` and `math`' in prompt and seed.strip() in prompt and prompt.rstrip().endswith('scores 0.')
     assert E.daily_line([0.02, -0.01]).startswith('daily R^2: median') and 'positive on 50% of days' in E.daily_line([0.02, -0.01])
 
 
