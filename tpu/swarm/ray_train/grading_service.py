@@ -26,13 +26,14 @@ client resubmits elsewhere without charging an infrastructure retry.
 import asyncio
 from dataclasses import dataclass, field
 import hashlib
+import math
 import os
 from pathlib import Path
 import re
 import socket
 import time
 
-from .bootstrap import janestreet_token
+from .bootstrap import janestreet_episode_tokens, janestreet_token
 from .request_protocol import Config as ProtocolConfig
 from tpu.science.core_pool import RAY_CPUS_PER_CORE  # physical-core grades book both threads
 
@@ -43,6 +44,9 @@ MAX_PROGRAM_BYTES = 1024 * 1024
 REFERENCE_MATH = 'def construct_function():\n    return [1.0] * 1000\n'
 # Open (lease-free) requests are admitted only below this many per family slot.
 OPEN_QUEUE_FACTOR = 1.5
+# retry_after of a refusal because one lane (a Jane Street episode) is full: a client backs off the whole farm
+# for retry_after * U(1, 2) s, and the farm's other lanes may have room.
+LANE_RETRY_AFTER_S = 1
 # Every accepted request expires unless its client keeps polling it (request protocol TTL): covers dead
 # clients, requests a client moved elsewhere, and cancels that never arrived.
 REQUEST_TTL_S = ProtocolConfig.from_env().request_ttl_s
@@ -86,6 +90,8 @@ class Entry:
     # Open requests: the submitting process's token; result/cancel must present it.
     token: str | None = None
     spec: dict | None = field(default=None, repr=False)
+    # Admission/dispatch lane within the family (Jane Street: the episode; None: the family's slots are uniform).
+    lane: str | None = None
     state: str = 'queued'
     ref: object = None
     waiter: asyncio.Task | None = field(default=None, repr=False)
@@ -159,13 +165,39 @@ class GradingService:
     def slots_total(self, task):
         return self.families[task]['slots_per_host'] * max(1, len(self.ips))
 
-    def running(self, task=None, *, leased_only=False):
+    def running(self, task=None, *, leased_only=False, lane=None):
         """Admitted and unfinished (queued here or dispatched)."""
         return sum(1 for e in self.entries.values() if e.state in ('queued', 'running')
-                   and (task is None or e.task == task) and not (leased_only and e.lease_id is None))
+                   and (task is None or e.task == task) and not (leased_only and e.lease_id is None)
+                   and (lane is None or e.lane == lane))
 
-    def dispatched(self, task):
-        return sum(1 for e in self.entries.values() if e.state == 'running' and e.task == task)
+    def dispatched(self, task, lane=None):
+        return sum(1 for e in self.entries.values() if e.state == 'running' and e.task == task
+                   and (lane is None or e.lane == lane))
+
+    # -- lanes ------------------------------------------------------------
+    # A family whose slots are not interchangeable is split into lanes, each admitted and dispatched against its
+    # own slots. Jane Street: every TPU chip serves one practice episode (Ray token grading_janestreet_<episode>),
+    # so a grade for p997 can only run on a p997 chip. Admitting and dispatching against the family's 4 slots let
+    # a host fill with one episode (3 of them waiting in Ray for its one chip) while its other chips idled and
+    # requests for their episodes were refused (429).
+    @staticmethod
+    def lane(task, spec):
+        return spec.get('window') if task == 'janestreet' else None
+
+    def lanes(self, task):
+        """{lane: slots per host} of a laned family, else {}."""
+        if task != 'janestreet':
+            return {}
+        prefix = janestreet_token('')
+        return {token[len(prefix):]: count for token, count in janestreet_episode_tokens().items()}
+
+    def lane_slots(self, task, lane):
+        return self.lanes(task).get(lane, 0) * max(1, len(self.ips))
+
+    def lane_free(self, entry):
+        """Whether ``entry``'s lane has a slot free to dispatch it now (unlaned entries: always)."""
+        return entry.lane is None or self.dispatched(entry.task, entry.lane) < self.lane_slots(entry.task, entry.lane)
 
     @staticmethod
     def owner_key(identity):
@@ -187,6 +219,9 @@ class GradingService:
             families[name] = dict(spec, total=self.slots_total(name), running=self.running(name),
                                   queued=sum(1 for e in self.entries.values() if e.state == 'queued' and e.task == name),
                                   open_limit=int(self.slots_total(name) * OPEN_QUEUE_FACTOR))
+            lanes = {lane: self.lane_load(name, lane) for lane in self.lanes(name)}
+            if lanes:
+                families[name]['lanes'] = lanes
         extra = dict(janestreet_sha256=self.janestreet_sha256()) if 'janestreet' in self.families else {}
         return dict(ready=self.ready and not self.draining, draining=self.draining, hosts=len(self.ips), families=families,
                     lease_id=lease['lease_id'] if lease else None, readiness=self.readiness,
@@ -384,6 +419,11 @@ class GradingService:
         return dict(task=task, total=self.slots_total(task), running=self.dispatched(task),
                     queued=self.running(task) - self.dispatched(task))
 
+    def lane_load(self, task, lane):
+        total, dispatched = self.lane_slots(task, lane), self.dispatched(task, lane)
+        return dict(total=total, running=dispatched, queued=self.running(task, lane=lane) - dispatched,
+                    open_limit=math.ceil(total * OPEN_QUEUE_FACTOR))
+
     async def submit(self, lease, body):
         """Idempotent by request_id; returns (http_status, view).
 
@@ -417,11 +457,17 @@ class GradingService:
         if len(self.entries) >= self.settings.max_requests:
             return 429, dict(detail='grading registry full', retry_after=5, **self.load(task))
         limit = OPEN_QUEUE_FACTOR if lease.get('lease_id') is None else self.settings.queue_factor
-        if self.running(task) >= self.slots_total(task) * limit:
+        lane = self.lane(task, spec)
+        if lane is not None:
+            # Each lane (Jane Street episode) admits against its own slots: about one running + one queued per chip.
+            if self.running(task, lane=lane) >= self.lane_slots(task, lane) * limit:
+                return 429, dict(detail=f'grading queue full for {task} lane {lane}', retry_after=LANE_RETRY_AFTER_S,
+                                 lane=lane, lane_load=self.lane_load(task, lane), **self.load(task))
+        elif self.running(task) >= self.slots_total(task) * limit:
             return 429, dict(detail='grading queue full', retry_after=5, **self.load(task))
         entry = Entry(request_id=request_id, task=task, lease_id=lease.get('lease_id'),
                       owner_run=lease.get('owner_run') or '', scope=body.get('scope') or {},
-                      token=None if lease.get('lease_id') else lease.get('token'), spec=spec)
+                      token=None if lease.get('lease_id') else lease.get('token'), spec=spec, lane=lane)
         submitted_at = body.get('submitted_at')
         if isinstance(submitted_at, (int, float)) and 0 < submitted_at <= time.time() + 60:
             entry.age = float(submitted_at)
@@ -459,16 +505,24 @@ class GradingService:
             self._pump(task)
 
     def _pump(self, task):
-        """Dispatch queued entries round-robin across runs while family slots and its CPU share are free."""
+        """Dispatch queued entries round-robin across runs while family slots and its CPU share are free.
+
+        In a laned family a run's oldest entry whose lane has a free slot goes next; a run with none is skipped."""
         queues = self.queues.get(task) or {}
         cpus = self.families[task]['cpus']
         while (queues and self.dispatched(task) < self.slots_total(task)
                and (self.dispatched(task) + 1) * cpus <= self.cpu_budget(task)):
             runs = sorted(queues)
             last = self.turn.get(task)
-            run = next((r for r in runs if last is None or r > last), runs[0])
+            order = [r for r in runs if last is None or r > last] + [r for r in runs if not (last is None or r > last)]
+            # (A non-queued entry is stale: picked only to be dropped below.)
+            pick = next(((run, entry) for run in order for entry in queues[run]
+                         if entry.state != 'queued' or self.lane_free(entry)), None)
+            if pick is None:
+                break  # every queued entry waits for its lane
+            run, entry = pick
             self.turn[task] = run
-            entry = queues[run].pop(0)
+            queues[run].remove(entry)
             if not queues[run]:
                 del queues[run]
             if entry.state != 'queued':
