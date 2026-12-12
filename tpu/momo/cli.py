@@ -6,7 +6,7 @@ deps there); see DESIGN.md "Launch layout" for the Ray session a circuit block m
 Block spec (JSON; unknown keys are rejected):
 {
   "block": "circuit-b1",                       # name, used in logs
-  "problem": "circuit" | "erdos" | "ahc" | "kakeya",
+  "problem": "circuit" | "erdos" | "ahc" | "kakeya" | "qubit",
   "out_dir": "/path/out",                      # checkpoint.json, jobs.jsonl, pool_final.json, summary.json
   "budget": {"jobs": 78, "parents_per_job": 8, "children": 32},   # programs = jobs x parents x children
   "pending_cap": 1,                            # max jobs in flight per state
@@ -212,7 +212,7 @@ V6_ONLY_KEYS = {'groups_per_update', 'inflight_fb', 'dispatch_fallback_seconds',
 V6_REFUSED_KEYS = {'every_jobs', 'frozen', 'pause_on_update', 'pause_deadline_seconds'}   # legacy-mode settings
 HEALTH_KEYS = {'zero_valid_jobs', 'window_jobs', 'min_valid_rate'}
 PROBLEM_ENV = {'circuit': 'science_placement', 'erdos': 'erdos_min_overlap', 'ahc': 'science_ahc',
-               'kakeya': 'kakeya_thin_triangles'}
+               'kakeya': 'kakeya_thin_triangles', 'qubit': 'science_routing'}
 
 # TTD_ENV -> (module, class): the same map as tpu/run_ttd_ensemble.py for the problems MOMO runs.
 ENV_CLASSES = {
@@ -857,10 +857,13 @@ def process_environment(spec: dict, envs: dict[str, dict] | None = None) -> tupl
         if spec['models'][m]['kind'] == 'farm_train':
             warnings += check_train_env(m, envs[m], spec['models'][m])
         ttd_env = envs[m].get('TTD_ENV', 'erdos_min_overlap')
-        if spec['problem'] == 'kakeya' and ttd_env != PROBLEM_ENV['kakeya']:     # (older problems: unchanged behaviour)
+        if spec['problem'] in ('kakeya', 'qubit') and ttd_env != PROBLEM_ENV[spec['problem']]:   # (older problems: unchanged behaviour)
             # the env class comes from TTD_ENV, not from 'problem': a mismatch would run another problem's env on these trees
             raise SpecError(f"{m}: client env TTD_ENV {ttd_env!r} does not match problem {spec['problem']!r} "
                             f"(expects {PROBLEM_ENV[spec['problem']]!r})")
+    if spec['problem'] == 'qubit' and env.get('TTD_EVAL_BACKEND') not in ('hybrid', 'farm'):
+        raise SpecError("problem qubit needs TTD_EVAL_BACKEND hybrid|farm in the client environment: 72 routing cases "
+                        "per program must fan out to the qfarms, never grade on the MOMO host")
     if spec['problem'] == 'kakeya' and not env.get('SKYRL_GRADER_HASH_FILES'):
         raise SpecError('problem kakeya needs SKYRL_GRADER_HASH_FILES (the slim kakeya list) in the client environment: '
                         'without it the local grader hash covers all of tpu/science and matches no kkfarm')
@@ -877,7 +880,7 @@ def process_environment(spec: dict, envs: dict[str, dict] | None = None) -> tupl
     return env, info, warnings
 
 
-PREFLIGHT_FAMILY = {'kakeya': 'kakeya', 'erdos': 'math'}
+PREFLIGHT_FAMILY = {'kakeya': 'kakeya', 'erdos': 'math', 'qubit': 'routing'}
 
 
 def grading_preflight(problem: str, environ=os.environ, get=None) -> dict:
