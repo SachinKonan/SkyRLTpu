@@ -486,6 +486,12 @@ def main():
                                  f"single NUMA nodes with {sorted(per_node.values())} whole pool cores")
             ray_cpus = len(pool['grading']) + config.ray_service_cpus(rank)
             ray_memory = [f"--memory={pool['memory_gib'] * 1024 ** 3}"]
+            if split:
+                # The JS grade tasks (num_cpus 1, memory 1 GiB each, one per chip) are not pool grades: give Ray room for
+                # them on top of the pool, or a full pool (every CPU and GiB taken by routing cases) would starve them.
+                js = config.grading_families['janestreet']
+                ray_cpus += js['slots_per_host'] * js['cpus']
+                ray_memory = [f"--memory={(pool['memory_gib'] + js['slots_per_host'] * js['memory_gib']) * 1024 ** 3}"]
             emit(log, "grading_pool_installed", rank=rank, grading_cpus=len(pool['grading']),
                  service_cpus=pool['service'], memory_gib=pool['memory_gib'], ray_cpus=ray_cpus)
         else:
