@@ -91,6 +91,10 @@ def build(profile, output, *, _executor_only=False, direct=False):
                      "select_v5p_32_topology.py"):
             selector = repo / "tpu/swarm" / name
             bundle.add(selector, arcname=str(selector.relative_to(repo)))
+        # MOMO block runner (python -m tpu.momo.cli on a generation host next to local_notrain --driver ingress).
+        # Pure Python, imported by nothing else in the bundle.
+        for path in sorted((repo / "tpu/momo").glob("*.py")):
+            bundle.add(path, arcname=str(path.relative_to(repo)), recursive=False)
         if config.grading_families:
             # Ray graders on farms and trainer hosts import these by reference
             # from $code; farms have no science preamble for AC2-only grading.

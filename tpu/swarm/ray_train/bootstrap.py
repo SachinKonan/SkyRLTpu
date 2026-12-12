@@ -60,7 +60,9 @@ def workload_resources(config, rank):
     if config.inference_only_ranks is not None and rank not in config.inference_only_ranks:
         # An omitted TPU key enables Ray's automatic hardware detection.
         return {"TPU": 0}
-    tokens = {f"grading_{name}": families[name]["slots_per_host"] for name in ("math", "kakeya") if name in families}
+    served = (("math", "kakeya") if not config.trainer_serves_grading else
+              tuple(name for name in families if name != "placement"))
+    tokens = {f"grading_{name}": families[name]["slots_per_host"] for name in served if name in families}
     if tokens:
         # Trainer hosts bound local sandbox grading (AC2/Erdős math, Kakeya) by the same slot tokens.
         return {"TPU": config.chips_per_host, **tokens}
@@ -230,11 +232,57 @@ def memory_limit(cgroup_root=Path("/sys/fs/cgroup")):
     return int(Path("/proc/meminfo").read_text().split("MemTotal:")[1].split()[0]) * 1024
 
 
+UV_ARCHIVE = os.environ.get("SKYRL_UV_ARCHIVE", "gs://sk7524-tinker-tpu-us-east5/tools/uv-0.13.12-x86_64-linux.tgz")
+UV_ARCHIVE_SHA256 = os.environ.get("SKYRL_UV_ARCHIVE_SHA256",
+                                   "c5c2f83bafdafa8ee4933be6787d712ec542530706720803886a2f322a34b553")
+
+
+def ensure_uv(home=None, run=subprocess.run):
+    """Return a usable uv, installing uv 0.13.12 into ~/.local/bin from same-region GCS when it is missing.
+
+    Flex grants nobody adopted never get pool setup, so uv is absent and every farm died at bootstrap
+    (12-03 blys, 12-11 v5p 2z2c / v5p-16). ~/.local/bin is put on PATH so every later bare "uv" call finds it."""
+    import shutil
+    import tarfile
+    import tempfile
+    home = Path(home or os.path.expanduser("~"))
+    local = home / ".local/bin"
+    if str(local) not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = str(local) + os.pathsep + os.environ.get("PATH", "")
+    found = shutil.which("uv")
+    if found:
+        return found
+    local.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = Path(tmp) / "uv.tgz"
+        for tool in (["gcloud", "storage", "cp", "-q", UV_ARCHIVE, str(archive)], ["gsutil", "-q", "cp", UV_ARCHIVE, str(archive)]):
+            try:
+                if run(tool, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0 and archive.exists():
+                    break
+            except FileNotFoundError:
+                continue
+        if not archive.exists():
+            raise RuntimeError(f"uv missing and {UV_ARCHIVE} could not be fetched")
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != UV_ARCHIVE_SHA256:
+            raise RuntimeError("uv archive sha256 mismatch")
+        with tarfile.open(archive) as tar:
+            for member in tar.getmembers():
+                if member.name in ("uv", "uvx") and member.isfile():
+                    tar.extract(member, local)
+                    os.chmod(local / member.name, 0o755)
+    found = shutil.which("uv")
+    if not found:
+        raise RuntimeError("uv install did not produce an executable")
+    print(f"bootstrap: installed uv into {local}", flush=True)
+    return found
+
+
 def ensure_controller_runtime(root, initial_behavior=False, runtime=None):
     """Reuse or finish an environment while the caller holds owner.lock.
 
     ``runtime`` is a prebuilt environment (Config.controller_env) for hosts that cannot install one."""
     runtime = Path(runtime) if runtime else root / "envs/controller"
+    ensure_uv()
     python = runtime / "bin/python"
     marker = runtime / ".complete"
     identity = "python3.12-ray2.58-serve-grading-v5-cvxpy-tqdm-sympy-matplotlib"
@@ -270,6 +318,7 @@ def main():
     parser.add_argument("config")
     parser.add_argument("--runtime-ready", action="store_true")
     args = parser.parse_args()
+    ensure_uv()   # before any bare "uv" call (controller env, trainer/serving venvs): self-heal unadopted flex hosts
     config = Config.load(args.config)
     host_sized = config.grading_host_sized
     if host_sized:

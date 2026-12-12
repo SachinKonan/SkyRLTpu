@@ -37,8 +37,33 @@ def contract():
                 layout_trials=20, routing_trials=20, gemini_targets=GEMINI_TARGETS)
 
 
+# parallel-v3: one grading request per suite case. Each request compiles the candidate in its own box, then
+# routes and verifies that one case (SimpleTES fast mode: 4 layout x 4 routing trials); the client aggregates.
+CASE_VERSION = 'parallel-v3'
+CASE_PROGRAM_CPUS = 1
+CASE_PROGRAM_GIB = 4
+CASE_TRIALS = 4
+CASE_SECONDS = 450
+CASE_OUTER_SECONDS = 480
+
+
+def case_contract():
+    return dict(version=CASE_VERSION, program_cpus=CASE_PROGRAM_CPUS, program_memory_gib=CASE_PROGRAM_GIB,
+                case_memory_gib=CASE_GIB, candidate_seconds=CASE_SECONDS, outer_seconds=CASE_OUTER_SECONDS,
+                layout_trials=CASE_TRIALS, routing_trials=CASE_TRIALS, gemini_targets=GEMINI_TARGETS)
+
+
+def selected(evaluator):
+    """The resource contract a SCIENCE_ROUTING_EVALUATOR value requests (None: serial-v1)."""
+    return {VERSION: contract, CASE_VERSION: case_contract}.get(evaluator, lambda: None)()
+
+
+def per_case(value):
+    return bool(value) and value.get('version') == CASE_VERSION
+
+
 def validate_request(value):
-    if value != contract():
+    if value not in (contract(), case_contract()):
         raise ValueError('routing resource contract mismatch')
 
 

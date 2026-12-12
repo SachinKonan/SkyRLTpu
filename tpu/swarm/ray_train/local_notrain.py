@@ -12,6 +12,38 @@ grades every candidate on the leased farms (no local grading pool).
 ``--driver simpletes`` runs the inference-only SimpleTES baseline instead of the
 bootstrap + frozen client, on the same ingress, leases and grading transport
 (tpu.simpletes.local_driver, imported from ``--simpletes-root``).
+
+``--driver ingress`` runs only the ingress, the farm lease loop and the reservation
+heartbeat for ONE (model, adapter): no bootstrap, no client child. With
+``--adapter-tar`` it uploads that adapter exactly as the frozen client does
+(same lora name ``frozen-<sha16>``, same retry rules), then writes
+``<run>/ingress-ready.json`` (url, instance, lora name, sha256) and the client
+environment a frozen client would get (``<run>/ingress-client-env.json``, mode
+0600) for an external driver (tpu.momo) to use, and blocks until SIGTERM. The
+reservation is closed (leases released) on exit and the ready file removed.
+It does not wait for a first farm, and its ingress takes no admission lease
+(external_pool_admission_lease off): farms are leased only inside the sampling
+phases the driver opens (/skyrl/v1/borrowing/begin ... end), i.e. only while the
+driver has jobs for this adapter.
+
+``--driver ingress --adapter-tars A B C`` is the MODEL-level ingress (tpu.momo
+models.<m>.ingress 'model'): one ingress for all of a model's adapters. Its
+inference.max_loras becomes the number of tars, it commits every tar
+(``frozen-<sha16>`` each), leases only farms that advertise that many LoRA
+slots, publishes ALL the adapters on each farm it leases and serves a farm
+only once all of them are attested there. Requests name their adapter; the
+ingress balances them over its farms. The ready file lists the adapters
+(``adapters``: lora name, sha256, tar).
+
+``--adapter-spare-slots 1`` (tpu.momo MOMO-train): inference.max_loras = tars + 1,
+so only farms with that many LoRA slots (farm profile inference.max_loras = the
+model's adapters + 1) are leased. A new version of one adapter (an upload with
+previous_lora_name) is then swapped MAKE-BEFORE-BREAK: every leased farm loads
+it into the spare slot while it keeps serving everything, serves new groups of
+it from the load on, and unloads the old version once its groups in flight are
+done; nothing is drained and no farm leaves the pool. A second replacement that
+finds the spare slot occupied waits for it. Without a spare slot the swap is in
+place: each farm lets ALL its groups finish first.
 """
 import argparse
 import json
@@ -147,6 +179,8 @@ def child_environment(config, root, args, gcs):
         # borrows farms with it; phases are adapter phases, not base-model ones.
         env['TTD_FROZEN_ADAPTER_TAR'] = str(args.adapter_tar)
         env.pop('SKYRL_BORROWING_BASE_MODEL', None)  # a profile value would force base-model phases
+    elif getattr(args, 'adapter_tars', None):
+        env.pop('SKYRL_BORROWING_BASE_MODEL', None)  # model-level ingress: adapter phases, the driver names each
     else:
         env['SKYRL_BORROWING_BASE_MODEL'] = '1'
     env.pop('TINKER_BASE_URL', None)
@@ -189,6 +223,35 @@ class Run:
     def report(self, event, **fields):
         emit(self.log, event, run_id=self.config.run_id, **fields)
 
+    def ingress_config(self):
+        """The profile config with this runner's ingress-only overrides (never the bootstrap contract)."""
+        raw = self.config.to_dict()
+        if self.args.farm_group_cap:
+            # Ingress-only: groups in flight per leased farm. The bootstrap
+            # contract hashes the profile config, so the profile keeps its value.
+            raw['inference']['external_pool_max_concurrent_requests'] = self.args.farm_group_cap
+            self.report('farm_group_cap', groups_per_farm=self.args.farm_group_cap,
+                        profile=self.config.inference.external_pool_max_concurrent_requests)
+        if self.args.driver == 'ingress':
+            # The external driver opens a sampling phase only while it has jobs for this adapter: hold no farm
+            # outside one (no admission lease), so an adapter MOMO is not using leaves its farms to others.
+            raw['inference']['external_pool_admission_lease'] = False
+        tars = getattr(self.args, 'adapter_tars', None)
+        if tars:
+            # Model-level ingress: every tar stays committed here and resident on each leased farm.
+            # --adapter-spare-slots N: N more slots than adapters, here and (so) on every farm it leases; with one
+            # spare a replaced adapter is swapped make-before-break (serving.Ingress.replace_adapter_hot).
+            spare = int(getattr(self.args, 'adapter_spare_slots', 0) or 0)
+            raw['inference']['max_loras'] = max(len(tars) + spare, raw['inference'].get('max_loras', 1))
+            self.report('model_ingress', adapters=len(tars), spare_slots=spare,
+                        max_loras=raw['inference']['max_loras'])
+        if self.args.farm_target:
+            # Ingress-only, like the group cap: farms this run may lease at once.
+            raw['inference']['external_pool_target_leases'] = self.args.farm_target
+            self.report('farm_target_override', leases=self.args.farm_target,
+                        profile=self.config.inference.external_pool_target_leases)
+        return raw
+
     def start_ingress(self):
         # This host is shared: the run's Ray cluster accepts only its own token,
         # which the bootstrap and client inherit through the environment.
@@ -209,18 +272,7 @@ class Run:
         self.gcs = ray.get_runtime_context().gcs_address
         catalog = Catalog.options(name='inference-catalog').remote([], self.config.inference.restart_limit)
         serve.start(proxy_location='HeadOnly', http_options={'host': '127.0.0.1', 'port': self.config.ports.inference})
-        raw = self.config.to_dict()
-        if self.args.farm_group_cap:
-            # Ingress-only: groups in flight per leased farm. The bootstrap
-            # contract hashes the profile config, so the profile keeps its value.
-            raw['inference']['external_pool_max_concurrent_requests'] = self.args.farm_group_cap
-            self.report('farm_group_cap', groups_per_farm=self.args.farm_group_cap,
-                        profile=self.config.inference.external_pool_max_concurrent_requests)
-        if self.args.farm_target:
-            # Ingress-only, like the group cap: farms this run may lease at once.
-            raw['inference']['external_pool_target_leases'] = self.args.farm_target
-            self.report('farm_target_override', leases=self.args.farm_target,
-                        profile=self.config.inference.external_pool_target_leases)
+        raw = self.ingress_config()
         serve.run_many([serve.RunTarget(target=Ingress.bind(raw, [], catalog, []),
                                         name='skyrl-training')],
                        wait_for_ingress_deployment_creation=False, wait_for_applications_running=False)
@@ -332,6 +384,19 @@ class Run:
                 self.report('farm_admission_pending', reason=type(exc).__name__)
             self.stopping.wait(5)
         raise RuntimeError('farm admission interrupted')
+
+    def open_reservation(self):
+        """--driver ingress: start the run reservation (run watchdog + lease reconcile loop) without waiting for a
+        farm. With no admission lease nothing is leased until the driver begins a sampling phase."""
+        while not self.stopping.is_set():
+            try:
+                status = self.reservation('acquire', self.config.inference.external_pool_prepare_timeout + 5)
+                self.report('reservation_opened', held=status.get('held', []), target=status.get('target'))
+                return
+            except (httpx.HTTPError, ValueError) as exc:
+                self.report('reservation_open_pending', reason=type(exc).__name__)
+            self.stopping.wait(5)
+        raise RuntimeError('reservation interrupted')
 
     def heartbeat(self):
         last_report = 0.0
@@ -482,6 +547,77 @@ class Run:
                 continue
             self.report('stray_child_killed', child_pid=pid)
 
+    def upload_adapter(self, deadline_seconds=1800.0, tar=None):
+        """--driver ingress: commit the frozen adapter to this ingress as the frozen client does
+        (ttt_discover.rl.ensemble._frozen_adapter_client): lora name frozen-<sha16>, transport errors and 5xx
+        retry up to 30 min, any 4xx fails. Re-uploading the same adapter later (by the driver) is accepted."""
+        import hashlib
+        tar = tar or self.args.adapter_tar
+        h = hashlib.sha256()
+        with open(tar, 'rb') as f:   # no hashlib.file_digest: the controller env may be < 3.11
+            for block in iter(lambda: f.read(1 << 20), b''):
+                h.update(block)
+        digest = h.hexdigest()
+        name = f'frozen-{digest[:16]}'
+        deadline, delay = time.monotonic() + deadline_seconds, 5.0
+        while True:
+            try:
+                with open(tar, 'rb') as stream:
+                    response = httpx.post(self.url + '/skyrl/v1/upload_lora_adapter', params={'lora_name': name},
+                                          headers={'X-Adapter-SHA256': digest, 'Content-Type': 'application/x-tar'},
+                                          content=stream, timeout=1800.0)
+                if response.status_code < 500:
+                    if response.status_code >= 400:
+                        raise RuntimeError(f'frozen adapter upload rejected {response.status_code}: '
+                                           f'{response.text[:300]}')
+                    break
+                reason = f'{response.status_code} {response.text[:200]}'
+            except httpx.TransportError as exc:
+                reason = f'{type(exc).__name__}: {exc}'
+            if time.monotonic() > deadline or self.stopping.is_set():
+                raise RuntimeError(f'frozen adapter upload kept failing: {reason}')
+            self.report('adapter_upload_retry', reason=reason[:300], delay=delay)
+            self.stopping.wait(delay)
+            delay = min(60.0, delay * 2)
+        receipt = response.json()
+        if receipt.get('sha256') != digest or receipt.get('lora_name') != name:
+            raise RuntimeError(f'ingress acknowledged {receipt!r}, expected {name} / {digest}')
+        self.report('adapter_committed', lora_name=name, sha256=digest, adapter_tar=str(tar))
+        return name, digest
+
+    def ingress_only(self):
+        """--driver ingress: publish the ready ingress for an external driver and hold it until SIGTERM."""
+        lora_name = digest = None
+        adapters = []
+        if self.args.adapter_tar:
+            lora_name, digest = self.upload_adapter()
+        for tar in getattr(self.args, 'adapter_tars', None) or []:
+            name, sha = self.upload_adapter(tar=tar)
+            adapters.append(dict(lora_name=name, sha256=sha, adapter_tar=str(tar)))
+        env = child_environment(self.config, self.root, self.args, self.gcs)
+        env_path = self.run / 'ingress-client-env.json'
+        tmp = env_path.with_suffix('.tmp')
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump(env, f)
+        os.replace(tmp, env_path)
+        ready = dict(url=self.url, instance=self.instance, run_id=self.config.run_id, model=self.config.model,
+                     port=self.config.ports.inference, lora_name=lora_name, sha256=digest,
+                     adapter_tar=str(self.args.adapter_tar) if self.args.adapter_tar else None,
+                     client_env=str(env_path), pid=os.getpid(), time=time.time())
+        if adapters:
+            ready['adapters'] = adapters
+        tmp = self.ready_path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(ready, indent=1))
+        os.replace(tmp, self.ready_path)
+        self.report('ingress_ready', **{k: v for k, v in ready.items() if k not in ('time', 'run_id', 'pid')})
+        while not self.stopping.wait(30):
+            pass
+
+    @property
+    def ready_path(self):
+        return self.run / 'ingress-ready.json'
+
     def main(self):
         signal.signal(signal.SIGTERM, self.stop)
         signal.signal(signal.SIGINT, self.stop)
@@ -490,9 +626,14 @@ class Run:
             self.reap_strays()
             self.start_ingress()
             threading.Thread(target=self.push_farms, name='farms', daemon=True).start()
-            self.admit()
+            if self.args.driver == 'ingress':
+                self.open_reservation()
+            else:
+                self.admit()
             threading.Thread(target=self.heartbeat, name='heartbeat', daemon=True).start()
-            if self.args.driver == 'simpletes':
+            if self.args.driver == 'ingress':
+                self.ingress_only()
+            elif self.args.driver == 'simpletes':
                 if not self.stopping.is_set():
                     threading.Thread(target=self.watch_progress, name='progress', daemon=True).start()
                     self.execute('simpletes', [str(self.args.python), '-m', 'tpu.simpletes.local_driver',
@@ -512,6 +653,9 @@ class Run:
         finally:
             self.stopping.set()
             self.reap_child()
+            if self.args.driver == 'ingress':
+                # A driver must never pick up a stale ready file for an ingress that is going away.
+                self.ready_path.unlink(missing_ok=True)
             if self.instance:
                 try:
                     self.reservation('close', self.config.inference.external_pool_release_timeout + 5)
@@ -540,6 +684,12 @@ def main():
     parser.add_argument('--num-epochs', type=int, help='Total client steps (overrides the profile NUM_EPOCHS)')
     parser.add_argument('--adapter-tar', type=Path,
                         help='Frozen saved adapter (HF-PEFT tar from npz_to_peft.py) instead of the base model')
+    parser.add_argument('--adapter-tars', type=Path, nargs='+',
+                        help='--driver ingress only: the MODEL-level ingress. All these saved adapters stay '
+                             'committed and resident on every leased farm (farm inference.max_loras >= their number)')
+    parser.add_argument('--adapter-spare-slots', type=int, default=0,
+                        help='with --adapter-tars: LoRA slots beyond the tars (farms must advertise tars + this). 1 = '
+                             'a replaced adapter (tpu.momo MOMO-train) loads next to the old one, with no drain')
     parser.add_argument('--yield-to-trainers', action='store_true',
                         help='Low priority: use only spare farms of this model and hand them back to any trainer '
                              'generating below its share (reads trainer state from the discovery registry)')
@@ -556,11 +706,18 @@ def main():
                              'for the local ingress only)')
     parser.add_argument('--stall-seconds', type=float, default=3 * 3600,
                         help='Stop the client after this long holding a ready farm with no generation or grading')
-    parser.add_argument('--driver', choices=('ttd', 'simpletes'), default='ttd',
-                        help='ttd: bootstrap + frozen RQ4 client; simpletes: the SimpleTES baseline')
+    parser.add_argument('--driver', choices=('ttd', 'simpletes', 'ingress'), default='ttd',
+                        help='ttd: bootstrap + frozen RQ4 client; simpletes: the SimpleTES baseline; ingress: only '
+                             'the ingress + leases for one (model, adapter), for an external driver (tpu.momo)')
     parser.add_argument('--simpletes-spec', type=Path, help='SimpleTES spec JSON (--driver simpletes)')
     parser.add_argument('--simpletes-root', type=Path, help='Tree providing tpu/simpletes and third_party/simpletes')
     args = parser.parse_args()
+    if args.adapter_tars and (args.driver != 'ingress' or args.adapter_tar):
+        parser.error('--adapter-tars needs --driver ingress and excludes --adapter-tar')
+    if args.adapter_spare_slots and (not args.adapter_tars or args.adapter_spare_slots < 0):
+        parser.error('--adapter-spare-slots needs --adapter-tars and a positive number')
+    if args.adapter_tars and len({p.resolve() for p in args.adapter_tars}) != len(args.adapter_tars):
+        parser.error('--adapter-tars lists a tar twice')
     if args.driver == 'simpletes' and not (args.simpletes_spec and args.simpletes_root):
         parser.error('--driver simpletes needs --simpletes-spec and --simpletes-root')
     sys.exit(Run(args).main())

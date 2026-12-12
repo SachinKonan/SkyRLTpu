@@ -1,4 +1,5 @@
-"""Compile once; run four independently limited and verified cases at a time."""
+"""Compile once; run four independently limited and verified cases at a time (parallel-v2), or one case per
+grading request (parallel-v3: evaluate_case on the grader, aggregate_cases on the client)."""
 import argparse
 import hashlib
 import json
@@ -13,10 +14,11 @@ import time
 
 from .isolation import Limits, python_mounts, run
 from .routing_resources import CASE_CPUS, CASE_GIB, CASE_WORKERS, COORDINATOR_GIB, PROGRAM_GIB, CANDIDATE_SECONDS, contract, RoutingInfrastructureError
+from .routing_resources import CASE_PROGRAM_CPUS, CASE_PROGRAM_GIB, CASE_SECONDS, CASE_TRIALS, case_contract
 from .routing import scaffold, verify
 from .contracts import rust_literal
 from .cgroup_limits import envelope, metrics as memory_metrics
-from .rewards import qubit, valid
+from .rewards import FLOOR, invalid, qubit, valid
 
 
 def cpu_seconds():
@@ -174,15 +176,16 @@ class CaseUnits:
 
 def case(request):
     started = time.monotonic(); deadline = request['deadline']; work = Path(request['work'])
+    trials = str(request.get('trials', 20)); cpus = request.get('cpus', CASE_CPUS)
     work.mkdir(); out = work/'out';out.mkdir(); root=Path(request['root']); suite=Path(request['suite'])
     mounts=python_mounts(sys.executable)
     route_started=time.monotonic()
     run(['/router','--suite',str(suite),'--out','/work/results.json'],
-        limits=Limits(remaining(deadline), CASE_GIB, cpus=CASE_CPUS), log=work/'route.log',
+        limits=Limits(remaining(deadline), CASE_GIB, cpus=cpus), log=work/'route.log',
         readonly=mounts+[(root/'python',root/'python'),(Path(request['binary']),'/router'),(suite,suite)],
         writable=[(out,'/work')],env=dict(PYTHONHOME=mounts[-1][0],
         PYTHONPATH=str(Path(sys.executable).parent.parent/'lib/python3.11/site-packages'),
-        QUBIT_ROUTING_LAYOUT_TRIALS='20',QUBIT_ROUTING_ROUTING_TRIALS='20',
+        QUBIT_ROUTING_LAYOUT_TRIALS=trials,QUBIT_ROUTING_ROUTING_TRIALS=trials,
         OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',MKL_NUM_THREADS='1',NUMEXPR_NUM_THREADS='1'))
     route_seconds=time.monotonic()-route_started
     fd=os.open(out/'results.json',os.O_RDONLY|os.O_NOFOLLOW)
@@ -199,6 +202,30 @@ def case(request):
     return result
 
 
+def build(source, *, root, work, python, cargo_home, rustup_home, target_cache, suite, deadline, cpus, jobs, memory_gib):
+    """Private workspace, one pinned suite file per case, and the candidate's router binary in work/target."""
+    # Preparation and compilation consume the same deadline as cases.
+    rust=work/'rust';shutil.copytree(root/'rust',rust,ignore=shutil.ignore_patterns('target','.cargo_target'))
+    target=work/'target';shutil.copytree(target_cache,target);remaining(deadline)
+    (rust/'router_core/src/candidate.rs').write_text(scaffold(root,rust_literal(source)))
+    from .routing_suite import select_suite,manifest
+    original=select_suite(root,work,'full',suite)
+    if hashlib.sha256(original.read_bytes()).hexdigest()!=manifest()['suite_sha256']:
+        raise ValueError('parallel routing requires the pinned full suite')
+    specs=split_suite(original,work/'specs')
+    if [name for name,_ in specs]!=[c['id'] for c in manifest()['cases']]:
+        raise ValueError('parallel routing canonical case order differs from pinned manifest')
+    mounts=python_mounts(python);cargo=Path(cargo_home).resolve();rustup=Path(rustup_home).resolve()
+    readonly=mounts+[(rustup,rustup)]+[(cargo/n,cargo/n) for n in ('bin','registry','git') if (cargo/n).exists()]
+    build_started=time.monotonic()
+    build_seconds=run([str(cargo/'bin/cargo'),'build','--offline','--locked','--release',f'-j{jobs}','-p','router_cli'],
+        limits=Limits(remaining(deadline), memory_gib, cpus=cpus),log=work/'build.log',
+        readonly=readonly,writable=[(work,'/work')],cwd='/work/rust',env=dict(CARGO_HOME=str(cargo),
+        RUSTUP_HOME=str(rustup),PYO3_PYTHON=str(python),CARGO_TARGET_DIR='/work/target',
+        CARGO_NET_OFFLINE='true',CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER='/usr/bin/gcc',PATH=f'{cargo}/bin:/usr/bin:/bin'))
+    return specs,build_started,build_seconds
+
+
 def _evaluate(source, *, root, work, python, cargo_home, rustup_home, target_cache,
              seconds=CANDIDATE_SECONDS, case_workers=CASE_WORKERS, routing_suite='full', suite=None):
     if case_workers not in (1, CASE_WORKERS): raise ValueError('case workers must be one (paired benchmark) or four')
@@ -210,25 +237,9 @@ def _evaluate(source, *, root, work, python, cargo_home, rustup_home, target_cac
     if len(cpus)!=10: raise RuntimeError('parallel routing requires an exact ten-CPU program allocation')
     from .unit import inside
     groups=CaseUnits(cpus) if inside() else CaseGroups(cpus)
-    # Preparation and compilation consume the same deadline as cases.
-    rust=work/'rust';shutil.copytree(root/'rust',rust,ignore=shutil.ignore_patterns('target','.cargo_target'))
-    target=work/'target';shutil.copytree(target_cache,target);remaining(deadline)
-    (rust/'router_core/src/candidate.rs').write_text(scaffold(root,rust_literal(source)))
-    from .routing_suite import select_suite,manifest
-    original=select_suite(root,work,'full',suite)
-    if hashlib.sha256(original.read_bytes()).hexdigest()!=manifest()['suite_sha256']:
-        raise ValueError('parallel routing requires the pinned full suite')
-    specs=split_suite(original,work/'specs');expected=[name for name,_ in specs]
-    if expected!=[c['id'] for c in manifest()['cases']]:
-        raise ValueError('parallel routing canonical case order differs from pinned manifest')
-    mounts=python_mounts(python);cargo=Path(cargo_home).resolve();rustup=Path(rustup_home).resolve()
-    readonly=mounts+[(rustup,rustup)]+[(cargo/n,cargo/n) for n in ('bin','registry','git') if (cargo/n).exists()]
-    build_started=time.monotonic()
-    build_seconds=run([str(cargo/'bin/cargo'),'build','--offline','--locked','--release','-j8','-p','router_cli'],
-        limits=Limits(remaining(deadline), PROGRAM_GIB, cpus=10),log=work/'build.log',
-        readonly=readonly,writable=[(work,'/work')],cwd='/work/rust',env=dict(CARGO_HOME=str(cargo),
-        RUSTUP_HOME=str(rustup),PYO3_PYTHON=str(python),CARGO_TARGET_DIR='/work/target',
-        CARGO_NET_OFFLINE='true',CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER='/usr/bin/gcc',PATH=f'{cargo}/bin:/usr/bin:/bin'))
+    specs,build_started,build_seconds=build(source,root=root,work=work,python=python,cargo_home=cargo_home,
+        rustup_home=rustup_home,target_cache=target_cache,suite=suite,deadline=deadline,cpus=10,jobs=8,memory_gib=PROGRAM_GIB)
+    expected=[name for name,_ in specs];target=work/'target'
     groups.begin_cases(); active={}; results={}; index=0; peaks={}; progress=work/'case-progress.jsonl'
     old_handler=signal.getsignal(signal.SIGTERM)
     def terminate(*_): raise InterruptedError('routing coordinator terminated')
@@ -292,22 +303,81 @@ def _evaluate(source, *, root, work, python, cargo_home, rustup_home, target_cac
         signal.signal(signal.SIGTERM,old_handler)
 
 
-def evaluate(source, **kwargs):
+def _bounded(limit, function, /, *args, **kwargs):
     # Interrupt preparation, compilation and trusted verification as well as
     # subprocess waits. Cleanup is outside the candidate deadline.
-    seconds = kwargs.get('seconds', CANDIDATE_SECONDS)
-    if not 0 < seconds <= CANDIDATE_SECONDS:
-        raise ValueError('invalid shared evaluation deadline')
     old = signal.getsignal(signal.SIGALRM)
     def expire(*_):
         raise TimeoutError('shared routing evaluation deadline exhausted')
     signal.signal(signal.SIGALRM, expire)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
+    signal.setitimer(signal.ITIMER_REAL, limit)
     try:
-        return _evaluate(source, **kwargs)
+        return function(*args, **kwargs)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
+
+
+def evaluate(source, **kwargs):
+    seconds = kwargs.get('seconds', CANDIDATE_SECONDS)
+    if not 0 < seconds <= CANDIDATE_SECONDS:
+        raise ValueError('invalid shared evaluation deadline')
+    return _bounded(seconds, _evaluate, source, **kwargs)
+
+
+def _evaluate_case(source, name, *, root, work, python, cargo_home, rustup_home, target_cache):
+    started=time.monotonic();deadline=started+CASE_SECONDS
+    root,work=Path(root).resolve(),Path(work).resolve();work.mkdir(parents=True,exist_ok=False)
+    if len(os.sched_getaffinity(0))!=CASE_PROGRAM_CPUS:
+        raise RuntimeError(f'per-case routing requires an exact {CASE_PROGRAM_CPUS}-CPU allocation')
+    specs,build_started,build_seconds=build(source,root=root,work=work,python=python,cargo_home=cargo_home,
+        rustup_home=rustup_home,target_cache=target_cache,suite=None,deadline=deadline,
+        cpus=CASE_PROGRAM_CPUS,jobs=CASE_PROGRAM_CPUS,memory_gib=CASE_PROGRAM_GIB)
+    result=case(dict(root=str(root),suite=str(dict(specs)[name]),binary=str(work/'target/release/router_cli'),
+        work=str(work/'case'),deadline=deadline,trials=CASE_TRIALS,cpus=CASE_PROGRAM_CPUS))
+    verified_case(name,result)
+    result['metrics'].update(build_seconds=build_seconds,prepare_seconds=build_started-started,
+        total_seconds=time.monotonic()-started,process_cpu_seconds=cpu_seconds())
+    # A case has no reward of its own (its baseline may be zero SWAPs); the client scores the complete suite.
+    return valid(FLOOR,result['metrics'])
+
+
+def evaluate_case(source, name, **kwargs):
+    """parallel-v3 grader: compile the candidate, then route and verify the one suite case ``name``."""
+    return _bounded(CASE_SECONDS, _evaluate_case, source, name, **kwargs)
+
+
+def aggregate_cases(results):
+    """parallel-v3 client: the candidate's verdict from one evaluate_case result per suite case, in manifest order.
+
+    The reward is parallel-v2's ``aggregate`` over the same verified rows. Any failed case invalidates the
+    candidate; its metrics keep the verified cases and every case's status, like a parallel-v2 failure.
+    """
+    from .routing_suite import manifest
+    expected=[c['id'] for c in manifest()['cases']]
+    if len(results)!=len(expected):raise ValueError('incomplete verified case set')
+    failed=[(name,r) for name,r in zip(expected,results) if r['correctness']!=1]
+    if not failed:
+        result=aggregate(expected,dict(zip(expected,results)))
+        result['metrics'].update(routing_suite='full',resource_contract=case_contract(),
+            layout_trials=CASE_TRIALS,routing_trials=CASE_TRIALS,hardware='cpu',
+            # The per-case cap applies to the slowest case; the sums are the candidate's whole cost.
+            total_seconds=max(r['metrics']['total_seconds'] for r in results),
+            **{key:sum(r['metrics'][key] for r in results)
+               for key in ('build_seconds','solve_seconds','verify_seconds','process_cpu_seconds')})
+        return result
+    name,first=failed[0]
+    # Every case failing the same way is the candidate's own failure (it does not compile): report it once.
+    result=invalid(first['msg'] if len({r['msg'] for _,r in failed})==1 and len(failed)==len(expected)
+                   else f"{name}: {first['msg']}")
+    rows={n:verified_case(n,r) for n,r in zip(expected,results) if r['correctness']==1}
+    errors={n:r['msg'][-240:] for n,r in failed}
+    result['metrics'].update(cases=list(rows.values()),case_errors=errors,case_count=len(rows),
+        case_statuses=[dict(case=n,status='passed' if n in rows else 'deadline_unfinished'
+                            if 'shared routing evaluation deadline' in errors[n] else 'failed') for n in expected],
+        required_case_count=len(expected),completed_cases=len(rows),suite_complete=False,routing_suite='full',
+        resource_contract=case_contract())
+    return result
 
 
 if __name__=='__main__':

@@ -4,6 +4,7 @@
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -46,6 +47,13 @@ def request_error(exc):
     # RayTaskError carries the original cause even when it cannot subclass it.
     cause = exc.cause if isinstance(exc, ray.exceptions.RayTaskError) else exc
     return cause if isinstance(cause, GenerationRequestError) else None
+
+
+# Make-before-break replace: how long the upload waits for the FIRST farm to serve the new version before it
+# answers (the swap itself goes on in the background on every farm; nothing else waits meanwhile). Long, because a
+# replace that finds the spare slot occupied queues until the older version's groups are done; below the client's
+# own upload timeout (tpu.momo: 1800 s).
+HOT_SWAP_FIRST_FARM_SECONDS = float(os.environ.get('SKYRL_HOT_SWAP_FIRST_FARM_SECONDS', '1500'))
 
 
 def adapter_name(name):
@@ -101,6 +109,12 @@ class Catalog:
         if previous:
             self.versions.discard(previous)
         self.versions.add(version)
+
+    def retire(self, version, current=None):
+        """An adapter was unloaded without a replacement (make-before-break: the replaced version's slot is free)."""
+        self.versions.discard(version)
+        if self.version == version:
+            self.version = current
 
     def snapshot(self):
         return dict(fatal_error=self.fatal_error, version=self.version, versions=sorted(self.versions), expected=sorted(self.expected), replicas=list(self.replicas.values()), starts=self.starts,
@@ -202,7 +216,9 @@ class Engine:
             return
         adapter_name(version)
         async with self.lock:
-            if self.version == version:
+            # max_loras > 1: requests alternate between a lease's resident adapters; remember each one checked.
+            known = self.__dict__.setdefault('known_versions', set())
+            if self.version == version or version in known:
                 return
             models = await self.http.get(self.url + "/v1/models")
             models.raise_for_status()
@@ -222,6 +238,8 @@ class Engine:
                 response.raise_for_status()
                 archive.unlink()
             self.version = version
+            if self.config.inference.max_loras > 1:
+                known.add(version)
 
     async def cancel_inflight(self, epoch=None):
         """Disconnect in-flight completions so vLLM aborts the work: every one, or with ``epoch`` only those the
@@ -357,6 +375,12 @@ class Ingress:
         # Tracked generation tasks (a subset of inflight) and why a tracked task was cancelled, for the error the
         # caller sees (cancel_inflight_on_commit / lease cancel_work).
         self.generation_tasks = set()
+        self.generation_models = {}  # generation task -> the model (adapter) its request names
+        # Generation tasks whose HTTP caller went away (they keep running: a disconnect must not hide work from the
+        # drains). A replaced adapter's are cancelled at once: nobody is left to take a group of retired weights.
+        self.abandoned = set()
+        # Farm: adapters the lease unloaded whose engine unload is not confirmed on every engine yet (retried).
+        self.pending_unloads = set()
         # Each engine cancel we issue targets the current epoch and starts a new one; requests carry their
         # admission epoch to the engine (CANCEL_EPOCH_KEY), so only requests of a cancelled epoch are clean cancels.
         # Seeded from the clock, +1 per cancel: monotonic across ingress restarts, so an abandoned cancel_inflight(epoch)
@@ -367,6 +391,7 @@ class Ingress:
         # Bounds (instance attributes: Serve pickles this class with a copy of the module globals).
         self.engine_cancel_timeout_s = ENGINE_CANCEL_TIMEOUT_S
         self.commit_drain_timeout_s = COMMIT_DRAIN_TIMEOUT_S
+        self.hot_swap_first_farm_s = HOT_SWAP_FIRST_FARM_SECONDS
         self.cancel_reasons = {}
         from .generation_jobs import GenerationJobs
         # Acknowledged, polled generation (/skyrl/v1/generation/*); same admission as /v1/completions.
@@ -398,6 +423,10 @@ class Ingress:
         if self.config.inference_only and self.config.grading_families:
             from .grading_service import GradingService
             self.grading = GradingService(self.config, inference_ips, report)
+        elif self.config.trainer_serves_grading:
+            # MOMO-train trainer: its hosts' grading pools serve the shared grading list like a farm's.
+            from .grading_service import GradingService, grading_node_ips
+            self.grading = GradingService(self.config, grading_node_ips(self.config.grading_families), report)
         self.scheduler = None
         if self.config.inference.external_pool_scheduler:
             from .hybrid_scheduler import HybridScheduler
@@ -417,6 +446,8 @@ class Ingress:
                     if os.environ.get('SKYRL_FARM_REGISTRY'):
                         self.borrower.path_check = registry_path_check(os.environ['SKYRL_FARM_REGISTRY'])
                     self.borrower.start_reclaim()
+                if hasattr(self.borrower, 'pending_for'):
+                    self.borrower.pending_for = self.requests_naming
                 if hasattr(self.borrower, 'demand'):
                     # Generation-scoped leases follow outstanding remote generation work.
                     scheduler = self.scheduler
@@ -426,6 +457,10 @@ class Ingress:
                 self.scheduler = HybridScheduler(len(self.engines), self.config.inference.external_pool_max_concurrent_requests,
                     lambda: bool(self.borrower and self.borrower.lease and self.borrower._eligible(self.borrower.lease)),
                     report)
+
+    def requests_naming(self, model):
+        """Generation requests on this ingress (queued or running) that name ``model``."""
+        return sum(1 for task, named in self.generation_models.items() if named == model and not task.done())
 
     def require_lease(self, lease_id, *, allow_expired=False):
         if self.quarantined:
@@ -623,6 +658,11 @@ class Ingress:
         lease = self.lease
         version = lease["adapter_name"] if lease else None
         identity = lease["adapter_sha256"] if lease else None
+        # Every adapter committed under this lease (name -> sha256). A single-adapter lease has exactly
+        # {version: identity}; a multi-adapter lease (max_loras > 1) is ready only with ALL of them on every engine.
+        wanted = dict(lease.get("adapters") or {}) if lease else {}
+        if identity:
+            wanted.setdefault(version, identity)
 
         async def probe(url):
             try:
@@ -631,7 +671,8 @@ class Ingress:
                 if identity:
                     response = await self.http.get(url + "/skyrl/v1/adapter_status", timeout=5)
                     response.raise_for_status()
-                    return response.json().get("adapters", {}).get(version) == identity
+                    loaded = response.json().get("adapters", {})
+                    return all(loaded.get(name) == sha for name, sha in wanted.items())
                 return False
             except (httpx.HTTPError, ValueError, AttributeError):
                 return False
@@ -657,7 +698,8 @@ class Ingress:
             state = "ready" if ready == len(self.engine_urls) else "degraded"
         return dict(generation_protocol=1, lease_id=lease["lease_id"] if lease else None,
                     owner_run=lease["owner_run"] if lease else None,
-                    adapter_name=version, adapter_sha256=identity,
+                    adapter_name=version, adapter_sha256=identity, adapters=wanted,
+                    max_loras=self.config.inference.max_loras,
                     expires_at=lease["expires_at"] if lease else None,
                     ready_engines=ready, expected_engines=len(self.engine_urls), state=state)
 
@@ -722,7 +764,7 @@ class Ingress:
                     check_cancelled()
                     self.lease_waiters.pop(owner, None)
                     self.lease = dict(lease_id=uuid.uuid4().hex, owner_run=owner, acquire_id=acquire_id,
-                                      adapter_name=None, adapter_sha256=None, releasing=False,
+                                      adapter_name=None, adapter_sha256=None, adapters={}, releasing=False,
                                       deadline=time.monotonic() + ttl, expires_at=time.time() + ttl)
                 return await self.lease_status()
         except HTTPException:
@@ -804,6 +846,14 @@ class Ingress:
             result['acquire_protocol'] = 1
         if self.config.inference.external_pool_attestation:
             result['capabilities'] = await self.capabilities()
+        if self.hot_swap_ingress():
+            result['adapter_hot_swap'] = True
+            # > 0: an adapter is replaced make-before-break. Per farm, result['leases'][i] names 'adapters' (the
+            # current versions it serves), 'draining_adapters' (replaced versions still loaded there -> groups in
+            # flight) and 'loading_adapters'; adapter_draining: replaced versions with requests still on this ingress.
+            result['adapter_spare_slots'] = self.spare_lora_slots()
+            result['adapter_draining'] = {name: count for name in sorted(self.retired)
+                                          if (count := self.requests_naming(name))}
         if self.remote_only:
             result['remote_only'] = True
             result['leases'] = result['borrowing'].get('leases', [])
@@ -851,7 +901,8 @@ class Ingress:
             raise HTTPException(400, "TPU backend does not support per-request seeds")
         self.require_lease(lease_id)
         if (self.config.inference.require_lease and payload.get("model") not in self.config.served_models
-                and payload.get("model") != self.lease["adapter_name"]):
+                and payload.get("model") != self.lease["adapter_name"]
+                and payload.get("model") not in (self.lease.get("adapters") or {})):
             raise HTTPException(409, "adapter has not been verified for this lease")
         if self.updating or payload.get("model") not in self.versions | set(self.config.served_models):
             raise HTTPException(409, "adapter update in progress or uncommitted model")
@@ -877,7 +928,9 @@ class Ingress:
             if offered != wanted:
                 raise HTTPException(409, 'contract mismatch: serving compatibility hash')
         adapter = contract.get('adapter')
-        if adapter and self.lease and adapter not in (self.lease.get('adapter_name'), self.lease.get('adapter_sha256')):
+        held = self.lease.get('adapters') or {} if self.lease else {}
+        if (adapter and self.lease and adapter not in (self.lease.get('adapter_name'), self.lease.get('adapter_sha256'))
+                and adapter not in held and adapter not in held.values()):
             raise HTTPException(409, 'contract mismatch: adapter')
 
     @app.post('/skyrl/v1/generation/submit')
@@ -1030,7 +1083,8 @@ class Ingress:
                     engines=len(self.engines),
                     max_sequences=self.config.inference.max_sequences,
                     prefix_caching=self.config.inference.prefix_caching,
-                    max_loras=self.config.inference.max_loras)
+                    max_loras=self.config.inference.max_loras,
+                    hot_swap=bool(self.config.inference.require_lease and self.config.inference.max_loras > 1))
 
     @app.post('/skyrl/v1/borrowing/reservation')
     async def reservation(self, request: Request):
@@ -1070,6 +1124,11 @@ class Ingress:
             if not model:
                 return {'enabled': True, 'ready': False, 'reason': 'no committed adapter'}
             archive = None if model == self.config.model else self.archives / (adapter_name(model) + '.tar')
+            if archive is not None and self.remote_only and self.config.inference.max_loras > 1:
+                # Model-level ingress (max_loras > 1): the phase publishes EVERY committed adapter on each farm it
+                # leases, and a farm serves only once all of them are attested there (run_borrowing._prepare).
+                # A request names its adapter (payload model); the scheduler picks the farm.
+                archive = {name: self.archives / (adapter_name(name) + '.tar') for name in sorted(self.versions)}
             from .borrowing import BorrowingProtocolError
             if self.scheduler is not None:
                 self.phase_counters[phase] = (self.scheduler.regenerated, self.scheduler.dropped)
@@ -1151,7 +1210,19 @@ class Ingress:
         phase = body.get('phase_id')
         if not isinstance(phase, str) or not phase:
             raise HTTPException(400, 'phase_id is required')
+        cancelled = 0
+        if (body.get('cancel_generation') is True and not self.config.inference.external_pool_admission_lease
+                and phase == getattr(self.borrower, 'phase', None)):
+            # Only on the external driver's explicit request (tpu.momo: at run end, or ending an earlier MOMO
+            # process's phase), only with the admission lease off (local_notrain --driver ingress), only for the
+            # current phase: generation still queued or running belongs to a client that is gone (track_operation
+            # shields it from the disconnect). Cancel it, so the phase end can hand the farms back.
+            cancelled = await self.cancel_generation('sampling phase ended by its driver (client gone)')
         result = {'ended': await self.borrower.end(phase)}
+        if cancelled:
+            result['generation_cancelled'] = cancelled
+            if hasattr(self.borrower, 'wake'):
+                self.borrower.wake.set()   # release farms whose cancelled groups drained after end()
         if self.scheduler is not None:
             # Step metrics: groups regenerated after a farm failure, and groups dropped after the cap.
             start = self.phase_counters.pop(phase, (0, 0))
@@ -1203,7 +1274,212 @@ class Ingress:
     async def upload(self, request: Request, lora_name: str, previous_lora_name: str | None = None):
         # Keep the upload lock until fanout actually finishes, even when the
         # caller disconnects. A successor lease must not race a late load ACK.
-        return await self.track_operation(self.upload_adapter(request, lora_name, previous_lora_name))
+        return await self.track_operation(self.upload_then_first_farm(request, lora_name, previous_lora_name))
+
+    def hot_swap_ingress(self):
+        """A model-level ingress (remote-only, no engines of its own, inference.max_loras > 1): an upload that names
+        previous_lora_name replaces that ONE adapter without ending the sampling phase (replace_adapter_hot)."""
+        return bool(self.remote_only and not self.engine_urls and self.config.inference.max_loras > 1
+                    and hasattr(self.borrower, 'replace_adapter'))
+
+    def spare_lora_slots(self):
+        """Model-level ingress: LoRA slots beyond its committed adapters (local_notrain --adapter-spare-slots). With
+        a spare slot a replaced adapter is swapped make-before-break (replace_adapter_hot)."""
+        return max(0, self.config.inference.max_loras - len(self.versions)) if self.hot_swap_ingress() else 0
+
+    async def replace_adapter_hot(self, version, previous, target, identity, size):
+        """Per-adapter hot swap on a model-level ingress (tpu.momo MOMO-train: one adapter of the model got a new
+        version; the model's other adapters keep generating). The sampling phase and admission stay open and the
+        other committed adapters' requests are neither cancelled nor refused. From here on ``version`` is the
+        adapter new requests may name; ``previous`` is refused for new requests.
+
+        MAKE-BEFORE-BREAK (the ingress has a spare LoRA slot, so its farms have one too): nothing is drained and
+        no farm pauses. Each leased farm loads ``version`` into its spare slot while it keeps serving everything,
+        the old version included: requests of ``previous`` already on this ingress finish on it (only those whose
+        caller is gone are cancelled: nobody can take their result). On each farm the old version is unloaded as
+        soon as none of its groups runs there and none waits for a farm, which frees the spare; a later
+        replacement that finds the spare occupied waits for that (RunBorrower._sync_adapters). This call returns
+        when the first farm serves ``version`` (bounded by HOT_SWAP_FIRST_FARM_SECONDS), so the client's next
+        groups do not queue behind the load.
+
+        Without a spare slot (max_loras == the number of adapters): the requests still naming ``previous`` are
+        cancelled, and every leased farm stops taking groups, lets its groups in flight finish (bounded) and then
+        replaces the adapter in place (RunBorrower._prepare)."""
+        spare = self.spare_lora_slots() > 0
+        reason = f'adapter {previous} replaced by {version}'
+        cancelled = 0
+        if not spare:
+            deadline = time.monotonic() + self.commit_drain_timeout_s
+            while True:
+                tasks = [task for task, model in self.generation_models.items()
+                         if model == previous and not task.done()]
+                if not tasks:
+                    break
+                if time.monotonic() >= deadline:
+                    emit(self.run / 'inference-events.jsonl', 'commit_drain_timeout', stage='hot_swap',
+                         version=version, previous=previous, active=len(tasks), seconds=self.commit_drain_timeout_s)
+                    raise HTTPException(503, f'hot swap drain timed out: {len(tasks)} request(s) of {previous} still '
+                                             f'active after {self.commit_drain_timeout_s}s; nothing committed')
+                cancelled += self.cancel_tasks_once(tasks, reason)
+                await asyncio.wait(tasks, timeout=2)
+        await self.catalog.commit.remote(version, previous)
+        async with self.condition:
+            self.versions.discard(previous)
+            self.retired.add(previous)
+            self.versions.add(version)
+            self.version = version
+            self.condition.notify_all()
+        # Not spare: admitted between the last check and the retirement above (none can be admitted from here on).
+        # Spare: only the requests nobody waits for any more (track_operation cancels later ones as they are left).
+        cancelled += self.cancel_tasks_once(
+            [task for task, model in self.generation_models.items()
+             if model == previous and (not spare or task in self.abandoned)], reason)
+        if getattr(self.borrower, 'pending_for', self) is None:
+            self.borrower.pending_for = self.requests_naming
+        swapping = self.borrower.replace_adapter(previous, version, target, model=version, spare=spare)
+        emit(self.run / "inference-events.jsonl", "adapter_replaced", version=version, previous=previous,
+             bytes=size, sha256=identity, requests_cancelled=cancelled, farms_swapping=swapping,
+             make_before_break=spare)
+        try:
+            (self.archives / (previous + ".tar")).unlink(missing_ok=True)
+        except OSError as exc:
+            emit(self.run / "inference-events.jsonl", "retired_archive_cleanup_error", version=previous,
+                 error=str(exc))
+        return {"lora_name": version, "loaded": [], "sha256": identity, "hot_swap": True,
+                "previous_lora_name": previous, "make_before_break": spare,
+                **({"await_first_farm": True} if spare and swapping else {})}
+
+    async def upload_then_first_farm(self, request, lora_name, previous_lora_name):
+        """upload_adapter, then (make-before-break replace only, upload lock released) wait until the first leased
+        farm serves the new version, so the client's next groups do not queue behind the load. Committed either
+        way: the receipt says whether a farm serves it yet (first_farm_serves) and after how long."""
+        receipt = await self.upload_adapter(request, lora_name, previous_lora_name)
+        if isinstance(receipt, dict) and receipt.pop("await_first_farm", None):
+            started = time.monotonic()
+            served = await self.borrower.wait_served(receipt["lora_name"], self.hot_swap_first_farm_s)
+            receipt.update(first_farm_serves=served, first_farm_seconds=round(time.monotonic() - started, 1))
+            emit(self.run / "inference-events.jsonl", "adapter_replacement_served", version=receipt["lora_name"],
+                 previous=receipt.get("previous_lora_name"), first_farm_serves=served,
+                 first_farm_seconds=receipt["first_farm_seconds"])
+        return receipt
+
+    async def load_adapter_hot(self, request, version, validate, receive, target):
+        """Lease farm with several LoRA slots, upload marked X-Hot-Swap: 1 (a model-level ingress, make-before-
+        break): load the adapter WITHOUT pausing admission and without waiting for the groups in flight; the lease's
+        other adapters keep serving throughout. A previous_lora_name is unloaded by the engines in the same call,
+        so it must have no request in flight here (409 otherwise: the caller waits and asks again) and is refused
+        for new requests from now on."""
+        previous = validate()
+        identity, size = await receive()
+        if version in self.versions and (self.lease.get("adapters") or {}).get(version) == identity:
+            return {"lora_name": version, "loaded": list(self.engine_urls), "sha256": identity, "hot_swap": True}
+        previous = validate()
+        if previous:
+            # (validate() names one only when every slot is taken: an EARLIER lease's leftover, which this lease
+            # cannot be serving; an explicit previous_lora_name must be idle.)
+            if self.requests_naming(previous):
+                raise HTTPException(409, "previous adapter has requests in flight; retry when they are done")
+            async with self.condition:
+                self.versions.discard(previous)        # no new request may name it while the engines unload it
+        started = time.monotonic()
+
+        async def load(url):
+            async def chunks():
+                with target.open("rb") as stream:
+                    while chunk := stream.read(1024**2):
+                        yield chunk
+            params = {"lora_name": version}
+            if previous:
+                params["previous_lora_name"] = previous
+            result = await self.http.post(url + "/skyrl/v1/upload_lora_adapter", params=params, content=chunks(),
+                                          timeout=min(300, self.config.ready_timeout))
+            result.raise_for_status()
+            if result.json().get("sha256") != identity:
+                raise ValueError("engine did not acknowledge the expected adapter hash")
+            return url
+        loaded = await asyncio.gather(*(load(url) for url in self.engine_urls), return_exceptions=True)
+        if any(isinstance(result, Exception) for result in loaded):
+            raise HTTPException(503, "adapter fanout failed; the adapter is not served under this lease")
+        if previous:
+            await self.catalog.commit.remote(version, previous)
+        else:
+            await self.catalog.commit.remote(version)
+        async with self.condition:
+            self.require_lease(request.headers.get("x-lease-id"))
+            if previous:
+                self.retired.add(previous)
+            self.versions.add(version)
+            self.version = version
+            self.lease.update(adapter_name=version, adapter_sha256=identity)
+            held = self.lease.setdefault("adapters", {})
+            held.pop(previous, None)
+            held[version] = identity
+            self.condition.notify_all()
+        emit(self.run / "inference-events.jsonl", "adapter_committed", version=version, bytes=size, sha256=identity,
+             hosts=loaded, load_seconds=time.monotonic() - started, hot_swap=True, previous=previous)
+        if previous:
+            try:
+                (self.archives / (previous + ".tar")).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {"lora_name": version, "loaded": loaded, "sha256": identity, "hot_swap": True}
+
+    @app.post("/skyrl/v1/unload_lora_adapter")
+    async def unload(self, request: Request, lora_name: str):
+        return await self.track_operation(self.unload_adapter(request, lora_name))
+
+    async def unload_adapter(self, request, lora_name):
+        """Lease farm with several LoRA slots: unload ONE adapter of the lease and free its slot (make-before-break:
+        the replaced version, once its groups are done), without pausing admission; the lease's other adapters keep
+        serving. Refused (409 '... in flight') while a request naming it is queued or running here; from the moment
+        it is accepted no new request may name it. Idempotent: an adapter already gone answers 200, and an engine
+        that did not confirm is asked again."""
+        try:
+            name = adapter_name(lora_name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        settings = self.config.inference
+        if not (settings.require_lease and settings.max_loras > 1 and self.engine_urls):
+            raise HTTPException(409, "not a multi-adapter lease farm")
+        async with self.upload_lock:
+            async with self.condition:
+                self.require_lease(request.headers.get("x-lease-id"))
+                held = self.lease.setdefault("adapters", {})
+                if name in held:
+                    if self.requests_naming(name):
+                        raise HTTPException(409, "adapter has requests in flight; retry when they are done")
+                    if len(held) == 1:
+                        raise HTTPException(409, "a lease keeps at least one adapter")
+                    del held[name]
+                    self.versions.discard(name)
+                    self.retired.add(name)
+                    self.pending_unloads.add(name)
+                    current = self.lease["adapter_name"]
+                    if current == name:
+                        current = sorted(held)[-1]
+                        self.lease.update(adapter_name=current, adapter_sha256=held[current])
+                    if self.version == name:
+                        self.version = current
+                    self.condition.notify_all()
+                elif name in self.versions:
+                    raise HTTPException(409, "adapter was not loaded under this lease")
+            if name in self.pending_unloads:
+                async def unload(url):
+                    result = await self.http.post(url + "/skyrl/v1/unload_lora_adapter", params={"lora_name": name},
+                                                  timeout=60)
+                    result.raise_for_status()
+                    return url
+                done = await asyncio.gather(*(unload(url) for url in self.engine_urls), return_exceptions=True)
+                if any(isinstance(result, Exception) for result in done):
+                    raise HTTPException(503, "adapter unload fanout failed; it is not served, ask again")
+                self.pending_unloads.discard(name)
+                await self.catalog.retire.remote(name, self.version)
+                emit(self.run / "inference-events.jsonl", "adapter_unloaded", version=name, hosts=done)
+                try:
+                    (self.archives / (name + ".tar")).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return {"unloaded": name, "adapters": sorted(self.lease.get("adapters") or {})}
 
     async def upload_adapter(self, request, lora_name, previous_lora_name):
         if self.engine_models:
@@ -1227,6 +1503,14 @@ class Ingress:
                     raise HTTPException(409, "retired adapter version cannot be republished")
                 if previous == version:
                     raise HTTPException(400, "replacement requires a new version name")
+                if (previous is None and self.config.inference.max_loras > 1 and self.config.inference.require_lease
+                        and self.lease and version not in self.versions
+                        and len(self.versions) >= self.config.inference.max_loras):
+                    # Multi-adapter lease farm with every slot taken: adapters of EARLIER leases are not servable
+                    # (check_generation_payload admits this lease's only), so the new owner's upload replaces one.
+                    stale = sorted(self.versions - set(self.lease.get("adapters") or {}))
+                    if stale:
+                        previous = stale[0]
                 if previous and previous not in self.versions and version not in self.versions:
                     raise HTTPException(409, "previous adapter is not committed")
                 if len((self.versions - {previous}) | {version}) > self.config.inference.max_loras:
@@ -1263,6 +1547,17 @@ class Ingress:
             # One reason for every cancel of this commit: cancel_generation_for_commit re-asks farms and reports
             # only on its first call per reason or when it cancelled something.
             reason = f'adapter commit {version}'
+            if (self.config.inference.require_lease and self.config.inference.max_loras > 1 and self.lease
+                    and request.headers.get("x-hot-swap") == "1"):
+                return await self.load_adapter_hot(request, version, validate, receive, target)
+            if previous_lora_name and self.hot_swap_ingress():
+                previous = validate()
+                identity, size = await receive()
+                if version in self.versions:
+                    # The replacement is committed already (a repeated upload whose first answer was lost).
+                    return {"lora_name": version, "loaded": [], "sha256": identity, "hot_swap": True}
+                validate()  # the upload was awaited: previous must still be the committed one
+                return await self.replace_adapter_hot(version, previous, target, identity, size)
             if commit_cancel:
                 # Authenticate and validate everything (the archive included) BEFORE cancelling anything: a stale
                 # owner or an invalid upload must never cancel the current owner's work.
@@ -1352,6 +1647,9 @@ class Ingress:
                 self.version, self.updating = version, False
                 if self.config.inference.require_lease:
                     self.lease.update(adapter_name=version, adapter_sha256=identity)
+                    held = self.lease.setdefault("adapters", {})
+                    held.pop(previous, None)
+                    held[version] = identity
                 self.condition.notify_all()
             emit(self.run / "inference-events.jsonl", "adapter_committed", version=version,
                  bytes=size, sha256=identity, hosts=loaded, load_seconds=time.monotonic()-started)
@@ -1547,21 +1845,36 @@ class Ingress:
         # An HTTP disconnect must not make a still-running engine request
         # disappear from the drain count and allow a lease handoff underneath it.
         return await self.track_operation(run(), lease_id=lease_id, generation=method == 'generate',
-                                          on_done=never_started)
+                                          on_done=never_started, model=payload.get('model'))
 
-    async def track_operation(self, operation, lease_id=None, *, generation=False, on_done=None):
+    async def cancel_generation(self, reason):
+        """Cancel every generation request queued or running on this ingress (not adapter uploads); their
+        scheduler slots and borrowed-lease counts drain through the requests' own finally blocks."""
+        tasks = [task for task in list(self.generation_tasks) if not task.done()]
+        # Each task once (a task a commit cancel is already unwinding must not be interrupted in its finally, which
+        # would leak its scheduler slot), with the reason for an attached caller's 409 (Codex review 2026-11-30).
+        count = self.cancel_tasks_once(tasks, reason)
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if count:
+            emit(self.run / 'inference-events.jsonl', 'generation_cancelled', requests=count, reason=reason)
+        return count
+
+    async def track_operation(self, operation, lease_id=None, *, generation=False, on_done=None, model=None):
         task = asyncio.create_task(operation)
         if on_done is not None:
             task.add_done_callback(on_done)
         self.inflight.add(task)
         if generation:
             self.generation_tasks.add(task)
+            self.generation_models[task] = model
         if lease_id is not None:
             self.inflight_leases[task] = lease_id
 
         def done(completed):
             self.inflight.discard(completed)
             self.generation_tasks.discard(completed)
+            self.abandoned.discard(completed)
+            self.generation_models.pop(completed, None)
             self.inflight_leases.pop(completed, None)
             if completed in self.cancel_reasons:
                 # The awaiting caller reads the reason first; drop it afterwards even if no caller is left.
@@ -1577,6 +1890,12 @@ class Ingress:
             if task.cancelled() and not asyncio.current_task().cancelling():
                 # The lease watchdog (or an adapter commit / the lease owner) cancelled the work, not the caller.
                 raise HTTPException(409, f'{reason or "lease expired"}; request cancelled') from None
+            if generation and not task.done():
+                # The caller is gone; the work goes on (drain accounting). A replaced adapter's is cancelled: it
+                # would only hold the farms' spare LoRA slot (make-before-break) for a group nobody takes.
+                self.abandoned.add(task)
+                if model in self.retired:
+                    self.cancel_tasks_once([task], f'adapter {model} replaced; its caller is gone')
             raise
 
     @app.post("/v1/completions")

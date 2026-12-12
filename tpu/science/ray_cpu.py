@@ -17,6 +17,9 @@ import ray
 from .cpu_slots import acquire_slot, slot_cpus, validate_slots
 
 
+WORKER_FLUSH_FAILED = 120   # CPython's exit status when flushing stdout/stderr fails at shutdown
+
+
 def cleanup_builds(folder):
     """Discard reproducible private builds, retaining source, logs and outputs."""
     work = Path(folder) / 'evaluation'
@@ -35,26 +38,32 @@ def cleanup_builds(folder):
 
 
 @ray.remote(num_cpus=4,memory=8*1024**3,max_retries=0)
-def grade(task, source, root, *, admission_timeout_s=2400, slots_per_host=2, routing_suite='full', resource_contract=None):
+def grade(task, source, root, *, admission_timeout_s=2400, slots_per_host=2, routing_suite='full', resource_contract=None, case=None):
     if resource_contract is not None:
-        from .routing_resources import validate_request, acquire
+        from .routing_resources import validate_request, acquire, per_case
         validate_request(resource_contract)
         if task != 'routing' or routing_suite != 'full': raise ValueError('parallel resources require full routing')
+        from .routing_suite import manifest
+        # parallel-v3 grades exactly one named suite case per request; parallel-v2 the whole suite.
+        if per_case(resource_contract) != (case is not None) or case not in (None, *(c['id'] for c in manifest()['cases'])):
+            raise ValueError('routing case does not match the resource contract')
         root = Path(root).resolve(); jobs = root / '.science/ray-jobs'; jobs.mkdir(exist_ok=True)
         if not (root/'.science/ready.json').is_file(): raise RuntimeError('CPU worker not prepared')
         queued=time.monotonic()
         from . import core_pool
-        from .routing_resources import PROGRAM_CPUS, PROGRAM_GIB
         try:
-            # Same per-program contract (10 pinned cores, 12 GiB) from the shared pool.
-            cpus, lease = core_pool.acquire(PROGRAM_CPUS, PROGRAM_GIB, deadline_seconds=admission_timeout_s)
+            # The contract's box (parallel-v2: 10 pinned cores, 12 GiB per program; parallel-v3: 1 core, 4 GiB
+            # per case) from the shared pool.
+            cpus, lease = core_pool.acquire(resource_contract['program_cpus'], resource_contract['program_memory_gib'],
+                                            deadline_seconds=admission_timeout_s)
             slot, admission = None, core_pool.VERSION
         except core_pool.PoolUnavailable:
+            if case is not None: raise  # per-case grading has no legacy slot partition
             slot, cpus, lease = acquire(slots=slots_per_host, deadline_seconds=admission_timeout_s)
             admission = 'parallel-v2'
         waited=time.monotonic()-queued
         with lease:
-            result=_grade_admitted(task, source, root, jobs, slot, slots_per_host, routing_suite, resource_contract, cpus)
+            result=_grade_admitted(task, source, root, jobs, slot, slots_per_host, routing_suite, resource_contract, cpus, case)
             result['metrics'].update(admission_wait_seconds=waited, admission=admission)
             verdict = Path(result['metrics'].get('artifact_directory', '')) / 'verdict.json'
             if verdict.is_file():  # keep the on-disk verdict in step with the returned one
@@ -75,7 +84,7 @@ def grade(task, source, root, *, admission_timeout_s=2400, slots_per_host=2, rou
         return _grade_admitted(task, source, root, jobs, slot, slots_per_host, routing_suite)
 
 
-def _grade_admitted(task, source, root, jobs, slot, slots_per_host, routing_suite='full', resource_contract=None, reserved_cpus=None):
+def _grade_admitted(task, source, root, jobs, slot, slots_per_host, routing_suite='full', resource_contract=None, reserved_cpus=None, case=None):
     from .cgroup_limits import runtime_owner_properties
     from .worker import process_identity
     from .rewards import invalid
@@ -83,7 +92,7 @@ def _grade_admitted(task, source, root, jobs, slot, slots_per_host, routing_suit
     folder=jobs/job_id;folder.mkdir()
     (folder/'candidate.py').write_text(source)
     (folder/'request.json').write_text(json.dumps(dict(task=task,source=str(folder/'candidate.py'),
-        work=str(folder/'evaluation'),root=str(root),routing_suite=routing_suite,resource_contract=resource_contract)))
+        work=str(folder/'evaluation'),root=str(root),routing_suite=routing_suite,resource_contract=resource_contract,case=case)))
     seconds=resource_contract['outer_seconds'] if resource_contract else (1800 if task=='routing' else 300)
     memory_gib=resource_contract['program_memory_gib'] if resource_contract else 8
     # Sixteen disjoint four-CPU sets, leaving CPUs 0-15 and 80+ for the host.
@@ -117,6 +126,10 @@ def _grade_admitted(task, source, root, jobs, slot, slots_per_host, routing_suit
         if code:
             result=invalid(f'CPU task exited {code} (timeout, resource limit, or worker failure)',phase='worker')
             result['stdout']=(folder/'worker.log').read_text(errors='replace')[-4000:]
+            if code==WORKER_FLUSH_FAILED:
+                # CPython exits 120 when it cannot flush stdout/stderr at shutdown: the host could not write the
+                # worker's log (seen 2026-12-10 as ENOSPC on qubit farms). Not the candidate's fault: retry elsewhere.
+                result['failure_class']='infrastructure'
         else:result=json.loads((folder/'result.json').read_text())
     finally:
         # This also executes on cooperative Ray cancellation. A dead Ray worker
@@ -137,11 +150,16 @@ def _grade_admitted(task, source, root, jobs, slot, slots_per_host, routing_suit
         host=__import__('socket').gethostname(),job_id=job_id,task=task,ray_executor=True,
         task_envelope_seconds=time.monotonic()-started,hard_memory_gib=memory_gib,hard_cpus=cpus,
         artifact_directory=str(folder),grading_slots_per_host=slots_per_host,
-        grading_memory_cap_gib=memory_gib*slots_per_host,resource_contract=resource_contract)
-    if resource_contract and result['correctness'] != 1 and 'case_statuses' not in result['metrics']:
+        grading_memory_cap_gib=memory_gib*slots_per_host,resource_contract=resource_contract,case=case)
+    if resource_contract and case is None and result['correctness'] != 1 and 'case_statuses' not in result['metrics']:
         from .routing_parallel import partial_metrics
         result['metrics'].update(partial_metrics(folder/'evaluation'))
-    (folder/'verdict.json').write_text(json.dumps(result,allow_nan=False,indent=2)+'\n')
+    if case is not None:
+        # parallel-v3 per-case grades: the verdict goes back to the client; keep no per-case job folder on the
+        # host (each is 3-400 MB; 72 per candidate filled farm disks within hours on 2026-12-10).
+        shutil.rmtree(folder, ignore_errors=True)
+    else:
+        (folder/'verdict.json').write_text(json.dumps(result,allow_nan=False,indent=2)+'\n')
     if result.get('failure_class')=='infrastructure':
         raise RuntimeError('Routing grader infrastructure failed: '+result['msg'])
     return result

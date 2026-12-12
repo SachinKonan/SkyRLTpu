@@ -224,6 +224,9 @@ class Trainer:
 
 
 SERVING_RUNTIMES = {"v0.23": "serving", "v0.32": "serving-v032"}   # runtime -> environment under <root>/envs
+# Most adapters one lease may keep resident on a farm (inference.max_loras of a lease farm; default 1). The
+# 2026-11-22 v4 Qwen engine test covered 8 (parity within the batch floor, -2 % tok/s, -17 % KV).
+MAX_LEASE_LORAS = 8
 
 
 @dataclass(frozen=True)
@@ -326,6 +329,10 @@ class Inference:
     # single-lease borrower and the two-URL candidate cap.
     remote_only: bool = False
     external_pool_target_leases: int = 1
+    # Hold one farm for admission before the first sampling phase (trainers and frozen clients start generating at
+    # once). False (local_notrain --driver ingress, set on the local ingress only): no lease outside a sampling
+    # phase, so an ingress whose external driver has no work for it holds no farm.
+    external_pool_admission_lease: bool = True
     # Hybrid jobs may borrow attested farms with different engine counts.
     external_pool_dynamic_engines: bool = False
     external_pool_candidate_limit: int = 2
@@ -596,9 +603,31 @@ class Config:
     @property
     def science_host_setup(self):
         """The science task whose trainer-side setup runs (role split + reference grades on the slice's own hosts).
-        None for farm-only AHC trainers: they hold no AHC box, and the AHC farms run the readiness grade."""
+        None for AHC trainers that are farm-only or remote-only: split_roles/prepare/check_references only know
+        routing and placement. A remote-only AHC trainer that grades on its own boxes still runs the trusted AHC
+        readiness grade at host preparation (package_training -> prepare_ahc_host.sh), like the AHC farms.
+        Routing parallel-v3 (one request per case) is farm-graded too: a farm-only parallel-v3 trainer holds no
+        routing box, the routing farms run the readiness grade."""
         task = self.science_task
-        return None if task == 'ahc' and self.grading.farm_only else task
+        if task == 'ahc' and (self.grading.farm_only or self.inference.remote_only):
+            return None
+        if self.science_routing_evaluator == 'parallel-v3' and self.grading.farm_only:
+            return None
+        return task
+
+    @property
+    def trainer_serves_grading(self):
+        """A serve_trainer_only trainer (MOMO-train) has no client of its own: the grading families it declares
+        (and not farm_only) are served to other runs over the farm grading endpoint, from the same host core
+        pools, exactly like a farm's. A farm_only parallel-v3 routing trainer that sets routing slots_per_host
+        explicitly also serves its routing pool (its own client still grades only on farms). Every other trainer
+        grades for its own client only (unchanged)."""
+        if self.inference_only or not self.grading_families:
+            return False
+        if self.grading.farm_only:
+            return bool(self.science_routing_evaluator == 'parallel-v3' and self.grading.farm_transport
+                        and (self.grading.families.get('routing') or {}).get('slots_per_host'))
+        return self.serve_trainer_only
 
     @property
     def borrows_inference(self):
@@ -613,11 +642,13 @@ class Config:
     def grading_families(self):
         """Normalized {family: {slots_per_host, cpus, memory_gib}} with defaults."""
         parallel = self.science_routing_evaluator == 'parallel-v2'
+        per_case = self.science_routing_evaluator == 'parallel-v3'  # one 1-CPU / 4-GiB box per suite case
         modern = self.science_placement_runtime == 'cpu300-4g-v1'
         defaults = {
             'math': dict(slots_per_host=16, cpus=2, memory_gib=MATH_RESERVED_GIB, memory_max_gib=MATH_KILL_GIB),
             'routing': dict(slots_per_host=self.science_routing_slots_per_host,
-                            cpus=10 if parallel else 4, memory_gib=12 if parallel else 8),
+                            cpus=10 if parallel else 1 if per_case else 4,
+                            memory_gib=12 if parallel else 4 if per_case else 8),
             'placement': dict(slots_per_host=self.science_placement_slots_per_host,
                               cpus=4, memory_gib=4 if modern else 8),
             # One AHC candidate = one box of 64 one-core case slots + a coordinator core (ahc_resources), each a
@@ -969,6 +1000,8 @@ class Config:
         # readers of a serialized profile must not see a new key.
         if raw["inference"].get("serving_runtime") == "v0.23":
             del raw["inference"]["serving_runtime"]
+        if raw["inference"].get("external_pool_admission_lease") is True:
+            del raw["inference"]["external_pool_admission_lease"]  # likewise: absent unless turned off
         # Same rule for serve_trainer_only: absent unless set, so existing runs' seed-bootstrap contract fingerprint
         # (seed_bootstrap.py) and engine_version (serving.py) do not change.
         if not raw.get("serve_trainer_only"):
@@ -1202,8 +1235,18 @@ class Config:
         if routing_suite not in ('full', 'q20') or (routing_suite != 'full' and self.science_task != 'routing'):
             raise ValueError('SCIENCE_ROUTING_SUITE must be full or q20 for science routing')
         slots = self.science_routing_slots_per_host
-        if self.science_routing_evaluator not in ('serial-v1', 'parallel-v2'):
+        if self.science_routing_evaluator not in ('serial-v1', 'parallel-v2', 'parallel-v3'):
             raise ValueError('unknown routing evaluator')
+        if self.science_routing_evaluator == 'parallel-v3':
+            from tpu.science.routing_resources import CASE_OUTER_SECONDS
+            # Per-case requests exist only in the grading transport; the trainer host holds no routing box.
+            if (self.science_task != 'routing' or routing_suite != 'full' or not self.grading.farm_only
+                    or 'routing' not in self.grading_families):
+                raise ValueError('parallel-v3 routing requires the full suite and a farm_only routing grading family')
+            if int(self.client_env.get('EVAL_TIMEOUT', '0')) < 2 * CASE_OUTER_SECONDS + 30:
+                raise ValueError('parallel-v3 routing needs queue allowance plus the per-case outer runtime')
+            if self.client_env.get('SCIENCE_ROUTING_EVALUATOR', 'parallel-v3') != 'parallel-v3':
+                raise ValueError('routing evaluator override conflicts with profile')
         if self.science_routing_evaluator == 'parallel-v2':
             if self.science_task != 'routing' or routing_suite != 'full' or not self.systemd_runtime:
                 raise ValueError('parallel routing requires full suite and systemd runtime')
@@ -1302,10 +1345,10 @@ class Config:
                 # AHC results carry correctness 0/1 and an invalid reward of exactly 0, as the adaptive estimator needs.
                 or self.science_task == 'ahc'
                 or (self.science_task == 'routing' and (routing_suite == 'q20'
-                    or routing_suite == 'full' and self.science_routing_evaluator == 'parallel-v2'))
+                    or routing_suite == 'full' and self.science_routing_evaluator in ('parallel-v2', 'parallel-v3')))
                 or (self.science_task == 'placement' and self.science_placement_backend == 'cpu'
                     and self.client_env.get('SCIENCE_PLACEMENT_HELPER') == 'fast_proxy_v1')):
-            raise ValueError("adaptive PWC is enabled only for Erdos, AC1/AC2, circle packing, RG-LRU, AHC, Q20 or parallel-v2 full-suite qubit, or helper-enabled CPU circuit")
+            raise ValueError("adaptive PWC is enabled only for Erdos, AC1/AC2, circle packing, RG-LRU, AHC, Q20 or parallel-v2/v3 full-suite qubit, or helper-enabled CPU circuit")
         if self.training_smoke and (self.inference_only or self.adapter_count != 1 or self.client_env.get('NUM_EPOCHS') != '1'):
             raise ValueError('training smoke requires one adapter and exactly one training step')
         if self.arena_grader_rank is not None:
@@ -1346,7 +1389,10 @@ class Config:
             raise ValueError("arena concurrency and token limit must be positive integers")
         if self.inference.serving_runtime not in SERVING_RUNTIMES:
             raise ValueError(f"serving_runtime must be one of {sorted(SERVING_RUNTIMES)}")
-        if self.inference.serving_runtime != "v0.23" and self.inference.max_loras != 1:
+        if (self.inference.serving_runtime != "v0.23" and self.inference.max_loras != 1
+                and not (self.inference.require_lease or self.inference.remote_only)):
+            # Several resident adapters on v0.32 only where one lease owns them all: a lease farm (multi-adapter
+            # lease, serving.py) or the remote-only ingress that leases such farms (MOMO model-level ingress).
             raise ValueError("serving_runtime v0.32 is validated with one LoRA slot")
         if type(self.inference.native_thinking_budget) is not bool:
             raise ValueError("native_thinking_budget must be a boolean")
@@ -1538,8 +1584,10 @@ class Config:
         if type(self.inference.require_lease) is not bool:
             raise ValueError("inference.require_lease must be a boolean")
         if self.inference.require_lease and (not self.inference_only or self.inference.routing != "ingress"
-                                           or self.inference.max_loras != 1 or self.arena_models):
-            raise ValueError("leases require a single-adapter inference-only farm through ingress")
+                                           or self.arena_models):
+            raise ValueError("leases require an inference-only farm through ingress")
+        if (self.inference.require_lease or self.inference.remote_only) and self.inference.max_loras > MAX_LEASE_LORAS:
+            raise ValueError(f"lease farms hold at most {MAX_LEASE_LORAS} adapters (inference.max_loras)")
         if type(self.inference.max_adapter_upload_bytes) is not int or self.inference.max_adapter_upload_bytes < 1:
             raise ValueError("max_adapter_upload_bytes must be a positive integer")
         if self.inference.max_sequences < 1 or self.inference.restart_limit < 0:

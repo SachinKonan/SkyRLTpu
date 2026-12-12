@@ -138,6 +138,15 @@ def infrastructure_error(exc):
     return 'infrastructure', f'{type(exc).__name__}: {str(exc)[:800]}'
 
 
+def grading_node_ips(families, nodes=None):
+    """IPs of the live Ray nodes that carry a grading token of one of ``families`` (a trainer's hosts)."""
+    if nodes is None:
+        import ray
+        nodes = ray.nodes()
+    keys = {f'grading_{name}' for name in families}
+    return sorted(n['NodeManagerAddress'] for n in nodes if n.get('Alive') and keys & set(n.get('Resources') or {}))
+
+
 class GradingService:
     def __init__(self, config, ips, report=lambda *a, **k: None, *, warmup=True):
         self.config = config
@@ -298,8 +307,11 @@ class GradingService:
             suite = spec.get('routing_suite', 'full')
             if suite not in ('full', 'q20'):
                 raise ValueError('routing_suite must be full or q20')
+            case = spec.get('case')  # parallel-v3: one suite case per request (ray_cpu.grade checks it)
+            if case is not None and (not isinstance(case, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', case)):
+                raise ValueError('case must be a short identifier or null')
             return dict(source=source, routing_suite=suite, resource_contract=contract,
-                        slots_per_host=slots, admission_timeout_s=admission)
+                        slots_per_host=slots, admission_timeout_s=admission, **({'case': case} if case else {}))
         case = spec.get('case')
         if not isinstance(case, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', case):
             raise ValueError('case must be a short identifier')
@@ -391,7 +403,8 @@ class GradingService:
                                  resources={'grading_routing': 1}, scheduling_strategy='SPREAD'
                                  ).remote('routing', spec['source'], root, admission_timeout_s=spec['admission_timeout_s'],
                                           slots_per_host=spec['slots_per_host'], routing_suite=spec['routing_suite'],
-                                          **({'resource_contract': spec['resource_contract']} if spec['resource_contract'] else {}))
+                                          **({'resource_contract': spec['resource_contract']} if spec['resource_contract'] else {}),
+                                          **({'case': spec['case']} if spec.get('case') else {}))
         from tpu.science.placement_ray import grade_cpu_case
         from tpu.science.placement_resources import ray_options
         family = self.families['placement']

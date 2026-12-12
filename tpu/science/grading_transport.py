@@ -31,6 +31,7 @@ widens that window by one (slow start). Grades waiting for room therefore wait
 in the client instead of all resubmitting the moment the farm may be asked again.
 """
 import asyncio
+import collections
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -63,10 +64,72 @@ FARM_HTTP_CONCURRENCY = int(os.environ.get('SKYRL_GRADING_FARM_HTTP_CONCURRENCY'
 # Open farms are shared by every run on this host through the same tunnel, so each run polls
 # an open farm through a smaller window than its leased ones.
 OPEN_FARM_HTTP_CONCURRENCY = int(os.environ.get('SKYRL_OPEN_GRADING_HTTP_CONCURRENCY') or 32)
+# A request with no healthy pool parks in _choose until a pool frees a slot or takes an ACK (wake one) or the pool
+# directory changes (wake all). This timeout (seconds, jittered) is only the safety net for pool state that
+# recovers with time alone (full_until / unhealthy_until expiry) and for a missed wake-up.
+SLOT_WAIT_S = (5.0, 10.0)
 
 
 def wait_for_connection(seconds):
     return httpx.Timeout(seconds, pool=None)
+
+
+class BoundedAsyncHTTP:
+    """httpx.AsyncClient front that admits at most `limit` requests at a time (limit <= the client's max_connections).
+
+    Every farm pool shares one client, and each pool lets up to its own window of requests through (open farms: 20-32
+    each), so with tens of farms the windows add up to far more than the client's connections (70 open farms x 20 =
+    1,400 vs 256). The excess then waited inside httpcore's connection pool, whose assignment pass rescans every
+    queued request against every connection on each request and response: O(queued x connections) per event. A
+    qubit client with a large backlog spent ~95% of its event loop in AsyncConnectionPool._assign_requests_to_connections
+    and completed almost no grades (py-spy, 2026-12-10). Requests over the bound now wait here, on an asyncio
+    semaphore (O(1) per wake-up), so httpcore's queue stays empty. They still wait without a pool timeout, as before.
+    """
+
+    def __init__(self, client, limit):
+        self.client = client
+        self.limit = max(1, int(limit))
+        self.gate = asyncio.Semaphore(self.limit)
+        self.waiting = 0
+
+    async def _call(self, method, *args, **kwargs):
+        self.waiting += 1
+        try:
+            await self.gate.acquire()
+        finally:
+            self.waiting -= 1
+        try:
+            return await getattr(self.client, method)(*args, **kwargs)
+        finally:
+            self.gate.release()
+
+    async def get(self, *args, **kwargs):
+        return await self._call('get', *args, **kwargs)
+
+    async def post(self, *args, **kwargs):
+        return await self._call('post', *args, **kwargs)
+
+    async def aclose(self):
+        await self.client.aclose()
+
+
+# A failed grade whose message says the grading host's disk was full is the host's failure, never the
+# candidate's (2026-12-11: per-case routing grades on full qfarm disks were scored as zero). Client-side, so it
+# applies against every farm build; the farm that answered sits out DISK_FULL_BACKOFF_S.
+DISK_FULL_MARKERS = ('No space left on device', '[Errno 28]', 'ENOSPC')
+DISK_FULL_BACKOFF_S = 600
+
+
+def disk_full_result(result):
+    """Whether ``result`` is a failed grade that failed because the grading host's disk was full."""
+    if not isinstance(result, dict) or result.get('correctness') == 1:
+        return False
+    text = str(result.get('msg', '')) + str(result.get('stdout', ''))
+    return any(marker in text for marker in DISK_FULL_MARKERS)
+
+
+class GradingDiskFullError(RuntimeError):
+    """A farm answered with a disk-full failure: retry the grade elsewhere and bench that farm."""
 
 
 class GradingInfrastructureError(RuntimeError):
@@ -516,8 +579,11 @@ class OpenFarmDirectory:
     """Up to K open farms from the farm registry, re-ranked by advertised load on every refresh."""
 
     def __init__(self, registry, http, *, k=4, exclude=lambda: set(), refresh_seconds=10, long_poll_seconds=20,
-                 poll_seconds=2.0, report=None):
+                 poll_seconds=2.0, report=None, on_change=None):
         self.registry = registry
+        # Called when the active farm set changes (a farm appears, leaves, turns ready or enters the top K), from this
+        # directory's own refresh loop too, so requests parked in GradingTransport._choose re-choose at once.
+        self.on_change = on_change
         self.http = http
         self.k = max(1, int(k))
         self.exclude = exclude
@@ -585,6 +651,8 @@ class OpenFarmDirectory:
         if active != before:
             self.report('open_grading_farms', active=sorted(active),
                         load={p.name: round(p.load_ratio(), 2) for p in usable})
+            if self.on_change:
+                self.on_change()
 
     async def loop(self):
         while True:
@@ -755,6 +823,8 @@ class GradingTransport:
         # to every later caller instead of running the candidate again.
         self.results = {}
         self.results_limit = 8192
+        # Requests parked in _choose, oldest first (one future each; see _wake_waiters).
+        self._slot_waiters = collections.deque()
         if self.journal:
             self.results.update(self.journal.results)
         self.local = LocalRayPool(families, local_capacity, root=root, systemd=local_systemd) if local_capacity else None
@@ -816,8 +886,12 @@ class GradingTransport:
             return
         self._started = True
         if self.http is None:
-            self.http = httpx.AsyncClient(limits=httpx.Limits(max_connections=FARM_CONNECTIONS,
-                                                              max_keepalive_connections=FARM_CONNECTIONS))
+            # At most FARM_CONNECTIONS requests reach httpx at once (BoundedAsyncHTTP): the rest wait on a
+            # semaphore, not in httpcore's O(queued x connections) pool queue.
+            self.http = BoundedAsyncHTTP(
+                httpx.AsyncClient(limits=httpx.Limits(max_connections=FARM_CONNECTIONS,
+                                                      max_keepalive_connections=FARM_CONNECTIONS)),
+                FARM_CONNECTIONS)
         self.directory = FarmDirectory(self.farm_url, self.http, refresh_seconds=self.refresh_seconds,
                                        long_poll_seconds=self.long_poll_seconds, poll_seconds=self.poll_seconds,
                                        report=self.report)
@@ -829,7 +903,8 @@ class GradingTransport:
             self.open_directory = OpenFarmDirectory(self.open_registry, self.http, k=self.open_k, exclude=leased,
                                                     refresh_seconds=self.refresh_seconds,
                                                     long_poll_seconds=self.long_poll_seconds,
-                                                    poll_seconds=self.poll_seconds, report=self.report)
+                                                    poll_seconds=self.poll_seconds, report=self.report,
+                                                    on_change=lambda: self._wake_waiters(None))
             await self.open_directory.refresh()
             self.open_directory.task = asyncio.create_task(self.open_directory.loop())
 
@@ -841,9 +916,29 @@ class GradingTransport:
             pools += list(self.open_directory.pools.values())
         return pools
 
+    def _wake_waiters(self, n=1):
+        """Wake up to n requests parked in _choose, oldest first (n=None: all of them)."""
+        woken = 0
+        while self._slot_waiters and (n is None or woken < n):
+            waiter = self._slot_waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                woken += 1
+
+    def _wake_when_healthy(self, pool):
+        """A pool sidelined until a time (full_until / unhealthy_until) can serve again then: wake one parked
+        request at that moment (loop.time() is time.monotonic()), so recovery by time alone needs no polling."""
+        # Never sooner than 1 s: a full farm is probed at most about once a second, as the old poll did.
+        asyncio.get_running_loop().call_at(max(pool.full_until, pool.unhealthy_until, time.monotonic() + 1.0),
+                                           self._wake_waiters, 1)
+
+    def _pool_state(self):
+        return frozenset((p.name, bool(getattr(p, 'eligible', True)), getattr(p, 'ready', None),
+                          bool(getattr(p, 'retired', False))) for p in self.pools())
+
     async def _choose(self, request, attempts=0):
         """Wait until some pool is healthy; there is no deadline while all farms are gone."""
-        waited = 0.0
+        waited, reported = 0.0, None
         while True:
             pool = self.scheduler.choose(self.pools(), time.monotonic(), request.task)
             if pool is not None:
@@ -852,15 +947,30 @@ class GradingTransport:
                 self.report('grading_infra_failure', request_id=request.request_id, task=request.task,
                             attempts=attempts, last_reason='no grading pool available before the request deadline')
                 raise GradingInfrastructureError('no grading pool available before the request deadline')
-            if waited == 0 or int(waited) % 60 == 0:
+            if reported is None or waited - reported >= 60:
                 self.report('grading_no_pool', request_id=request.request_id, task=request.task,
                             waited_seconds=round(waited, 1))
-            await asyncio.sleep(1)
-            waited += 1
+                reported = waited
+            # Park instead of polling. A 1 s poll per waiting request, each pass scanning every pool, held qubit
+            # clients with ~30k waiting case requests near 100% CPU in asyncio wake-ups (py-spy, 2026-12-10).
+            started = time.monotonic()
+            waiter = asyncio.get_running_loop().create_future()
+            self._slot_waiters.append(waiter)
+            try:
+                await asyncio.wait((waiter,), timeout=random.uniform(*SLOT_WAIT_S))
+            finally:
+                if not waiter.done():
+                    waiter.cancel()
+            waited += time.monotonic() - started
+            before, refreshed = self._pool_state(), False
             if self.directory and self.farm_url and time.monotonic() - self.directory.last_refresh > 5:
                 await self.directory.refresh()
+                refreshed = True
             if self.open_directory and time.monotonic() - self.open_directory.last_refresh > 5:
                 await self.open_directory.refresh()
+                refreshed = True
+            if refreshed and self._pool_state() != before:
+                self._wake_waiters(None)   # pools appeared, left or changed eligibility: everyone re-chooses
 
     def _remember(self, request_id, result):
         if len(self.results) >= self.results_limit:
@@ -920,6 +1030,7 @@ class GradingTransport:
                 p.running += 1
                 if p.window is not None:
                     p.window += 1
+                self._wake_waiters(1)      # an ACK reopens this pool's window: one parked request may use it
                 if self.journal and wire_id:
                     self.journal.append(event='submitted', request_id=request.request_id, wire_id=wire_id,
                                         url=getattr(p, 'url', None), pool=p.name, attempt=attempts,
@@ -937,6 +1048,8 @@ class GradingTransport:
                                         resume=(resume or {}).get('wire_id'))
                 from .placement_runtime import reject_infrastructure_result
                 reject_infrastructure_result(result)
+                if disk_full_result(result):
+                    raise GradingDiskFullError(f'farm {pool.name} disk full: ' + str(result.get('msg', ''))[-300:])
             except asyncio.CancelledError:
                 await pool.cancel(request.request_id)
                 raise
@@ -946,6 +1059,7 @@ class GradingTransport:
                 pool.full_until = time.monotonic() + exc.retry_after * random.uniform(1, 2)
                 pool.window = 1
                 pool.contract_mismatch = pool.contract_mismatch or exc.banned
+                self._wake_when_healthy(pool)
                 self.report('grading_farm_busy', **context, reason=str(exc)[:200])
                 continue
             except Lost as exc:
@@ -958,6 +1072,7 @@ class GradingTransport:
                     pool.full_until = time.monotonic() + 30
                 elif exc.kind == 'draining':
                     pool.full_until = time.monotonic() + 600
+                self._wake_when_healthy(pool)
                 resume = None
                 charged = exc.kind in ('poll_miss', 'retired')
                 attempts += charged
@@ -967,11 +1082,14 @@ class GradingTransport:
                     return self._give_up(request, attempts, exc)
                 continue
             except Exception as exc:
-                if not isinstance(exc, GradingInfrastructureError) and not is_infrastructure(exc):
+                disk_full = isinstance(exc, GradingDiskFullError)
+                if not disk_full and not isinstance(exc, GradingInfrastructureError) and not is_infrastructure(exc):
                     raise
                 attempts += 1
                 resume = None
-                pool.unhealthy_until = time.monotonic() + (30 if pool.kind == 'farm' else 5)
+                pool.unhealthy_until = time.monotonic() + (DISK_FULL_BACKOFF_S if disk_full else
+                                                           30 if pool.kind == 'farm' else 5)
+                self._wake_when_healthy(pool)
                 self.report('grading_retry', **{**context, 'attempt': attempts}, from_pool=pool.name,
                             reason=f'{type(exc).__name__}: {exc}'[:300])
                 await pool.cancel(request.request_id)
@@ -983,6 +1101,7 @@ class GradingTransport:
                     pool.running -= 1
                 else:
                     pool.queued -= 1
+                self._wake_waiters(1)      # a slot freed (result, refusal or error): one parked request re-chooses
             elapsed = time.monotonic() - started
             if request.request_id in self.results:
                 # A late duplicate from an abandoned attempt never replaces the published result.
