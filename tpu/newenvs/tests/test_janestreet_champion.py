@@ -108,10 +108,10 @@ def test_promote_with_parent_returns_paired_confirm_se(E, monkeypatch):
     monkeypatch.setattr(E, 'grade_code', lambda code, ep, grade=None: real(code, ep, fake_grade(
         lambda c: 0.08 if c == child else 0.0)))
     g = E.JaneStreetEnv.promote(child, 'p1097', parent_code=champ)
-    assert g['ok'] and set(g['confirm_paired']) == {'p997', 'p1197', 'p1297'}
+    assert g['ok'] and g['confirm_episodes'] == ['p997', 'p1197', 'p1297']
     assert g['confirm_delta'] == pytest.approx(0.08)
-    ses = [se for _, se in g['confirm_paired'].values()]
-    assert all(se > 0 for se in ses) and g['confirm_se'] == pytest.approx(np.sqrt(np.sum(np.square(ses))) / 3)
+    held = E.heldout_gain(g, E.grade_episodes(champ, PRACTICE), screened='p1097')     # envsjs 2bd50012 = the loop's s.e.
+    assert g['confirm_se'] == pytest.approx(held['se']) and g['confirm_se'] > 0 and g['confirm_z'] > 0
     plain = E.JaneStreetEnv.promote(child, 'p1097')               # v2 call: no confirm fields
     assert 'confirm_se' not in plain
 
@@ -159,7 +159,8 @@ def test_vendored_start_champions_resolve_relative_and_stay_outside_the_family_h
     import hashlib
     monkeypatch.setenv('TTD_JS_LOOP', 'champion')
     want = {'qwen_s1_v1_rank0.txt': 'cf4efd59a6944c6c9e73c794d078b27dcc9ed5f8cf48475ecd18c2e94c6c40ae',   # js-online-eval db64318
-            'qwen_s1_3pass.txt': '8ffcd05f212a2883b76b8c0e59524eea8d00f2685f132df8e6d9b34aa5fed76c'}
+            'qwen_s1_3pass.txt': '8ffcd05f212a2883b76b8c0e59524eea8d00f2685f132df8e6d9b34aa5fed76c',
+            'qwen_s1_2pass.txt': 'a730f2a64ae8260e04fe7470d952e3c5ad085e8d115b7d0222759dec37f166ed'}   # d2fd319
     for name, sha in want.items():
         monkeypatch.setenv('JANESTREET_INITIAL_RULE', f'tpu/science/janestreet/champions/{name}')
         path = E.initial_rule_path()
