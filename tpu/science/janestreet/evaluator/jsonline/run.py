@@ -254,4 +254,9 @@ def reward_from(r2, r2_noadapt, r2_base):
     if not gap:
         raise ValueError('calibration gap is zero; u is undefined')
     u = (r2 - r2_noadapt) / gap
-    return max(1e-6, 1. / (1. + math.exp(-4. * (u - 1.)))), u
+    # A rule whose forecasts saturate at the clip can score an R^2 thousands of gaps below
+    # no-adapt; exp() of that overflows. It is a valid, very bad rule: the floor reward.
+    x = -4. * (u - 1.)
+    if not math.isfinite(x) or x > 700.:
+        return 1e-6, u
+    return max(1e-6, 1. / (1. + math.exp(x))), u
