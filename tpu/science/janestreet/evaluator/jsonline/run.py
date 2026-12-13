@@ -42,11 +42,18 @@ HANDLE_BYTE_MULTIPLE = 32
 
 def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
                wall_limit_s=None, python=None, address_space_gib=6,
-               check_determinism=True):
+               check_determinism=True, diagnostics=False):
     """Score one rule (or no adaptation, when `source` is None) over the window."""
     budget = HANDLE_BYTE_MULTIPLE * max(w.param_bytes for w in workers.values())
     handles = HandleTable(byte_budget=budget)
     ev = Evaluator(store, workers, handles, secret, pass_cap, wall_limit_s)
+    # Diagnostics: two extra forwards per network per morning, run by the grader and charged to
+    # nobody (no passes, no wall time). They read weights and never write them, so the score of a
+    # rule is the same with them on or off.
+    ev.diagnostics = bool(diagnostics and source is not None)
+    diagnostic_seconds = 0.
+    clip_counts = (0, 0)
+    previous_truth = None
     for w in workers.values():
         w.params = w.initial
         w.released_through = -1
@@ -87,8 +94,10 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
 
         for index, day in enumerate(range(store.first, store.last + 1)):
             x, m, y_dev, ymask_dev, w_dev = store.arrays(day)
+            before = {}; yesterday_after = {}
             for arch, worker in workers.items():
                 if index and source is not None:
+                    params_before = worker.params
                     worker.start_morning()
                     previous = day - 1
                     t0 = time.monotonic()
@@ -120,6 +129,21 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
                     # invisible with the seed rule, whose memory is empty.
                     handles.retain(*memory.values(),
                                    *(s['memory'] for s in first_morning.values()))
+                    if ev.diagnostics:
+                        t0 = time.monotonic()
+                        # Today with the weights from BEFORE this morning's update ...
+                        before[arch] = np.asarray(
+                            worker.tools.forward(params_before, x, m), np.float32)
+                        # ... and yesterday (what the update just learned from) with the weights
+                        # AFTER it. x and m of today stay alive in this frame while yesterday
+                        # is staged.
+                        xp, mp = store.arrays(previous)[:2]
+                        yesterday_after[arch] = np.asarray(
+                            worker.tools.forward(worker.params, xp, mp), np.float32)
+                        del xp, mp, params_before
+                        spent = time.monotonic() - t0
+                        diagnostic_seconds += spent
+                        ev.started += spent          # not the rule's time
                 out = np.asarray(worker.tools.forward(worker.params, x, m), np.float32)
                 worker.predictions[day] = out
                 worker.released_through = day
@@ -132,11 +156,28 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
             err = float(np.sum(rw * (mean - y0) ** 2))
             den = float(np.sum(rw * y0 * y0))
             sse += err; energy += den
-            daily.append({'index': index, 'sse': err, 'energy': den,
-                          'weighted_r2': 1 - err / den if den else None})
+            row = {'index': index, 'sse': err, 'energy': den,
+                   'weighted_r2': 1 - err / den if den else None,
+                   # sum(w f y) and sum(w f^2): enough to score any single multiplier on f.
+                   'fy': float(np.sum(rw * mean * y0)), 'ff': float(np.sum(rw * mean * mean)),
+                   'prev_target_sd': getattr(store, 'target_sd', {}).get(day - 1)}
+            if before:
+                def ensemble(parts):
+                    return np.concatenate(
+                        [np.clip(parts[arch][..., 0], -CLIP, CLIP) for arch in workers],
+                        axis=0).astype(np.float64).mean(axis=0)
+                row['sse_before_update'] = float(np.sum(rw * (ensemble(before) - y0) ** 2))
+                py0, prw = previous_truth
+                row['prev_sse_after_update'] = float(
+                    np.sum(prw * (ensemble(yesterday_after) - py0) ** 2))
+            daily.append(row)
+            previous_truth = (y0, rw)
             for worker in workers.values():        # only the last 10 days are reachable
                 for old in [d for d in worker.predictions if d < day - 10]:
                     del worker.predictions[old]
+        # The determinism replay below re-runs one morning; its clip calls are the grader's.
+        clip_counts = (ev.clip_calls, ev.clip_active)
+        ev.diagnostics = False
         if child is not None and first_morning and status == 'ok':
             for arch, snapshot in first_morning.items():
                 worker = workers[arch]
@@ -201,6 +242,9 @@ def run_window(store, workers, source=None, secret=0, pass_cap=4.0,
               'live_handles': len(handles), 'handle_bytes': handles.device_bytes(),
               'peak_hbm_gib': _peak_hbm(),
               'stdout_tail': stdout[-4000:]}
+    if diagnostics and source is not None:
+        record['diagnostics'] = {'seconds': diagnostic_seconds,
+                                 'clip_calls': clip_counts[0], 'clip_active': clip_counts[1]}
     if status == 'ok' and energy:
         record['weighted_r2'] = 1 - sse / energy
         record['sse'] = sse; record['energy'] = energy

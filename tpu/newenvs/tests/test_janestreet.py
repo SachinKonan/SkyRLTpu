@@ -68,8 +68,8 @@ def test_grade_routes_to_a_ready_chip_and_readiness_checks_r2_base(js):
     assert result['status'] == 'ok' and result['metrics']['chip'] == 2 and result['daily_r2'] == [0.02, -0.01]
     assert result['calibration']['r2_base'] == 0.021 and result['window'] == 'p1197'
     assert (result['delta_r2'], result['paired_se']) == (0.0, 0.0002)
-    with pytest.raises(G.GradingInfrastructureFailure, match='admission timed out'):      # p997 is chip 0 only
-        G.grade_janestreet_admitted(dict(source='x = 1', window='p997', admission_timeout_s=1))
+    with pytest.raises(G.GradingInfrastructureFailure, match='admission timed out'):      # p1097 is on chips 0 and 1 of this (even-layout) host
+        G.grade_janestreet_admitted(dict(source='x = 1', window='p1097', admission_timeout_s=1))
     assert G.check_reference(result) is None
     assert 'differs' in G.check_reference(dict(result, weighted_r2=0.021 + 2e-9))     # tolerance 1e-9
     v5p = dict(result, calibration=dict(result['calibration'], device_kind='TPU v5'))
@@ -79,9 +79,9 @@ def test_grade_routes_to_a_ready_chip_and_readiness_checks_r2_base(js):
 def test_no_ready_worker_is_infrastructure_not_a_zero(js):
     from tpu.science.janestreet import grade as G
     with pytest.raises(G.GradingInfrastructureFailure, match='admission timed out'):
-        G.grade_janestreet_admitted(dict(source='x = 1', window='p997', admission_timeout_s=1))
+        G.grade_janestreet_admitted(dict(source='x = 1', window='p1097', admission_timeout_s=1))
     with pytest.raises(G.GradingInfrastructureFailure, match='family hash mismatch'):
-        G.grade_janestreet_admitted(dict(source='x = 1', window='p997', family_sha256='0' * 64, admission_timeout_s=1))
+        G.grade_janestreet_admitted(dict(source='x = 1', window='p1097', family_sha256='0' * 64, admission_timeout_s=1))
 
 
 def test_service_validates_and_fences_the_family_hash():
@@ -99,7 +99,7 @@ def test_service_validates_and_fences_the_family_hash():
         service = GradingService(config, ['10.0.0.1'], warmup=False)
         service.dispatch = lambda task, spec: asyncio.sleep(3600)
         lease = dict(lease_id=None, owner_run='r', token='k')
-        base = dict(request_id='a' * 32, task='janestreet', spec=dict(source='def adapt(): pass', window='p997'))
+        base = dict(request_id='a' * 32, task='janestreet', spec=dict(source='def adapt(): pass', window='p1097'))
         bad, _ = await service.submit(lease, dict(base, spec=dict(base['spec'], family_sha256='0' * 64)))
         wrong, _ = await service.submit(lease, dict(base, spec=dict(base['spec'], window='holdout')))
         ok, view = await service.submit(lease, dict(base, spec=dict(base['spec'], family_sha256=S.family_sha256())))
@@ -160,7 +160,11 @@ def test_supervisor_worker_env_is_one_chip():
     assert command[command.index('--checkpoint') + 1] == supervise.S.WINDOWS['p997']['checkpoint']
     assert command[command.index('--first') + 1] == str(supervise.S.WINDOWS['p997']['first'])
     assert command[command.index('--pass-cap') + 1] == '3.0' and command[command.index('--source-cap') + 1] == '4000'
-    assert supervise.S.CHIP_WINDOWS == ('p997', 'p1097', 'p1197', 'p1297')
+    S = supervise.S
+    assert S.CHIP_WINDOWS == S.chip_windows() and len(S.CHIP_WINDOWS) == 4
+    served = [w for h in S.V4_HOSTS for w in S.chip_windows(h)]
+    assert (served.count('p1297'), served.count('p1097'), served.count('p1197'), served.count('p997')) == (3, 29, 28, 0)
+    assert S.host_index('t1v-n-e90d80f2-w-11') == 11 and S.chip_windows(7)[0] == S.VALIDATION == 'p1297'
     assert [(w['first'], w['last']) for w in supervise.S.WINDOWS.values()] == [(998, 1097), (1098, 1197), (1198, 1297), (1298, 1397)]
 
 
@@ -214,7 +218,7 @@ def test_nondeterministic_is_a_reward_zero_candidate_failure(js):
     seen = []
     listener = fake_worker(js, 0, None, seen, status='nondeterministic')
     try:
-        row = E.grade_code(E.S.SEED_RULE.read_text(), 'p997', grade=lambda code, key, episode: (
+        row = E.grade_code(E.S.SEED_RULE.read_text(), 'p1097', grade=lambda code, key, episode: (
             G.grade_janestreet_admitted(dict(source=code, window=episode, admission_timeout_s=5,
                                              family_sha256=js.family_sha256())), False))
     finally:
