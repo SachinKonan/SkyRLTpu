@@ -902,6 +902,49 @@ Here is the rule we ran (the parent):
 '''
 
 
+# The grade result's 'calibration' is a SUMMARY (r2_base, r2_noadapt, first, last, pass_cap, device_kind, jax_version,
+# sha256); render_v4 needs the full calibration file (base_day_sse/energy, noadapt_day_sse, tercile_cutoffs). The full
+# files are shipped in the client bundle (calibration_v4/, not in the family hash: .json) and verified against the
+# summary's sha256 (= sha256 of the file the farm graded with); fallback: the bucket copy. A mismatch is a hard error.
+CALIBRATION_DIR = S.HERE / 'calibration_v4'
+_FULL_CAL = {}
+_FULL_CAL_LOCK = threading.Lock()
+
+
+def full_calibration(name, summary):
+    """The full calibration dict of window ``name`` whose bytes hash to ``summary['sha256']`` (cached per (name, sha))."""
+    from pathlib import Path
+    want = (summary or {}).get('sha256')
+    if not want:
+        raise RuntimeError(f'janestreet: grade of {name} carries no calibration sha256: {summary}')
+    key = (name, want)
+    with _FULL_CAL_LOCK:
+        if key in _FULL_CAL:
+            return _FULL_CAL[key]
+    rel = S.window(name)['calibration']                      # e.g. calibration/v4/t1097-1098-1197.json
+    local = CALIBRATION_DIR / Path(rel).name
+    data = local.read_bytes() if local.is_file() else b''
+    if hashlib.sha256(data).hexdigest() != want:
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / Path(rel).name
+            r = subprocess.run(['gcloud', 'storage', 'cp', '-q', f'{S.BUCKET}/{rel}', str(dst)],
+                               capture_output=True, text=True, timeout=300)
+            data = dst.read_bytes() if r.returncode == 0 and dst.is_file() else b''
+        got = hashlib.sha256(data).hexdigest()
+        if got != want:
+            raise RuntimeError(f'janestreet: calibration of {name} does not match the farm\'s (sha256 {got[:16]} != '
+                               f'{want[:16]}; shipped {local.name}, bucket {S.BUCKET}/{rel})')
+    full = json.loads(data)
+    for k in ('base_day_sse', 'base_day_energy', 'noadapt_day_sse', 'r2_base', 'r2_noadapt'):
+        if k not in full:
+            raise RuntimeError(f'janestreet: calibration of {name} lacks {k}')
+    with _FULL_CAL_LOCK:
+        _FULL_CAL[key] = full
+    return full
+
+
 def ensure_digests(code):
     """({window: digest}, {window: calibration}) of one rule on the hidden-test and validation stretches. Missing ones
     (a restart without JANESTREET_DIGEST_DIR, an evicted store) are regraded: transport cache hits in-process, else a
@@ -941,6 +984,7 @@ def v4_feedback(state, before_step):
     # each entry carries a delta or a failure text (render_v4 refuses (text, None, None))
     tried = [(e['change'], e['delta'] if is_scored(e) else None,
               None if is_scored(e) else (e.get('reason') or e.get('status') or 'failed')) for e in picked]
+    cal = {w: full_calibration(w, cal[w]) for w in cal}      # summaries -> verified full calibration files
     return render_v4(validation=own[VALIDATION], validation_calibration=cal[VALIDATION],
                      tests=[(own[w], prev.get(w), cal[w]) for w in TEST],
                      validation_parent=prev.get(VALIDATION), tried=tried)

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import math
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -41,7 +43,7 @@ class Farm:
         sse = daily_sse(r2, code + episode)
         return dict(status='ok', window=episode, weighted_r2=r2, u=u, reward=0.5,
                     daily_r2=[0.02] * N_DAYS, daily_sse=sse, daily_energy=[1.0] * N_DAYS,
-                    calibration=CALIBRATION, digest=make_digest(r2, sse, diagnostics=episode == 'p1297'),
+                    calibration=CAL_SUMMARY, digest=make_digest(r2, sse, diagnostics=episode == 'p1297'),
                     feedback=f'=== Evaluator feedback ===\nclues of {episode}\n=== end feedback ==='), False
 
 
@@ -58,6 +60,12 @@ def daily_sse(r2, salt):
 CALIBRATION = dict(r2_base=0.021, r2_noadapt=0.018, sha256='c', base_day_sse=daily_sse(0.021, 'base'),
                    base_day_energy=[1.0] * N_DAYS, noadapt_day_sse=daily_sse(0.018, 'noadapt'),
                    tercile_cutoffs=[0.8, 1.2])
+
+
+CAL_BYTES = __import__('json').dumps(CALIBRATION).encode()
+# what grade.py's calibration_of really returns: a summary + the sha256 of the full file (12-13 crash: render_v4 got this)
+CAL_SUMMARY = dict(r2_base=0.021, r2_noadapt=0.018, first=1, last=N_DAYS, pass_cap=3.0, device_kind='TPU v6 lite',
+                   jax_version='0.4.38', sha256=__import__('hashlib').sha256(CAL_BYTES).hexdigest())
 
 
 def make_digest(r2, sse, diagnostics=False):
@@ -83,6 +91,12 @@ def E(monkeypatch):
     monkeypatch.setattr(E, '_ROOTS', [])
     monkeypatch.setattr(E, '_STORE', {})
     monkeypatch.setattr(E, '_STORE_DIR', [None])
+    # the client resolves summary -> full calibration from its shipped copies: give it the stub's (same name per window)
+    caldir = Path(tempfile.mkdtemp())
+    for w in ('p1097', 'p1197', 'p1297'):
+        (caldir / Path(E.S.window(w)['calibration']).name).write_bytes(CAL_BYTES)
+    monkeypatch.setattr(E, 'CALIBRATION_DIR', caldir)
+    monkeypatch.setattr(E, '_FULL_CAL', {})
     # the class reads TTD_JS_LOOP at import (as the client does at start): set the v4 class attributes here
     monkeypatch.setattr(E.JaneStreetEnv, 'loop', 'tree')
     monkeypatch.setattr(E.JaneStreetEnv, 'episode_rotation', ())
@@ -515,3 +529,51 @@ def test_digest_store_creates_its_directory(E, monkeypatch, tmp_path):
     monkeypatch.setattr(E, '_STORE_DIR', [str(tmp_path / 'not' / 'yet')])
     E.save_digest(rule('x'), 'p1097', dict(a=1), dict(r2_base=0.02))
     assert (tmp_path / 'not' / 'yet' / (E.source_sha(rule('x')) + '.json')).is_file()
+
+
+def test_real_shipped_calibrations_match_the_settings_and_render_from_a_summary(monkeypatch):
+    """12-13 launch crash: render_v4 got result['calibration'] (a summary) and needed base_day_sse. The client now loads
+    the shipped full file, verified by the summary's sha256; with the REAL v4 calibrations, render_v4 runs."""
+    import hashlib
+    import json
+    pytest.importorskip('ttt_discover')
+    from tpu.science.janestreet import env as E
+    from tpu.science.janestreet.evaluator.jsonline.feedback import render_v4
+    monkeypatch.setattr(E, '_FULL_CAL', {})
+    full = {}
+    for w in E.TEST + (E.VALIDATION,):
+        f = E.CALIBRATION_DIR / Path(E.S.window(w)['calibration']).name
+        assert f.is_file(), f
+        summary = dict(r2_base=0.0, sha256=hashlib.sha256(f.read_bytes()).hexdigest())
+        full[w] = E.full_calibration(w, summary)
+        assert len(full[w]['base_day_sse']) == 100 and full[w]['tercile_cutoffs']
+    with pytest.raises(RuntimeError, match='does not match'):
+        monkeypatch.setattr(E, '_FULL_CAL', {})
+        monkeypatch.setattr(E.subprocess if hasattr(E, 'subprocess') else __import__('subprocess'), 'run',
+                            lambda *a, **k: type('R', (), dict(returncode=1))())
+        E.full_calibration('p1097', dict(sha256='0' * 64))
+
+    def digest(cal, k=1.0):
+        n = len(cal['base_day_sse'])
+        sse = [x * k for x in cal['base_day_sse']]
+        r2 = 1 - sum(sse) / sum(cal['base_day_energy'])
+        return dict(status='ok', weighted_r2=r2, drift=None, diagnostics=None, sse=sse, energy=cal['base_day_energy'],
+                    fy=[0.01] * n, ff=[0.02] * n, prev_target_sd=cal.get('prev_target_sd') or [1.0] * n,
+                    sse_before_update=[None] * n, prev_sse_after_update=[None] * n)
+    read = set()
+
+    class Seen(dict):
+        def __getitem__(self, k):
+            read.add(k)
+            return dict.__getitem__(self, k)
+
+        def get(self, k, default=None):
+            read.add(k)
+            return dict.get(self, k, default)
+    seen = {w: Seen(full[w]) for w in full}
+    text = render_v4(validation=digest(full['p1297'], 0.999), validation_calibration=seen['p1297'],
+                     tests=[(digest(full[w], 0.999), None, seen[w]) for w in E.TEST], validation_parent=None,
+                     tried=[('x', 0.01, None)])
+    assert text.startswith('## Feedback on the parent rule') and 'Score 1.' in text
+    # envsjs: render_v4 needs exactly what the summary lacks
+    assert {'r2_base', 'r2_noadapt', 'base_day_sse', 'base_day_energy', 'noadapt_day_sse', 'tercile_cutoffs'} <= read, read
