@@ -26,6 +26,15 @@ over the champion on its confirm episodes clears the margin. The start rule is J
 client only, not in the family hash; settings.SEED_RULE stays the readiness/calibration reference). Default
 TTD_JS_LOOP=rotation is the v2 loop, unchanged.
 
+v4 (user, 2026-12-13), TTD_JS_LOOP=tree: v1's PUCT tree (ttt_discover PUCTSampler, normal tree update) with
+"validation on parents". Every child is graded on the two hidden-test stretches TEST = p1097 (days 1098-1197) and
+p1197 (1198-1297); reward = tree value = max(1e-6, sigmoid(4 (u_test - 1))), u_test = the plain mean of the two u; a
+failure on either stretch is a failure (reward 0). The validation stretch p1297 (1298-1397: full clue block, no
+reward) is graded only for rules PUCT picks as parents (validate_parents, once per rule, cached on the State); a
+parent failing it is never a parent again. Start pool = the baseline rule + JANESTREET_INITIAL_RULE, both eligible
+as parents for the whole run. The prompt shows the parent's hidden-test score, its validation clue block and up to
+TRIED_MAX earlier children of that parent (their CHANGE: line and hidden-test change). p997 is not used by v4.
+
 The loop's episodes are the practice episodes ONLY: the selection episode (days 1398-1497) and the finals
 (1499-1598, 1599-1698) are never graded by the loop (check_loop_episodes, asserted at import and on every grade).
 """
@@ -58,7 +67,11 @@ MARK = '### episode '
 
 # Held-out day ranges (inclusive) the loop must never grade on: the selection episode (T=1397) and the finals.
 HELD_OUT_DAYS = {'selection': (1398, 1497), 'final-1499': (1499, 1598), 'final-1599': (1599, 1698)}
-LOOPS = ('rotation', 'champion')
+LOOPS = ('rotation', 'champion', 'tree')
+# v4 tree loop: the hidden-test stretches (every child; reward) and the validation stretch (parents only; clues).
+TEST = ('p1097', 'p1197')
+VALIDATION = 'p1297'
+TRIED_MAX = 10
 
 
 def check_loop_episodes(episodes):
@@ -79,6 +92,8 @@ def check_loop_episodes(episodes):
 
 
 check_loop_episodes(PRACTICE)
+check_loop_episodes(TEST + (VALIDATION,))
+assert VALIDATION not in TEST
 
 
 def loop_mode():
@@ -100,6 +115,8 @@ def initial_rule_path():
     if not path:
         if loop_mode() == 'champion':
             raise RuntimeError('TTD_JS_LOOP=champion needs JANESTREET_INITIAL_RULE=<path of the start champion>')
+        if loop_mode() == 'tree':
+            raise RuntimeError('TTD_JS_LOOP=tree needs JANESTREET_INITIAL_RULE=<path of the second start rule>')
         return S.SEED_RULE
     from pathlib import Path
     p = Path(path)
@@ -441,6 +458,412 @@ def heldout_gain(child, champion, screened=None):
     return dict(gain=gain, se=se, z=gain / se if se else None, episodes=names)
 
 
+# ---- v4 tree loop (TTD_JS_LOOP=tree) --------------------------------------------------------------
+
+def reward_from_u(u):
+    """The reward and tree value of a u (here the hidden-test mean): max(1e-6, sigmoid(4 (u - 1)))."""
+    import math
+    x = 4.0 * (float(u) - 1.0)
+    value = 1.0 / (1.0 + math.exp(-x)) if x >= -700 else 0.0
+    return max(1e-6, value)
+
+
+def failure_reason(row):
+    """A short, model-facing reason for a failed grade (the "Already tried" list)."""
+    status = row.get('status') or 'failed'
+    message = (row.get('msg') or '').split(': ', 1)[-1] if status != 'ok' else ''
+    text = message.lower()
+    if 'passes' in text and 'limit' in text:
+        return 'over the pass limit'
+    if 'characters' in text and 'cap' in text:
+        return f'over the {CODE_CHAR_CAP:,}-character limit'
+    if 'size of params' in text:
+        return 'memory over the limit'
+    if status == 'timeout':
+        return 'over the time limit'
+    if status == 'nondeterministic':
+        return 'not deterministic'
+    first = message.strip().split('\n', 1)[0][:90]
+    return f'{status}: {first}' if first else status
+
+
+def grade_test(code, grade=grade_farm):
+    """Grade one source on both hidden-test stretches (in parallel). A failure on either is a failure.
+
+    Returns dict(ok, u={episode: u}, u_test, reward, rows, failed, status, reason, msg)."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(TEST)) as pool:
+        rows = dict(zip(TEST, pool.map(lambda name: grade_code(code, name, grade), TEST)))
+    failed = [name for name in TEST if not rows[name]['correctness']]
+    us = {name: rows[name]['u'] for name in TEST}
+    if failed:
+        bad = rows[failed[0]]
+        return dict(ok=False, u=us, u_test=None, reward=0.0, rows=rows, failed=failed, status=bad['status'],
+                    reason=failure_reason(bad), msg=f"hidden test {failed[0]}: {bad['msg']}")
+    u_test = float(np.mean([us[name] for name in TEST]))
+    reward = reward_from_u(u_test)
+    return dict(ok=True, u=us, u_test=u_test, reward=reward, rows=rows, failed=[], status='ok', reason='',
+                msg=f'u_test {u_test:.5f} ({", ".join(f"{n} {us[n]:.5f}" for n in TEST)}), reward {reward:.4f}')
+
+
+TEST_MARK = '### test '
+
+
+def test_header(u_test, delta=None, parent_u_test=None):
+    """First observation line of a v4 rule: its hidden-test mean and its change from the rule it was edited from."""
+    def f(x):
+        return '' if x is None else repr(float(x))
+    return f'{TEST_MARK}u_test={f(u_test)} delta={f(delta)} parent_u_test={f(parent_u_test)}'
+
+
+def parse_test(observation):
+    """dict(u_test, delta, parent_u_test) from a v4 observation (None where absent)."""
+    for line in (observation or '').split('\n'):
+        if line.startswith(TEST_MARK):
+            fields = dict(part.split('=', 1) for part in line[len(TEST_MARK):].split() if '=' in part)
+            return {k: (float(fields[k]) if fields.get(k) else None) for k in ('u_test', 'delta', 'parent_u_test')}
+    return dict(u_test=None, delta=None, parent_u_test=None)
+
+
+def u_test_of(state):
+    """Hidden-test mean of a v4 state: the mean of its construction [u_p1097, u_p1197]."""
+    c = getattr(state, 'construction', None)
+    if not c or len(c) != len(TEST) or any(x is None for x in c):
+        return None
+    return float(np.mean([float(x) for x in c]))
+
+
+def grade_tree_child(code, parent_state, grade=grade_farm):
+    """The v4 reward row of one child: hidden-test grade, reward = tree value, change from the parent."""
+    out = grade_test(code, grade)
+    parent_u = u_test_of(parent_state)
+    delta = out['u_test'] - parent_u if out['ok'] and parent_u is not None else None
+    metrics = {'janestreet/status': out['status'] or 'unknown', 'janestreet/loop': 'tree',
+               'janestreet/failed_stretch': out['failed'][0] if out['failed'] else '',
+               'janestreet/failure_reason': out['reason']}
+    for name in TEST:
+        rm = out['rows'][name]['metrics'] or {}
+        metrics[f'janestreet/cache_hit/{name}'] = bool(rm.get('janestreet/cache_hit'))
+        metrics[f'janestreet/contract_json/{name}'] = rm.get('janestreet/contract_json', '')
+        for key in ('grade_seconds', 'admission_wait_seconds'):
+            if rm.get('janestreet/' + key) is not None:
+                metrics[f'janestreet/{key}/{name}'] = float(rm['janestreet/' + key])
+        if out['rows'][name]['correctness'] and out['rows'][name]['u'] is not None:
+            metrics[f'janestreet/u/{name}'] = float(out['rows'][name]['u'])
+    if out['ok']:
+        metrics['janestreet/u_test'] = out['u_test']
+        if parent_u is not None:
+            metrics['janestreet/parent_u_test'] = parent_u
+        if delta is not None:
+            metrics['janestreet/delta_u_test'] = float(delta)
+    stdout = '\n'.join([test_header(out['u_test'], delta, parent_u)] +
+                       [header(name, out['rows'][name]['weighted_r2'], out['rows'][name]['u']) for name in TEST])
+    return dict(reward=out['reward'] if out['ok'] else 0.0, correctness=1.0 if out['ok'] else 0.0,
+                raw_score=out['reward'] if out['ok'] else 0.0, msg=out['msg'],
+                result_construction=[out['u'][name] for name in TEST] if out['ok'] else None,
+                stdout=stdout, metrics=metrics, u_test=out['u_test'], delta_u_test=delta, status=out['status'],
+                reason=out['reason'])
+
+
+_VALIDATION = {}
+_VALIDATION_LOCK = threading.Lock()
+
+
+def grade_validation(code, grade=grade_farm):
+    """The validation-stretch grade of one rule (clue block, never a reward), cached per source in this process.
+    Returns a JSON-able dict(ok, status, u, r2, r2_base, r2_noadapt, feedback, reason, daily_sse, daily_energy)."""
+    key = hashlib.sha256(code.encode()).hexdigest()
+    with _VALIDATION_LOCK:
+        if key in _VALIDATION:
+            return dict(_VALIDATION[key])
+    row = grade_code(code, VALIDATION, grade)
+    ok = bool(row['correctness'])
+    calibration = row.get('calibration') or {}
+    blocks = split_blocks(row['stdout'])
+    daily = row.get('daily') or (None, None)
+    out = dict(ok=ok, status=row['status'], episode=VALIDATION, u=row['u'] if ok else None,
+               r2=row['weighted_r2'] if ok else None, r2_base=calibration.get('r2_base'),
+               r2_noadapt=calibration.get('r2_noadapt'),
+               feedback=(blocks.get(VALIDATION) or {}).get('feedback', ''), reason='' if ok else failure_reason(row),
+               daily_sse=daily[0], daily_energy=daily[1], source_sha256=key)
+    with _VALIDATION_LOCK:
+        _VALIDATION[key] = out
+    return dict(out)
+
+
+def validate_states(states, step, grade=grade_farm):
+    """Loop hook (ttt_discover.rl.parent_validation): give every picked parent its validation grade (once per rule:
+    a state already holding one is not regraded) and the current step (transient ``js_step``, the cut-off of its
+    "Already tried" list). Returns dict(graded, failed=[ids whose validation failed]). A start rule (timestep -1)
+    failing its validation stretch is a hard error."""
+    from concurrent.futures import ThreadPoolExecutor
+    unique = list({s.id: s for s in states}.values())
+    for s in unique:
+        s.js_step = step
+    todo = [s for s in unique if not getattr(s, 'validation', None)]
+    if todo:
+        with ThreadPoolExecutor(max_workers=len(todo)) as pool:
+            results = list(pool.map(lambda s: grade_validation(s.code or initial_rule(), grade), todo))
+        for s, v in zip(todo, results):
+            s.validation = dict(v, step=step)
+    failed = [s for s in unique if not s.validation.get('ok')]
+    roots = [s for s in failed if s.timestep == -1]
+    if roots:
+        raise RuntimeError(f'janestreet: a start rule fails its validation stretch {VALIDATION}: '
+                           f'{roots[0].validation.get("reason")}')
+    return dict(graded=len(todo), failed=[s.id for s in failed])
+
+
+# ---- v4: the "Already tried" list and the CHANGE: line --------------------------------------------
+
+CHANGE_MAX_CHARS = 160
+NO_CHANGE = '(no CHANGE line)'
+_TRIED_LOCK = threading.Lock()
+
+
+def answer_text(content, family=None):
+    """The answer part of a reply (after the model's thinking, as answer_only_code splits it)."""
+    family = (family if family is not None else os.environ.get('TTD_ANSWER_MODEL_FAMILY', '')).strip().lower()
+    separator = {'qwen': '</think>', 'gemma': '<channel|>', 'gptoss': '<|channel|>final<|message|>'}.get(family)
+    if separator and separator in (content or ''):
+        return content.rsplit(separator, 1)[-1]
+    return content or ''
+
+
+def parse_change(content, family=None):
+    """The one-line CHANGE: tag of a reply (first such line of the answer, outside code), or None."""
+    import re
+    text = answer_text(content, family)
+    text = re.sub(r'```.*?(```|$)', '', text, flags=re.DOTALL)       # never read a line inside code
+    m = re.search(r'^[ \t>*_#-]*CHANGE[*_ \t]*:[*_ \t]*(.+?)\s*$', text, flags=re.MULTILINE | re.IGNORECASE)
+    if not m:
+        return None
+    change = ' '.join(m.group(1).replace('**', '').split()).strip(' *_`')
+    if not change:
+        return None
+    return change if len(change) <= CHANGE_MAX_CHARS else change[:CHANGE_MAX_CHARS - 3].rstrip() + '...'
+
+
+def record_tried(parent_state, step, change, delta, status, reason, member=None):
+    """Append one child to its parent's ``tried`` list (on the sampler's own State, so the pool snapshot of the
+    next step holds it and a resume never sees the children of a batch it re-runs)."""
+    entry = dict(step=int(step), change=change or NO_CHANGE, status=status or 'unknown',
+                 delta=None if delta is None else round(float(delta), 6), reason=reason or '')
+    if member:
+        entry['member'] = member
+    with _TRIED_LOCK:
+        if getattr(parent_state, 'tried', None) is None:
+            parent_state.tried = []
+        parent_state.tried.append(entry)
+    return entry
+
+
+def select_tried(entries, before_step, limit=TRIED_MAX):
+    """Up to ``limit`` earlier children (step < before_step): the best 3 and worst 2 by hidden-test change, up to
+    3 failures (distinct reasons, newest first), then the most recent to fill. Returns (picked, n_ok, n_failed);
+    picked = scored ones by change (best first), then failures (newest first)."""
+    earlier = [dict(e, _i=i) for i, e in enumerate(entries or []) if int(e.get('step', 0)) < before_step]
+    is_ok = lambda e: e.get('status') == 'ok' and e.get('delta') is not None  # noqa: E731
+    ok = [e for e in earlier if is_ok(e)]
+    bad = [e for e in earlier if not is_ok(e)]
+    chosen = {}
+
+    def take(items, n):
+        for e in items:
+            if n <= 0 or len(chosen) >= limit:
+                return
+            if e['_i'] not in chosen:
+                chosen[e['_i']] = e
+                n -= 1
+
+    by_delta = sorted(ok, key=lambda e: (e['delta'], e['_i']), reverse=True)
+    take(by_delta, 3)
+    take(list(reversed(by_delta)), 2)
+    seen, failures = set(), []
+    for e in sorted(bad, key=lambda e: e['_i'], reverse=True):
+        if e.get('reason') not in seen:
+            seen.add(e.get('reason'))
+            failures.append(e)
+    take(failures, 3)
+    take(sorted(earlier, key=lambda e: e['_i'], reverse=True), limit)
+    picked = sorted((e for e in chosen.values() if is_ok(e)), key=lambda e: (e['delta'], e['_i']), reverse=True) + \
+        sorted((e for e in chosen.values() if not is_ok(e)), key=lambda e: e['_i'], reverse=True)
+    return [{k: v for k, v in e.items() if k != '_i'} for e in picked], len(ok), len(bad)
+
+
+def render_tried(entries, before_step, limit=TRIED_MAX):
+    picked, n_ok, n_bad = select_tried(entries, before_step, limit)
+    if not picked:
+        return 'None yet: this is the first time this rule is edited.'
+    lines = [f'{n_ok + n_bad} earlier edits of this rule: {n_ok} scored, {n_bad} failed.'
+             + (' Shown: the best, the worst, failures and the most recent.' if len(picked) < n_ok + n_bad else '')]
+    for e in picked:
+        if is_scored(e):
+            lines.append(f"- {e['change']}: {e['delta']:+.3f}")
+        else:
+            lines.append(f"- {e['change']}: failed, {e.get('reason') or e.get('status')}")
+    return '\n'.join(lines)
+
+
+def is_scored(entry):
+    return entry.get('status') == 'ok' and entry.get('delta') is not None
+
+
+PARENT_TREE = '''
+## The rule to edit
+Here is the rule we ran (the parent):
+```python
+{PARENT_CODE}
+```
+
+## Feedback on the parent rule
+Scores: 0 = never updating the networks, 1 = the baseline daily update.
+"Earlier rule" = the rule this one was edited from.
+
+### Reward (hidden test days; score only)
+{TEST_LINE}
+In this run the reward uses the score averaged over two hidden stretches of days: your rule
+is graded there and you never see more than this one number.
+
+### Clues (validation days: different days, not part of the reward)
+Use these to understand the rule. A change that only helps here does not count.
+{VALIDATION_LINE}
+
+{VALIDATION_FEEDBACK}
+
+### Already tried from this rule (change in the hidden-test score for each)
+{TRIED}
+'''
+
+RETURN_TREE = """
+## What to return
+Start your reply with one line:
+CHANGE: <your edit in at most 15 words>
+It is listed, with its hidden-test result, the next time this rule is edited, so name the
+edit plainly (what changed, from what to what). Then up to five sentences on why it should
+help. Then one ```python block that defines `init_memory` and `adapt`, with any helpers and
+imports. The last such block in your reply is the one used.
+
+Two limits decide whether your reply is graded at all:
+- **At most {SOURCE_CAP} characters** in that block. Comments, blank lines and docstrings count.
+  The rule above is {PARENT_CHARS} characters, so you have room, but only if you stay terse:
+  rules over the cap are rejected unread and score 0.
+- **At most {PASS_CAP} passes per network per morning.** `loss_and_grad` costs 1 and `forward`
+  0.35, so count them before you add a replayed day or an extra step: the rule above already
+  uses {PARENT_PASSES}. Over the cap the whole run fails and scores 0.
+"""
+
+
+def render_prompt_tree(code, u_test, delta, validation, tried_text):
+    test_line = f'Score {u_test:.3f}.' if u_test is not None else 'Score n/a.'
+    if delta is not None:
+        test_line += f' Change from the earlier rule: {delta:+.3f}.'
+    v = validation or {}
+    if v.get('ok'):
+        validation_line = (f"Score {v['u']:.3f} (weighted R² {r2_text(v.get('r2'))}; baseline "
+                           f"{r2_text(v.get('r2_base'))}, never updating {r2_text(v.get('r2_noadapt'))}).")
+    else:
+        validation_line = f"Failed: {v.get('reason') or v.get('status')}."
+    parent = PARENT_TREE
+    for key, value in dict(TEST_LINE=test_line, VALIDATION_LINE=validation_line).items():
+        parent = parent.replace('{' + key + '}', value)
+    # code, feedback and the tried list last: their own braces are never placeholders
+    parent = parent.replace('{TRIED}', tried_text.strip('\n')).replace(
+        '{VALIDATION_FEEDBACK}', (v.get('feedback') or '').strip('\n')).replace('{PARENT_CODE}', code.strip('\n'))
+    close = RETURN_TREE
+    for key, value in dict(SOURCE_CAP=f'{CODE_CHAR_CAP:,}', PASS_CAP=f'{S.PASS_CAP:g}',
+                           PARENT_CHARS=f'{len(code.strip()):,}', PARENT_PASSES=f'{passes_of(code):g}').items():
+        close = close.replace('{' + key + '}', value)
+    return base_prompt() + parent + close
+
+
+def root_rule_paths():
+    """v4 start pool: the baseline rule (settings.SEED_RULE) and JANESTREET_INITIAL_RULE, or the comma list
+    JANESTREET_ROOT_RULES (paths; relative = to the tree root). Distinct sources only, in that order."""
+    from pathlib import Path
+    spec = (os.environ.get('JANESTREET_ROOT_RULES') or '').strip()
+    paths = [] if spec else [Path(S.SEED_RULE), initial_rule_path()]
+    for item in filter(None, (x.strip() for x in spec.split(','))):
+        p = Path(item)
+        paths.append(p if p.is_absolute() else S.HERE.parents[2] / p)
+    out, seen = [], set()
+    for p in paths:
+        if not p.is_file():
+            raise RuntimeError(f'janestreet root rule {p} is not a file')
+        code = p.read_text()
+        if code not in seen:
+            seen.add(code)
+            out.append(p)
+    return out
+
+
+def check_root_u(path, us, values=None):
+    """Start-rule check for v4 roots. The baseline rule must give u = 1 (+-1e-6) on every stretch (its own
+    calibration). Others: TTD_JS_ROOT_EXPECT_U = 'stem:u_p1097,u_p1197,u_p1297;...' (file stem), tolerance
+    TTD_JS_INITIAL_EXPECT_TOL (default 0.002); a root without an entry is not checked."""
+    from pathlib import Path
+    episodes = TEST + (VALIDATION,)
+    want = {}
+    spec = values if values is not None else os.environ.get('TTD_JS_ROOT_EXPECT_U', '')
+    for item in filter(None, (x.strip() for x in spec.split(';'))):
+        name, nums = item.split(':', 1)
+        want[name.strip()] = [float(x) for x in nums.split(',')]
+    if Path(path).resolve() == Path(S.SEED_RULE).resolve():
+        expect, tol = [1.0] * len(episodes), 1e-6
+    elif Path(path).stem in want:
+        expect, tol = want[Path(path).stem], float(os.environ.get('TTD_JS_INITIAL_EXPECT_TOL', '0.002'))
+        if len(expect) != len(episodes):
+            raise ValueError(f'TTD_JS_ROOT_EXPECT_U {Path(path).stem}: need {len(episodes)} values {episodes}')
+    else:
+        return
+    bad = {n: (us.get(n), w) for n, w in zip(episodes, expect) if us.get(n) is None or abs(float(us[n]) - w) > tol}
+    if bad:
+        raise RuntimeError(f'janestreet: start rule {Path(path).name} does not reproduce its recorded u '
+                           f'(got, want): {bad}')
+
+
+_ROOTS = []
+_ROOTS_LOCK = threading.Lock()
+
+
+def root_states(grade=grade_farm):
+    """The v4 start pool as fresh States: each root graded on the hidden-test stretches (value = reward) and on
+    the validation stretch (it is a parent from step 0). Grades are cached for this process."""
+    from concurrent.futures import ThreadPoolExecutor
+    with _ROOTS_LOCK:
+        if not _ROOTS:
+            paths = root_rule_paths()
+            for path in paths:
+                rejected = static_check(path.read_text())
+                if rejected:
+                    raise RuntimeError(f'janestreet root rule {path} is not a gradable rule: {rejected[0]}')
+
+            def one(path):
+                code = path.read_text()
+                test = grade_test(code, grade)
+                if not test['ok']:
+                    raise RuntimeError(f'janestreet root rule {path.name} fails its hidden-test grade: {test["msg"]}')
+                validation = grade_validation(code, grade)
+                if not validation['ok']:
+                    raise RuntimeError(f'janestreet root rule {path.name} fails its validation stretch: '
+                                       f'{validation["reason"]}')
+                check_root_u(path, dict(test['u'], **{VALIDATION: validation['u']}))
+                return dict(code=code, path=str(path), test=test, validation=validation)
+
+            with ThreadPoolExecutor(max_workers=len(paths)) as pool:
+                _ROOTS.extend(pool.map(one, paths))
+        roots = list(_ROOTS)
+    states = []
+    for r in roots:
+        t = r['test']
+        states.append(State(timestep=-1, code=r['code'], value=t['reward'],
+                            construction=[t['u'][name] for name in TEST],
+                            observation='\n'.join([test_header(t['u_test'])] + [
+                                header(name, t['rows'][name]['weighted_r2'], t['u'][name]) for name in TEST]),
+                            tried=[], validation=dict(r['validation'], step=-1)))
+    return states
+
+
 class JaneStreetReward(BaseRewardEvaluator):
     def __init__(self, problem_type='', log_dir='', eval_timeout=None, num_cpus_per_task=1, eval_backend=None):
         backend = (eval_backend or os.environ.get('TTD_EVAL_BACKEND', 'farm')).lower()
@@ -448,6 +871,8 @@ class JaneStreetReward(BaseRewardEvaluator):
             raise ValueError('Jane Street grades only on its TPU farms (TTD_EVAL_BACKEND=farm)')
 
     def get_reward(self, code, state):
+        if loop_mode() == 'tree':
+            return grade_tree_child(code, state)
         episode = episode_of(state)
         row = grade_code(code, episode)
         # The parent on the same episode: a promoted parent was graded there, so this is a transport cache hit (one
@@ -508,9 +933,17 @@ class JaneStreetEnv(Environment):
     state_type = State
     # The loop (ttt_discover.rl.episode_rotation) rotates parent groups over these episodes (state.js_episode) and
     # promotes the best children with ``promote``; only promoted states may be parents (PUCTSampler).
-    episode_rotation = PRACTICE
-    # 'rotation' (v2: PUCT tree of promoted programs) or 'champion' (v3: ttt_discover.rl.champion), from TTD_JS_LOOP.
+    # 'rotation' (v2: PUCT tree of promoted programs), 'champion' (v3: ttt_discover.rl.champion) or 'tree' (v4: v1's
+    # PUCT tree, every child on the hidden-test stretches, validation for parents), from TTD_JS_LOOP.
     loop = loop_mode()
+    episode_rotation = () if loop == 'tree' else PRACTICE
+    # v4: the start rules stay parent candidates for the whole run (PUCTSampler: roots_eligible).
+    puct_roots_eligible = loop == 'tree'
+    # v4 loop hooks, None for the v2/v3 loops (the loop then behaves as before): the start pool
+    # (PUCTSampler.make_initial_states: the distinct start rules, graded) and the parent validation before prompts
+    # (ttt_discover.rl.parent_validation.draw_parents).
+    create_initial_states = staticmethod(lambda problem_type='': root_states()) if loop == 'tree' else None
+    validate_parents = staticmethod(validate_states) if loop == 'tree' else None
     check_loop_episodes = staticmethod(check_loop_episodes)
 
     @staticmethod
@@ -528,6 +961,8 @@ class JaneStreetEnv(Environment):
 
     @classmethod
     def create_initial_state(cls, problem_type='', *, seed=None):
+        if cls.loop == 'tree':
+            return root_states()[0]
         fields = seed_state_fields()
         return State(timestep=-1, code=fields['code'], value=fields['value'], construction=fields['construction'],
                      # The seed was never screened: its selection value u_sel is its mean over all four.
@@ -550,6 +985,8 @@ class JaneStreetEnv(Environment):
         return len(text) / 2.3
 
     def get_question(self):
+        if self.loop == 'tree':
+            return self._tree_question()
         state = self.initial_state
         seed = seed_state_fields()
         episode = episode_of(state)
@@ -561,7 +998,48 @@ class JaneStreetEnv(Environment):
         block = blocks[episode]
         return render_prompt(code, block['feedback'], block['r2'], seed['calibration'][episode])
 
+    def _tree_question(self):
+        """v4 prompt, rendered once per env (the base class re-asks for it when logging metrics): the parent, its
+        hidden-test score, its validation clue block and its earlier children before this step."""
+        cached = getattr(self, '_question', None)
+        if cached is not None:
+            return cached
+        state = self.initial_state
+        if not getattr(state, 'validation', None):
+            raise RuntimeError('janestreet v4: the parent has no validation grade; the loop must call '
+                               'validate_parents (ttt_discover.rl.parent_validation) before building prompts')
+        step = getattr(state, 'js_step', None)
+        if step is None:
+            raise RuntimeError('janestreet v4: the parent has no js_step (set by validate_parents)')
+        test = parse_test(state.observation)
+        u_test = u_test_of(state)
+        self._question = render_prompt_tree(state.code or initial_rule(), u_test, test['delta'], state.validation,
+                                            render_tried(getattr(state, 'tried', None) or [], step))
+        return self._question
+
+    async def check_answer(self, parsed_code, step):
+        self._answer_step = step
+        return await super().check_answer(parsed_code, step)
+
     def _build_metrics(self, outs, correct_format, message, parsed_code):
         metrics = super()._build_metrics(outs, correct_format, message, parsed_code)
         metrics.update({k: v for k, v in (outs.metrics or {}).items() if isinstance(v, (int, float, str, bool))})
+        if self.loop == 'tree':
+            self._record_tried(outs, message, parsed_code, metrics)
         return metrics
+
+    def _record_tried(self, outs, message, parsed_code, metrics):
+        """v4: one entry on the parent's "Already tried" list per child that produced code (graded or rejected
+        before grading); a reply without a python block is not an edit and is not listed."""
+        change = parse_change(message.get('content') or '')
+        metrics['janestreet/change_line'] = 1.0 if change else 0.0
+        if not (parsed_code or '').strip():
+            return
+        m = outs.metrics or {}
+        ok = bool(outs.correctness)
+        delta = m.get('janestreet/delta_u_test') if ok else None
+        status = 'ok' if ok else (m.get('janestreet/status') or 'failed')
+        reason = '' if ok else (m.get('janestreet/failure_reason') or failure_reason(dict(status=status, msg=outs.msg)))
+        step = getattr(self.initial_state, 'js_step', None)
+        record_tried(self.initial_state, step if step is not None else getattr(self, '_answer_step', 0), change,
+                     delta, status, reason, member=getattr(self.config, 'member_tag', None))

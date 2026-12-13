@@ -77,7 +77,9 @@ def test_loop_flag_default_is_v2_rotation(E, monkeypatch):
     assert E.loop_mode() == 'champion'
     with pytest.raises(RuntimeError, match='JANESTREET_INITIAL_RULE'):
         E.initial_rule_path()
-    monkeypatch.setenv('TTD_JS_LOOP', 'tree')
+    monkeypatch.setenv('TTD_JS_LOOP', 'tree')                      # v4
+    assert E.loop_mode() == 'tree'
+    monkeypatch.setenv('TTD_JS_LOOP', 'bogus')
     with pytest.raises(ValueError, match='TTD_JS_LOOP'):
         E.loop_mode()
 
