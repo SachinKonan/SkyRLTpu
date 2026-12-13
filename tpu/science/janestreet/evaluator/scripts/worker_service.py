@@ -67,6 +67,7 @@ def metrics_line(request, response, state):
         'window': [state['first'], state['last']],
         'chip': state['chip'],
         'graded': response.get('graded'),
+        'diagnostic_s': round(((r.get('diagnostics') or {}).get('seconds') or 0.), 2),
     }
 
 
@@ -78,6 +79,11 @@ def metrics_line(request, response, state):
 # client waits out its own longer timeout, and the grade is charged to the farm as an
 # infrastructure fault instead of to the rule.
 HARD_DEADLINE_MARGIN_S = 120
+
+
+# The grader's own extra forwards on a diagnostics grade are not the rule's time; the hard
+# deadline moves out by this much so a slow-but-legal rule is not killed for them.
+DIAGNOSTICS_ALLOWANCE_S = 180
 
 
 def _timeout_response(limit_s, state):
@@ -103,16 +109,21 @@ def serve_one(request, state):
                 'feedback': fb.render(record, state['calibration']), 'record': record}
     t0 = time.time()
     box = {}
+    # Per request, so one worker serves both kinds of grade: validation grades ask for the
+    # before/after-update forecasts, hidden-test grades do not pay for them.
+    diagnostics = bool(request.get('diagnostics', state.get('diagnostics')))
 
     def work():
         try:
             box['record'] = run_window(state['store'], state['workers'], source=source,
                                        secret=state['secret'], pass_cap=state['pass_cap'],
-                                       wall_limit_s=state['wall_limit_s'])
+                                       wall_limit_s=state['wall_limit_s'],
+                                       diagnostics=diagnostics)
         except BaseException as exc:                      # re-raised on the main thread
             box['error'] = exc
 
-    hard = (state['wall_limit_s'] or 0) + HARD_DEADLINE_MARGIN_S
+    hard = ((state['wall_limit_s'] or 0) + HARD_DEADLINE_MARGIN_S
+            + (DIAGNOSTICS_ALLOWANCE_S if diagnostics else 0))
     thread = threading.Thread(target=work, daemon=True)
     thread.start()
     thread.join(hard if state['wall_limit_s'] else None)
@@ -156,6 +167,9 @@ def main():
     p.add_argument('--pass-cap', type=float, default=2.0)
     p.add_argument('--wall-limit-s', type=float, default=None)
     p.add_argument('--source-cap', type=int, default=SOURCE_CHARACTER_CAP)
+    p.add_argument('--diagnostics', action='store_true',
+                   help='default for requests that do not say: also forecast each day with '
+                        'the pre-update weights, and yesterday with the post-update weights')
     p.add_argument('--calibration', type=Path)
     p.add_argument('--socket', required=True)
     p.add_argument('--record-dir', type=Path)
@@ -173,7 +187,7 @@ def main():
     compile_s = sum(w.precompile(store.arrays(args.first)) for w in workers.values())
     state = {'store': store, 'workers': workers, 'secret': args.secret,
              'pass_cap': args.pass_cap, 'wall_limit_s': args.wall_limit_s,
-             'source_cap': args.source_cap,
+             'source_cap': args.source_cap, 'diagnostics': args.diagnostics,
              'first': args.first, 'last': args.last,
              'chip': os.environ.get('TPU_VISIBLE_CHIPS'),
              'calibration': json.loads(args.calibration.read_text())

@@ -30,6 +30,15 @@ ARCHS = ('stacked', 'dense')  # GRU-A, GRU-B
 CLIP = 5.0
 
 
+def weighted_sd(y, w):
+    y = np.asarray(y, np.float64); w = np.asarray(w, np.float64)
+    total = w.sum()
+    if not total:
+        return None
+    mean = (w * y).sum() / total
+    return float(np.sqrt(max((w * (y - mean) ** 2).sum() / total, 0.)))
+
+
 class DayStore:
     """The window's days, plus the host copies of what the rule may see.
 
@@ -59,6 +68,16 @@ class DayStore:
             token = secrets.token_hex(12)       # never date-derived
             self.tokens[day] = token; self.by_token[token] = day
         self._staged = None
+        # Weighted s.d. of the scored target on each day: feedback groups a day by how large
+        # YESTERDAY's moves were. The first day has no yesterday in the window and needs none:
+        # no rule has updated yet that morning, so every rule scores the same on it.
+        self.target_sd = {}
+        for day in range(first, last + 1):
+            if day in self.host:
+                y, _, w = self.host[day]
+            else:                      # keep_host=False: read the day's labels once more
+                _, _, y, w, _ = D.daily(folder, day, stats, capacity, mask_cross_day=True)
+            self.target_sd[day] = weighted_sd(y[..., 0], w)
 
     def arrays(self, day):
         """The day's tensors on the chip, staging it first when not resident."""
@@ -133,6 +152,10 @@ class Evaluator:
         self.started = None
         self.rpc_seconds = 0.
         self.rpc_calls = 0
+        # Diagnostics (validation grades only): how often the built-in clip actually clipped.
+        self.diagnostics = False
+        self.clip_calls = 0
+        self.clip_active = 0
 
     # ---- tool dispatch ----------------------------------------------------
     def _day_arrays(self, ref, worker):
@@ -251,8 +274,13 @@ class Evaluator:
         if name in ('zeros_like', 'sign', 'square', 'sqrt'):
             return put(getattr(tools, name)(tree(args[0])), args[0])
         if name == 'clip_by_global_norm':
-            return put(tools.clip_by_global_norm(tree(args[0]), _scalar3(args[1], 'max', 0.)),
-                       args[0])
+            limit = _scalar3(args[1], 'max', 0.)
+            if self.diagnostics:
+                # Same test as the tool's own factor min(1, max / (norm + 1e-6)) < 1.
+                norm = np.asarray(tools.global_norm(tree(args[0])), np.float64)
+                self.clip_calls += MEMBERS
+                self.clip_active += int((norm + 1e-6 > np.asarray(limit, np.float64)).sum())
+            return put(tools.clip_by_global_norm(tree(args[0]), limit), args[0])
         if name == 'where':
             cond = np.asarray(args[0]).reshape(-1)
             if cond.shape != (MEMBERS,):

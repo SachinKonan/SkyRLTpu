@@ -121,8 +121,10 @@ updating and `R²_base` is the current rule. The reward is
 `max(1e-6, sigmoid(4*(u - 1)))`, so the current rule scores 0.5, never updating scores
 about 0.02, and a failure scores 0.
 
-Your feedback gives the difference from the current rule and the standard error of that
-difference. A gain smaller than one standard error is a tie, not progress. Rules are
-evaluated on several different stretches of days with different sets of networks, so a
-rule tuned to one stretch, to a fixed number of days, or to one network does not carry
-over. Final results come from other days and other networks you never see.
+Your feedback has two parts. The reward comes from hidden test days: you see only the
+score and its change from the rule yours was edited from, with a likely range. If that
+range spans zero the direction is unclear, not progress. The clues come from a separate
+stretch of validation days that is not part of the reward: use them to understand what
+the rule does, not as a target. The stretches use different days and different sets of
+networks, so a rule tuned to one stretch, to a fixed number of days, or to one network
+does not carry over. Final results come from other days and other networks you never see.

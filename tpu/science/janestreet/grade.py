@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 from . import settings as S
+from .evaluator.jsonline.feedback import digest                 # numpy only
 from .evaluator.jsonline.wire_unix import WorkerUnavailable, exchange
 
 try:
@@ -89,6 +90,10 @@ def grade_janestreet_admitted(spec, families=None, root=None):
     try:
         started = time.monotonic()
         request = dict(request_id=spec.get('request_id') or '', source=spec['source'], label=spec.get('label', ''))
+        if spec.get('diagnostics'):
+            # v4 validation grade: the worker also forecasts each day with the pre-update weights and yesterday
+            # with the post-update weights (two forwards per network per morning, not charged to the rule).
+            request['diagnostics'] = True
         try:
             response = exchange(S.socket_path(chip), request, timeout=S.window(name)['wall_limit_s'] + S.GRADE_MARGIN_S)
         except WorkerUnavailable as exc:
@@ -112,6 +117,8 @@ def grade_janestreet_admitted(spec, families=None, root=None):
                       # sub-window pooling need these, not the per-day ratios. Journal only (not env.py metrics).
                       daily_sse=[d.get('sse') for d in record.get('daily') or []],
                       daily_energy=[d.get('energy') for d in record.get('daily') or []],
+                      # v4: the per-day sums feedback.render_v4 needs of this rule and, later, of its parent.
+                      digest=digest(record),
                       stdout_tail=(record.get('stdout_tail') or '')[-2000:] if isinstance(record.get('stdout_tail'), str) else '',
                       calibration=calibration_of(name))
         result['metrics'] = dict(host=socket.gethostname(), chip=chip, window=name, contract=S.CONTRACT,

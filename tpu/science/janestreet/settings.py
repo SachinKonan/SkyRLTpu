@@ -19,7 +19,7 @@ from pathlib import Path
 FAMILY = 'janestreet'
 CONTRACT = 'janestreet-v2'
 TTD_ENV = 'janestreet_online_update'
-EVALUATOR_COMMIT = '83e9fad'          # js-online-eval agent/js-online-eval, vendored byte-identical into evaluator/
+EVALUATOR_COMMIT = '227703f'          # js-online-eval agent/js-v4, vendored byte-identical into evaluator/
 HERE = Path(__file__).resolve().parent
 EVALUATOR = HERE / 'evaluator'
 SEED_RULE = EVALUATOR / 'prompts' / 'seed_evgenia_rule.py'
@@ -57,16 +57,59 @@ def _episode(cutoff):
     return dict(first=cutoff + 1, last=cutoff + EPISODE_DAYS, days='days-cv',
                 normalization=f'sets/{tag}/normalization.npz', ckpt=f'sets/{tag}/ckpt',
                 pattern='{arch}-seed{seed}-' + tag, checkpoint='fitted.npz',
-                calibration=f'calibration/v2/{tag}-{cutoff + 1}-{cutoff + EPISODE_DAYS}.json',
+                calibration=f'calibration/v4/{tag}-{cutoff + 1}-{cutoff + EPISODE_DAYS}.json',
                 wall_limit_s=600, stream_days=False)
 
 
 WINDOWS = {f'p{cutoff}': _episode(cutoff) for cutoff in PRACTICE_CUTOFFS}
 PRACTICE = tuple(WINDOWS)             # ('p997', 'p1097', 'p1197', 'p1297'), the order of every per-episode vector
+# v4 (user, 2026-12-13): every rule is scored on the two hidden-test stretches (score only; reward = sigmoid of the
+# mean u); a rule picked as a parent is also graded once on the validation stretch with spec['diagnostics'] (the
+# clue block of feedback.render_v4, no reward). p997 is not used by the v4 loop. The v4 calibrations add the
+# calm/average/volatile cutoffs; their r2_base / r2_noadapt and per-day terms are bit-identical to calibration/v2.
+VALIDATION = 'p1297'
+HIDDEN_TESTS = ('p1097', 'p1197')
 # The client's per-grade cap on top of the window's wall limit (queueing on a busy chip, worker startup).
 GRADE_MARGIN_S = 600
-# Window of each chip's worker on a grading host (4 chips): one practice episode per chip.
-CHIP_WINDOWS = PRACTICE
+# Window of each chip's worker on a grading host (4 chips). v4 (train-faster's map, 15 v6e hosts): hidden tests on
+# every chip but one validation chip on each of three hosts; even and odd hosts mirror each other so the two hidden
+# tests get the same number of chips. p997 is served by no v4 farm.
+VALIDATION_HOSTS = {1: ('p1297', 'p1097', 'p1197', 'p1097'),
+                    7: ('p1297', 'p1197', 'p1097', 'p1197'),
+                    14: ('p1297', 'p1097', 'p1197', 'p1097')}
+V4_HOSTS = (*range(13), 14, 16)      # v6e-128 slice 8qhe: h00-h12, h14, h16 (h13 serves another family)
+
+
+def host_index(hostname=None):
+    """This host's index on its slice: env JANESTREET_HOST_INDEX, else the hostname suffix ``-w-<n>``, else None."""
+    value = os.environ.get('JANESTREET_HOST_INDEX')
+    if value is None:
+        import socket
+        tail = (hostname or socket.gethostname()).rsplit('-w-', 1)
+        value = tail[1] if len(tail) == 2 else ''
+    return int(value) if str(value).isdigit() else None
+
+
+def chip_windows(index=None):
+    """The window of each of the 4 chips of host ``index`` (default: this host; a non-farm machine gets host 0's)."""
+    if index is None:
+        # Per-host override, e.g. JANESTREET_CHIP_WINDOWS="p1297,p1097,p1197,p1097". It must then be set for EVERY
+        # process of the host that loads this module (supervisor, Ray workers, bootstrap), which is why the default
+        # below is derived from the hostname instead.
+        named = tuple(w for w in os.environ.get('JANESTREET_CHIP_WINDOWS', '').split(',') if w)
+        if named:
+            unknown = [w for w in named if w not in WINDOWS]
+            if unknown or len(named) != 4:
+                raise ValueError(f'JANESTREET_CHIP_WINDOWS must name 4 of {sorted(WINDOWS)}, got {named}')
+            return named
+        index = host_index()
+    if index in VALIDATION_HOSTS:
+        return VALIDATION_HOSTS[index]
+    return (('p1097', 'p1097', 'p1197', 'p1197') if not (index or 0) % 2 else
+            ('p1197', 'p1197', 'p1097', 'p1097'))
+
+
+CHIP_WINDOWS = chip_windows()
 ARCHS = ('stacked', 'dense')
 MEMBERS = 3
 
