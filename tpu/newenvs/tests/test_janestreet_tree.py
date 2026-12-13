@@ -52,6 +52,8 @@ def E(monkeypatch):
     monkeypatch.setenv('TTD_JS_LOOP', 'tree')
     monkeypatch.setattr(E, '_VALIDATION', {})
     monkeypatch.setattr(E, '_ROOTS', [])
+    monkeypatch.setattr(E, '_STORE', {})
+    monkeypatch.setattr(E, '_STORE_DIR', [None])
     # the class reads TTD_JS_LOOP at import (as the client does at start): set the v4 class attributes here
     monkeypatch.setattr(E.JaneStreetEnv, 'loop', 'tree')
     monkeypatch.setattr(E.JaneStreetEnv, 'episode_rotation', ())
@@ -306,3 +308,135 @@ def test_tree_files_stay_outside_the_family_hash(E):
     """env.py is client-only: the v4 loop changes nothing the farms hash (no farm redeploy)."""
     names = [p.name for p in E.S.family_files()]
     assert 'env.py' not in names and 'settings.py' in names
+
+
+# ---- v4 evaluator interface (envsjs): digests, diagnostics on validation only, render_v4 ---------------------------
+
+def v4_farm(E, monkeypatch, delta=lambda code: 0.0):
+    """A Farm whose results carry a per-stretch digest, as envsjs's v4 evaluator; settings name VALIDATION."""
+    farm = Farm(delta)
+    real = Farm.__call__
+    seen = []
+
+    def call(self, code, key, episode):
+        r, hit = real(self, code, key, episode)
+        if r['status'] == 'ok':
+            r['digest'] = dict(window=episode, code=E.source_sha(code)[:8])
+        return r, hit
+    monkeypatch.setattr(Farm, '__call__', call)
+    monkeypatch.setattr(E.S, 'VALIDATION', 'p1297', raising=False)
+    return use_farm(E, monkeypatch, farm), seen
+
+
+def test_diagnostics_requested_only_on_validation_with_the_v4_evaluator(E, monkeypatch):
+    assert not E.diagnostics_episode('p1297') or getattr(E.S, 'VALIDATION', None)
+    monkeypatch.setattr(E.S, 'VALIDATION', 'p1297', raising=False)
+    assert E.diagnostics_episode('p1297') and not E.diagnostics_episode('p1097')
+    sent = []
+
+    class T:
+        results = {}
+
+        def grade_sync(self, request):
+            sent.append(request)
+            return dict(status='ok')
+    import tpu.science.grading_transport as GT
+    monkeypatch.setattr(GT.GradingTransport, 'instance', classmethod(lambda cls: T()))
+    E.grade_farm('src', 'k1', 'p1297')
+    E.grade_farm('src', 'k2', 'p1097')
+    assert sent[0].spec.get('diagnostics') is True and 'diagnostics' not in sent[1].spec
+    assert sent[0].time_cap_s == sent[1].time_cap_s + E.VALIDATION_EXTRA_S
+
+
+def test_digest_store_survives_a_restart_and_validation_is_graded_once(E, monkeypatch, tmp_path):
+    from ttt_discover.tinker_utils.state import State
+    farm, _ = v4_farm(E, monkeypatch)
+    E.set_digest_dir(str(tmp_path / 'dig'))
+    a = State(timestep=2, construction=[1.0, 1.1], code=rule('a'), value=0.6)
+    E.grade_tree_child(rule('a'), SimpleNamespace(code=rule('p'), construction=[1.0, 1.0]))
+    E.validate_states([a], step=1)
+    sha = E.source_sha(rule('a'))
+    assert set(json_load(tmp_path / 'dig' / f'{sha}.json')['digests']) == {'p1097', 'p1197', 'p1297'}
+    n = len(farm.calls)
+    # "restart": empty process caches, same directory -> no regrade
+    monkeypatch.setattr(E, '_VALIDATION', {})
+    monkeypatch.setattr(E, '_STORE', {})
+    b = State(timestep=2, construction=[1.0, 1.1], code=rule('a'), value=0.6)
+    E.validate_states([b], step=2)
+    assert len(farm.calls) == n and b.validation['u'] == a.validation['u']
+    assert E.digest_of(sha, 'p1297') == dict(window='p1297', code=sha[:8])
+
+
+def json_load(path):
+    import json
+    return json.loads(path.read_text())
+
+
+def test_concurrent_validation_of_one_rule_is_one_grade(E, monkeypatch):
+    import threading
+    import time
+    farm = Farm()
+    gate = threading.Event()
+
+    def slow(code, key, episode):
+        gate.wait(5)
+        return farm(code, key, episode)
+    use_farm(E, monkeypatch, slow)
+    out = []
+    threads = [threading.Thread(target=lambda: out.append(E.grade_validation(rule('x')))) for _ in range(4)]
+    for t in threads:
+        t.start()
+    time.sleep(0.2)
+    gate.set()
+    for t in threads:
+        t.join()
+    assert len(farm.calls) == 1 and len(out) == 4 and all(o['u'] == out[0]['u'] for o in out)
+
+
+def test_failed_validation_sets_value_zero_and_prefetch_tolerates_roots(E, monkeypatch):
+    from ttt_discover.tinker_utils.state import State
+    use_farm(E, monkeypatch, Farm())
+    bad = State(timestep=2, construction=[1.0, 1.1], code=rule('FAIL:p1297'), value=0.6)
+    E.validate_states([bad], step=1, prefetch=True)
+    assert bad.value == 0.0 and not hasattr(bad, 'js_step')
+    root = State(timestep=-1, construction=[1.0, 1.1], code=rule('r FAIL:p1297'), value=0.5)
+    assert E.validate_states([root], step=1, prefetch=True)['failed'] == [root.id]   # no raise in the prefetch
+    assert root.value == 0.5
+
+
+def test_prompt_uses_render_v4_with_parent_and_earlier_rule_digests(E, monkeypatch, tmp_path):
+    from ttt_discover.tinker_utils.state import State
+    v4_farm(E, monkeypatch, lambda c: 0.02 if 'child' in c else 0.0)
+    got = {}
+
+    def render_v4(**kw):
+        got.update(kw)
+        return '## Feedback on the parent rule\nRENDERED-V4'
+    from tpu.science.janestreet.evaluator.jsonline import feedback as FB
+    monkeypatch.setattr(FB, 'render_v4', render_v4, raising=False)
+    root = State(timestep=-1, construction=[TEST_U['p1097'], TEST_U['p1197']], code=rule('root'), value=0.5,
+                 observation=E.test_header(1.08), tried=[])
+    for w in E.TEST:
+        E.grade_code(rule('root'), w)
+    E.validate_states([root], step=0)
+    row = E.grade_tree_child(rule('child'), root)
+    child = State(timestep=0, construction=row['result_construction'], code=rule('child'), value=row['reward'],
+                  observation=row['stdout'],
+                  tried=[dict(step=0, change='x', delta=0.01, status='ok', reason=''),
+                         dict(step=0, change='y', delta=None, status='timeout', reason='over the time limit')])
+    E.validate_states([child], step=1)
+    env = E.JaneStreetEnv.__new__(E.JaneStreetEnv)
+    env.initial_state = child
+    prompt = env.get_question()
+    assert 'RENDERED-V4' in prompt and 'CHANGE: <your edit' in prompt and rule('child').strip() in prompt
+    rs, cs = E.source_sha(rule('root')), E.source_sha(rule('child'))
+    assert got['validation'] == E.digest_of(cs, 'p1297') and got['validation_parent'] == E.digest_of(rs, 'p1297')
+    assert [t[0] for t in got['tests']] == [E.digest_of(cs, w) for w in E.TEST]
+    assert [t[1] for t in got['tests']] == [E.digest_of(rs, w) for w in E.TEST]
+    assert got['validation_calibration']['r2_base'] == 0.021
+    assert got['tried'] == [('x', 0.01, None), ('y', None, 'over the time limit')]
+    # a root is compared with the baseline: no earlier-rule digests
+    env2 = E.JaneStreetEnv.__new__(E.JaneStreetEnv)
+    env2.initial_state = root
+    env2.get_question()
+    assert got['validation_parent'] is None and [t[1] for t in got['tests']] == [None, None]

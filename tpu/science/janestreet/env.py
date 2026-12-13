@@ -350,7 +350,8 @@ def result_row(result, block, cache_key, hit=False, episode=None):
                 stdout=header(episode, result.get('weighted_r2') if ok else None, u) + '\n' + block, metrics=metrics,
                 calibration=calibration, episode=episode, u=u, weighted_r2=result.get('weighted_r2') if ok else None,
                 delta_r2=result.get('delta_r2'), paired_se=result.get('paired_se'), status=status,
-                daily=(result.get('daily_sse'), result.get('daily_energy')) if ok else None)
+                daily=(result.get('daily_sse'), result.get('daily_energy')) if ok else None,
+                digest=result.get('digest') if ok else None)
 
 
 # ---- grading ------------------------------------------------------------------------------------
@@ -361,16 +362,29 @@ def cache_key(code, episode, replica=None):
                              hashlib.sha256(code.encode()).hexdigest(), replica or '')
 
 
+VALIDATION_EXTRA_S = 180.0
+
+
+def diagnostics_episode(episode):
+    """Whether a grade on ``episode`` asks the farm for the v4 diagnostics: the validation stretch only, and only when
+    the vendored evaluator is the v4 one (its settings name the VALIDATION stretch)."""
+    return getattr(S, 'VALIDATION', None) is not None and episode == S.VALIDATION
+
+
 def grade_farm(code, request_id, episode, label=''):
     """(farm result dict, cache hit) for one source on one episode of the janestreet family."""
     from tpu.science.grading_transport import GradingRequest, GradingTransport
     transport = GradingTransport.instance()
     hit = request_id in transport.results
-    request = GradingRequest(task=FAMILY, spec=dict(source=code, window=episode, family_sha256=S.family_sha256(),
-                                                    label=label),
+    spec = dict(source=code, window=episode, family_sha256=S.family_sha256(), label=label)
+    cap = float(S.window(episode)['wall_limit_s'] + S.GRADE_MARGIN_S)
+    if diagnostics_episode(episode):
+        # v4 evaluator (envsjs): the validation grade also runs the diagnostics of the clue block (+180 s cap)
+        spec['diagnostics'] = True
+        cap += VALIDATION_EXTRA_S
+    request = GradingRequest(task=FAMILY, spec=spec,
                              scope=dict(env=TTD_ENV, contract=CONTRACT, episode=episode), request_id=request_id,
-                             admission_timeout_s=7200,
-                             time_cap_s=float(S.window(episode)['wall_limit_s'] + S.GRADE_MARGIN_S))
+                             admission_timeout_s=7200, time_cap_s=cap)
     return transport.grade_sync(request), hit
 
 
@@ -385,7 +399,10 @@ def grade_code(code, episode, grade=grade_farm):
         return result_row(dict(status='compile_error', summary=dict(failure=dict(message=rejected[0]))), block, key,
                           episode=episode)
     result, hit = grade(code, key, episode)
-    return result_row(result, feedback_block(result), key, hit, episode=episode)
+    row = result_row(result, feedback_block(result), key, hit, episode=episode)
+    if row.get('digest') is not None:
+        save_digest(code, episode, row['digest'], row.get('calibration'))
+    return row
 
 
 def grade_episodes(code, episodes=PRACTICE, screened=None, grade=grade_farm):
@@ -460,6 +477,86 @@ def heldout_gain(child, champion, screened=None):
 
 # ---- v4 tree loop (TTD_JS_LOOP=tree) --------------------------------------------------------------
 
+# Per-rule store of the v4 evaluator's per-stretch digests (result['digest'], per-day lists ~15 KB per stretch) and
+# validation grades, content-addressed by source sha256: <dir>/<sha>.json = {code, digests: {window: digest},
+# validation: {...}}. Grades are bitwise reproducible on one chip type, so the store is never stale; it lives on the
+# trainer host (JANESTREET_DIGEST_DIR, default <run log_path>/js_digests set by the env) and survives restarts, so the
+# pool snapshot stays small (states keep only the sha of their parent). In memory when no directory is set.
+_STORE = {}
+_STORE_LOCK = threading.Lock()
+_STORE_DIR = [os.environ.get('JANESTREET_DIGEST_DIR') or None]
+
+
+def source_sha(code):
+    return hashlib.sha256((code or '').encode()).hexdigest()
+
+
+def set_digest_dir(path):
+    if path and not _STORE_DIR[0]:
+        from pathlib import Path
+        Path(path).mkdir(parents=True, exist_ok=True)
+        _STORE_DIR[0] = str(path)
+
+
+def _store_path(sha):
+    from pathlib import Path
+    return Path(_STORE_DIR[0]) / f'{sha}.json' if _STORE_DIR[0] else None
+
+
+def load_entry(sha):
+    """{code, digests, validation} of a rule by source sha (memory, then disk), or None."""
+    with _STORE_LOCK:
+        if sha in _STORE:
+            return _STORE[sha]
+    path = _store_path(sha)
+    if path is not None and path.is_file():
+        try:
+            entry = json.loads(path.read_text())
+        except ValueError:
+            return None
+        with _STORE_LOCK:
+            _STORE.setdefault(sha, entry)
+            return _STORE[sha]
+    return None
+
+
+def _update_entry(code, **fields):
+    sha = source_sha(code)
+    entry = load_entry(sha) or dict(code=code, digests={}, validation=None)
+    with _STORE_LOCK:
+        entry = _STORE.setdefault(sha, entry)
+        for key, value in fields.items():
+            if key == 'digests':
+                entry['digests'].update(value)
+            else:
+                entry[key] = value
+        snapshot = json.dumps(entry, separators=(',', ':'), default=float)
+    path = _store_path(sha)
+    if path is not None:
+        tmp = path.with_name(f'{path.name}.{threading.get_ident()}.tmp')
+        tmp.write_text(snapshot)
+        os.replace(tmp, path)
+    return entry
+
+
+def save_digest(code, episode, digest, calibration=None):
+    fields = dict(digests={episode: digest})
+    if calibration:
+        entry = load_entry(source_sha(code)) or {}
+        fields['calibration'] = dict(entry.get('calibration') or {}, **{episode: calibration})
+    _update_entry(code, **fields)
+
+
+def calibration_of(sha, episode):
+    entry = load_entry(sha) if sha else None
+    return ((entry or {}).get('calibration') or {}).get(episode)
+
+
+def digest_of(sha, episode):
+    entry = load_entry(sha) if sha else None
+    return ((entry or {}).get('digests') or {}).get(episode)
+
+
 def reward_from_u(u):
     """The reward and tree value of a u (here the hidden-test mean): max(1e-6, sigmoid(4 (u - 1)))."""
     import math
@@ -509,20 +606,24 @@ def grade_test(code, grade=grade_farm):
 TEST_MARK = '### test '
 
 
-def test_header(u_test, delta=None, parent_u_test=None):
-    """First observation line of a v4 rule: its hidden-test mean and its change from the rule it was edited from."""
+def test_header(u_test, delta=None, parent_u_test=None, parent_sha=None):
+    """First observation line of a v4 rule: its hidden-test mean, its change from the rule it was edited from, and that
+    rule's source sha256 (its digests, for the clue block's comparison with the earlier rule)."""
     def f(x):
         return '' if x is None else repr(float(x))
-    return f'{TEST_MARK}u_test={f(u_test)} delta={f(delta)} parent_u_test={f(parent_u_test)}'
+    return (f'{TEST_MARK}u_test={f(u_test)} delta={f(delta)} parent_u_test={f(parent_u_test)} '
+            f'parent_sha={parent_sha or ""}')
 
 
 def parse_test(observation):
-    """dict(u_test, delta, parent_u_test) from a v4 observation (None where absent)."""
+    """dict(u_test, delta, parent_u_test, parent_sha) from a v4 observation (None where absent)."""
     for line in (observation or '').split('\n'):
         if line.startswith(TEST_MARK):
             fields = dict(part.split('=', 1) for part in line[len(TEST_MARK):].split() if '=' in part)
-            return {k: (float(fields[k]) if fields.get(k) else None) for k in ('u_test', 'delta', 'parent_u_test')}
-    return dict(u_test=None, delta=None, parent_u_test=None)
+            out = {k: (float(fields[k]) if fields.get(k) else None) for k in ('u_test', 'delta', 'parent_u_test')}
+            out['parent_sha'] = fields.get('parent_sha') or None
+            return out
+    return dict(u_test=None, delta=None, parent_u_test=None, parent_sha=None)
 
 
 def u_test_of(state):
@@ -531,6 +632,10 @@ def u_test_of(state):
     if not c or len(c) != len(TEST) or any(x is None for x in c):
         return None
     return float(np.mean([float(x) for x in c]))
+
+
+def parent_state_code(state):
+    return getattr(state, 'code', None) or ''          # every v4 state (roots included) carries its source
 
 
 def grade_tree_child(code, parent_state, grade=grade_farm):
@@ -556,7 +661,7 @@ def grade_tree_child(code, parent_state, grade=grade_farm):
             metrics['janestreet/parent_u_test'] = parent_u
         if delta is not None:
             metrics['janestreet/delta_u_test'] = float(delta)
-    stdout = '\n'.join([test_header(out['u_test'], delta, parent_u)] +
+    stdout = '\n'.join([test_header(out['u_test'], delta, parent_u, source_sha(parent_state_code(parent_state)))] +
                        [header(name, out['rows'][name]['weighted_r2'], out['rows'][name]['u']) for name in TEST])
     return dict(reward=out['reward'] if out['ok'] else 0.0, correctness=1.0 if out['ok'] else 0.0,
                 raw_score=out['reward'] if out['ok'] else 0.0, msg=out['msg'],
@@ -570,12 +675,41 @@ _VALIDATION_LOCK = threading.Lock()
 
 
 def grade_validation(code, grade=grade_farm):
-    """The validation-stretch grade of one rule (clue block, never a reward), cached per source in this process.
-    Returns a JSON-able dict(ok, status, u, r2, r2_base, r2_noadapt, feedback, reason, daily_sse, daily_energy)."""
-    key = hashlib.sha256(code.encode()).hexdigest()
+    """The validation-stretch grade of one rule (clue block, never a reward), once per source: cached in this
+    process and in the digest store (survives restarts); concurrent calls for one source (the eager prefetch and a
+    draw) share one grade. Returns a JSON-able dict(ok, status, u, r2, r2_base, r2_noadapt, calibration, feedback,
+    reason, daily_sse, daily_energy)."""
+    from concurrent.futures import Future
+    key = source_sha(code)
     with _VALIDATION_LOCK:
-        if key in _VALIDATION:
-            return dict(_VALIDATION[key])
+        hit = _VALIDATION.get(key)
+        if isinstance(hit, dict):
+            return dict(hit)
+        if hit is None:
+            stored = (load_entry(key) or {}).get('validation')
+            if stored:
+                _VALIDATION[key] = stored
+                return dict(stored)
+            _VALIDATION[key] = mine = Future()
+        else:
+            mine = None
+    if mine is None:                       # another thread is grading this source: wait for it
+        return dict(hit.result())
+    try:
+        out = _grade_validation(code, key, grade)
+    except BaseException as exc:
+        with _VALIDATION_LOCK:
+            _VALIDATION.pop(key, None)
+        mine.set_exception(exc)
+        raise
+    with _VALIDATION_LOCK:
+        _VALIDATION[key] = out
+    _update_entry(code, validation=out)
+    mine.set_result(out)
+    return dict(out)
+
+
+def _grade_validation(code, key, grade):
     row = grade_code(code, VALIDATION, grade)
     ok = bool(row['correctness'])
     calibration = row.get('calibration') or {}
@@ -585,21 +719,20 @@ def grade_validation(code, grade=grade_farm):
                r2=row['weighted_r2'] if ok else None, r2_base=calibration.get('r2_base'),
                r2_noadapt=calibration.get('r2_noadapt'),
                feedback=(blocks.get(VALIDATION) or {}).get('feedback', ''), reason='' if ok else failure_reason(row),
-               daily_sse=daily[0], daily_energy=daily[1], source_sha256=key)
-    with _VALIDATION_LOCK:
-        _VALIDATION[key] = out
-    return dict(out)
+               daily_sse=daily[0], daily_energy=daily[1], source_sha256=key, calibration=calibration)
+    return out
 
 
-def validate_states(states, step, grade=grade_farm):
+def validate_states(states, step, grade=grade_farm, prefetch=False):
     """Loop hook (ttt_discover.rl.parent_validation): give every picked parent its validation grade (once per rule:
     a state already holding one is not regraded) and the current step (transient ``js_step``, the cut-off of its
     "Already tried" list). Returns dict(graded, failed=[ids whose validation failed]). A start rule (timestep -1)
     failing its validation stretch is a hard error."""
     from concurrent.futures import ThreadPoolExecutor
     unique = list({s.id: s for s in states}.values())
-    for s in unique:
-        s.js_step = step
+    if not prefetch:                       # the eager prefetch never sets a prompt's step
+        for s in unique:
+            s.js_step = step
     todo = [s for s in unique if not getattr(s, 'validation', None)]
     if todo:
         with ThreadPoolExecutor(max_workers=len(todo)) as pool:
@@ -607,8 +740,11 @@ def validate_states(states, step, grade=grade_farm):
         for s, v in zip(todo, results):
             s.validation = dict(v, step=step)
     failed = [s for s in unique if not s.validation.get('ok')]
+    for s in failed:
+        if s.timestep != -1:
+            s.value = 0.0                  # coordinator 12-13: a rule failing validation is a failure (value 0)
     roots = [s for s in failed if s.timestep == -1]
-    if roots:
+    if roots and not prefetch:
         raise RuntimeError(f'janestreet: a start rule fails its validation stretch {VALIDATION}: '
                            f'{roots[0].validation.get("reason")}')
     return dict(graded=len(todo), failed=[s.id for s in failed])
@@ -752,6 +888,47 @@ Two limits decide whether your reply is graded at all:
   0.35, so count them before you add a replayed day or an extra step: the rule above already
   uses {PARENT_PASSES}. Over the cap the whole run fails and scores 0.
 """
+
+
+PARENT_CODE_TREE = '''
+## The rule to edit
+Here is the rule we ran (the parent):
+```python
+{PARENT_CODE}
+```
+'''
+
+
+def v4_feedback(state, before_step):
+    """The parent's feedback section rendered by envsjs's v4 evaluator (jsonline.feedback.render_v4: hidden-test
+    score, validation clue block, both against the earlier rule, and the tried list), or None when the vendored
+    evaluator has no render_v4 or a digest is missing (the caller falls back to the loop's own rendering)."""
+    from .evaluator.jsonline import feedback as FB
+    render_v4 = getattr(FB, 'render_v4', None)
+    if render_v4 is None:
+        return None
+    sha = source_sha(state.code or initial_rule())
+    parent_sha = parse_test(state.observation).get('parent_sha') if state.timestep != -1 else None
+    own = {w: digest_of(sha, w) for w in TEST + (VALIDATION,)}
+    cal = {w: calibration_of(sha, w) for w in TEST + (VALIDATION,)}
+    if any(v is None for v in own.values()) or any(c is None for c in cal.values()):
+        return None
+    prev = {w: digest_of(parent_sha, w) for w in TEST + (VALIDATION,)} if parent_sha else {}
+    picked, _, _ = select_tried(getattr(state, 'tried', None) or [], before_step)
+    tried = [(e['change'], e['delta'] if is_scored(e) else None,
+              None if is_scored(e) else (e.get('reason') or e.get('status'))) for e in picked]
+    return render_v4(validation=own[VALIDATION], validation_calibration=cal[VALIDATION],
+                     tests=[(own[w], prev.get(w), cal[w]) for w in TEST],
+                     validation_parent=prev.get(VALIDATION), tried=tried)
+
+
+def render_prompt_v4(code, feedback_text):
+    close = RETURN_TREE
+    for key, value in dict(SOURCE_CAP=f'{CODE_CHAR_CAP:,}', PASS_CAP=f'{S.PASS_CAP:g}',
+                           PARENT_CHARS=f'{len(code.strip()):,}', PARENT_PASSES=f'{passes_of(code):g}').items():
+        close = close.replace('{' + key + '}', value)
+    parent = PARENT_CODE_TREE.replace('{PARENT_CODE}', code.strip('\n'))
+    return base_prompt() + parent + '\n' + feedback_text.strip('\n') + '\n' + close
 
 
 def render_prompt_tree(code, u_test, delta, validation, tried_text):
@@ -998,6 +1175,11 @@ class JaneStreetEnv(Environment):
         block = blocks[episode]
         return render_prompt(code, block['feedback'], block['r2'], seed['calibration'][episode])
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.loop == 'tree' and getattr(self.config, 'log_path', ''):
+            set_digest_dir(os.path.join(self.config.log_path, 'js_digests'))
+
     def _tree_question(self):
         """v4 prompt, rendered once per env (the base class re-asks for it when logging metrics): the parent, its
         hidden-test score, its validation clue block and its earlier children before this step."""
@@ -1011,6 +1193,14 @@ class JaneStreetEnv(Environment):
         step = getattr(state, 'js_step', None)
         if step is None:
             raise RuntimeError('janestreet v4: the parent has no js_step (set by validate_parents)')
+        code = state.code or initial_rule()
+        feedback = v4_feedback(state, step)
+        if feedback is not None:
+            self._question = render_prompt_v4(code, feedback)
+            return self._question
+        if getattr(S, 'VALIDATION', None) is not None:
+            raise RuntimeError('janestreet v4: the v4 evaluator is vendored but a digest of the parent (or of its '
+                               'earlier rule) is missing; refusing to fall back to the old clue block')
         test = parse_test(state.observation)
         u_test = u_test_of(state)
         self._question = render_prompt_tree(state.code or initial_rule(), u_test, test['delta'], state.validation,
