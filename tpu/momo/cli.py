@@ -174,7 +174,7 @@ TOP_KEYS = {'block', 'problem', 'out_dir', 'budget', 'pending_cap', 'selection',
             'max_waiting_per_model', 'max_block_seconds', 'health',
             'checkpoint_every', 'max_failures', 'job_timeout_seconds', 'failure_backoff_seconds',
             'max_identical_failures', 'grading_model', 'trees', 'models', 'adapters', 'train', 'tree_schedule',
-            'max_parents_per_adapter', 'commit', 'max_waiting_slots', 'fill_idle', 'fill_idle_waiting_per_model',
+            'max_parents_per_adapter', 'commit', 'max_waiting_slots', 'fill_idle', 'fill_idle_waiting_per_model', 'fill_idle_no_redirect',
             'explore_every', 'tree_quota'}
 REQUIRED_TOP = {'problem', 'out_dir', 'budget', 'trees', 'models', 'adapters', 'selection', 'eps'}
 SELECTION_KEYS = {'rule', 'home_prior', 'rho', 'k_own', 'k_off'}
@@ -581,6 +581,12 @@ def _check_v7(spec: dict, v7: bool) -> None:
             raise SpecError(f"{k} needs commit 'group'")
     if 'fill_idle' in spec and not isinstance(spec['fill_idle'], bool):
         raise SpecError('fill_idle must be true or false')
+    if 'fill_idle_no_redirect' in spec:
+        nr = spec['fill_idle_no_redirect']
+        if not isinstance(nr, list) or not nr or any(m not in spec['models'] for m in nr):
+            raise SpecError('fill_idle_no_redirect: expected a non-empty list of model tags of this spec')
+        if not spec.get('fill_idle'):
+            raise SpecError('fill_idle_no_redirect needs fill_idle true')
     if 'fill_idle_waiting_per_model' in spec:
         w = spec['fill_idle_waiting_per_model']
         if not (_pos_int(w) or isinstance(w, dict) and all(m in spec['models'] and _pos_int(v) for m, v in w.items())):
@@ -1065,6 +1071,7 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                                                  if spec.get('commit') == 'group' else 40 if v7 else 16)),
                     max_waiting_slots=int(spec.get('max_waiting_slots', 8)),
                     fill_idle=bool(spec.get('fill_idle', False)),
+                    fill_idle_no_redirect=frozenset(spec.get('fill_idle_no_redirect', ())),
                     fill_idle_waiting=(dict(spec['fill_idle_waiting_per_model'])
                                        if isinstance(spec.get('fill_idle_waiting_per_model'), dict) else
                                        {m: int(spec['fill_idle_waiting_per_model']) for m in spec['models']}

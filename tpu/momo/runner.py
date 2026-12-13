@@ -386,6 +386,10 @@ class RunConfig:
     # fill_idle_waiting: model -> its quota in waiting parent slots (absent: slots x parents_per_job)
     fill_idle: bool = False
     fill_idle_waiting: dict = field(default_factory=dict)
+    # models whose picks are never redrawn to another model (their slots wait for room / backoff instead): a slow
+    # or briefly unavailable model keeps the share the selector gives it (qubit 12-12: Tinker outages sent
+    # Inkling's parents to Gemma/Qwen). Empty = v8-fast as before, bit for bit.
+    fill_idle_no_redirect: frozenset = frozenset()
     explore_every: int = 0               # every N-th drawn job is a late-bloomer exploration job (0 = off)
 
 
@@ -915,12 +919,17 @@ class MomoRunner:
         for p in parents:
             tree = self.pool.tree.get(p['id'], '?')
             allowed = {m for m in healthy if waiting[m] < quota[m]}
-            if not allowed:
+            keep = self.cfg.fill_idle_no_redirect
+            if not allowed and not keep:
                 return None
             a = self.sel.choose(tree)
-            again = a.model not in allowed
-            if again:
-                a = self.sel.choose(tree, allowed_models=allowed)
+            again = False
+            if a.model not in keep:                # a no-redirect model's pick always stands (its slot waits)
+                if not allowed:
+                    return None
+                again = a.model not in allowed
+                if again:
+                    a = self.sel.choose(tree, allowed_models=allowed)
             waiting[a.model] += 1
             adapters.append(a)
             redraw.append(again)
