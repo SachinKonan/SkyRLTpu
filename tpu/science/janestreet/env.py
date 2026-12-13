@@ -901,6 +901,20 @@ Here is the rule we ran (the parent):
 '''
 
 
+def ensure_digests(code):
+    """({window: digest}, {window: calibration}) of one rule on the hidden-test and validation stretches. Missing ones
+    (a restart without JANESTREET_DIGEST_DIR, an evicted store) are regraded: transport cache hits in-process, else a
+    real grade, bitwise identical on one chip type. A failed grade leaves None."""
+    sha = source_sha(code)
+    windows = TEST + (VALIDATION,)
+    missing = [w for w in windows if digest_of(sha, w) is None or calibration_of(sha, w) is None]
+    for w in missing:
+        row = grade_code(code, w)                       # stores digest + calibration when ok
+        if row.get('correctness') and row.get('digest') is None:
+            return {w: None for w in windows}, {w: None for w in windows}
+    return {w: digest_of(sha, w) for w in windows}, {w: calibration_of(sha, w) for w in windows}
+
+
 def v4_feedback(state, before_step):
     """The parent's feedback section rendered by envsjs's v4 evaluator (jsonline.feedback.render_v4: hidden-test
     score, validation clue block, both against the earlier rule, and the tried list), or None when the vendored
@@ -911,11 +925,17 @@ def v4_feedback(state, before_step):
         return None
     sha = source_sha(state.code or initial_rule())
     parent_sha = parse_test(state.observation).get('parent_sha') if state.timestep != -1 else None
-    own = {w: digest_of(sha, w) for w in TEST + (VALIDATION,)}
-    cal = {w: calibration_of(sha, w) for w in TEST + (VALIDATION,)}
+    code = state.code or initial_rule()
+    own, cal = ensure_digests(code)
     if any(v is None for v in own.values()) or any(c is None for c in cal.values()):
         return None
-    prev = {w: digest_of(parent_sha, w) for w in TEST + (VALIDATION,)} if parent_sha else {}
+    prev = {}
+    if parent_sha:
+        entry = load_entry(parent_sha) or {}
+        # the earlier rule's digests; regraded from its stored source if a stretch is missing (bitwise reproducible);
+        # without any entry (should not happen: every parent was graded as a rule) it is compared with the baseline
+        prev = ensure_digests(entry['code'])[0] if entry.get('code') else {}
+    prev = {w: d for w, d in prev.items() if d is not None}
     picked, _, _ = select_tried(getattr(state, 'tried', None) or [], before_step)
     # each entry carries a delta or a failure text (render_v4 refuses (text, None, None))
     tried = [(e['change'], e['delta'] if is_scored(e) else None,

@@ -490,3 +490,21 @@ def test_prompt_uses_render_v4_with_parent_and_earlier_rule_digests(E, monkeypat
     env2.initial_state = root
     env2.get_question()
     assert got['validation_parent'] is None and [t[1] for t in got['tests']] == [None, None]
+
+
+def test_prompt_regrades_missing_digests_after_a_restart_without_a_store(E, monkeypatch):
+    """Roots are graded at sampler start; if their digests were never written to disk, a restarted client regrades
+    them (bitwise reproducible) instead of refusing the prompt."""
+    from ttt_discover.tinker_utils.state import State
+    farm = use_farm(E, monkeypatch, Farm())
+    root = State(timestep=-1, construction=[TEST_U['p1097'], TEST_U['p1197']], code=rule('root'), value=0.5,
+                 observation=E.test_header(1.08), tried=[])
+    E.validate_states([root], step=0)
+    monkeypatch.setattr(E, '_STORE', {})                 # restart: nothing on disk, nothing in memory
+    env = E.JaneStreetEnv.__new__(E.JaneStreetEnv)
+    env.initial_state = root
+    root.js_step = 1
+    n = len(farm.calls)
+    prompt = env.get_question()
+    assert '## Feedback on the parent rule' in prompt
+    assert sorted(e for _, e in farm.calls[n:]) == ['p1097', 'p1197', 'p1297']
