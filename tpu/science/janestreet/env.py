@@ -392,7 +392,8 @@ def grade_code(code, episode, grade=grade_farm):
     """Screen one source on one episode: the row the loop trains on (reward, u, feedback under its header)."""
     S.window(episode)
     check_loop_episodes((episode,))
-    key = cache_key(code, episode)
+    # a diagnostics (v4 validation) grade has its own request id: a plain grade of the window never stands in for it
+    key = cache_key(code, episode, replica='diagnostics' if diagnostics_episode(episode) else None)
     rejected = static_check(code)
     if rejected:
         block = static_feedback(*rejected)
@@ -560,9 +561,10 @@ def digest_of(sha, episode):
 def reward_from_u(u):
     """The reward and tree value of a u (here the hidden-test mean): max(1e-6, sigmoid(4 (u - 1)))."""
     import math
-    x = 4.0 * (float(u) - 1.0)
-    value = 1.0 / (1.0 + math.exp(-x)) if x >= -700 else 0.0
-    return max(1e-6, value)
+    u = float(u)
+    if not math.isfinite(u) or 4.0 * (1.0 - u) > 700.0:   # as jsonline/run.py reward_from: the floor, no exp
+        return 1e-6
+    return max(1e-6, 1.0 / (1.0 + math.exp(-4.0 * (u - 1.0))))
 
 
 def failure_reason(row):
@@ -915,8 +917,9 @@ def v4_feedback(state, before_step):
         return None
     prev = {w: digest_of(parent_sha, w) for w in TEST + (VALIDATION,)} if parent_sha else {}
     picked, _, _ = select_tried(getattr(state, 'tried', None) or [], before_step)
+    # each entry carries a delta or a failure text (render_v4 refuses (text, None, None))
     tried = [(e['change'], e['delta'] if is_scored(e) else None,
-              None if is_scored(e) else (e.get('reason') or e.get('status'))) for e in picked]
+              None if is_scored(e) else (e.get('reason') or e.get('status') or 'failed')) for e in picked]
     return render_v4(validation=own[VALIDATION], validation_calibration=cal[VALIDATION],
                      tests=[(own[w], prev.get(w), cal[w]) for w in TEST],
                      validation_parent=prev.get(VALIDATION), tried=tried)

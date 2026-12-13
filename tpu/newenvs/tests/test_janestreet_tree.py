@@ -89,6 +89,8 @@ def test_reward_is_sigmoid_of_the_mean_hidden_test_u(E, monkeypatch):
     assert E.parse_test(row['stdout'])['u_test'] == pytest.approx(u_test)
     assert 'clues of' not in row['stdout']                                # hidden test: score only
     assert E.reward_from_u(1.0) == 0.5 and E.reward_from_u(-500) == 1e-6
+    assert E.reward_from_u(float('nan')) == 1e-6 and E.reward_from_u(float('-inf')) == 1e-6
+    assert E.reward_from_u(1e9) == pytest.approx(1.0)
 
 
 @pytest.mark.parametrize('where', ['p1097', 'p1197'])
@@ -345,6 +347,12 @@ def test_diagnostics_requested_only_on_validation_with_the_v4_evaluator(E, monke
     E.grade_farm('src', 'k1', 'p1297')
     E.grade_farm('src', 'k2', 'p1097')
     assert sent[0].spec.get('diagnostics') is True and 'diagnostics' not in sent[1].spec
+    # the validation grade's request id differs from a plain grade of the same window
+    assert E.cache_key('src', 'p1297', replica='diagnostics') != E.cache_key('src', 'p1297')
+    keys = []
+    monkeypatch.setattr(E, 'grade_farm', None)
+    E.grade_code(RULE, 'p1297', grade=lambda c, k, e: (keys.append(k), Farm()(c, k, e))[1])
+    assert keys == [E.cache_key(RULE, 'p1297', replica='diagnostics')]
     assert sent[0].time_cap_s == sent[1].time_cap_s + E.VALIDATION_EXTRA_S
 
 
