@@ -508,3 +508,10 @@ def test_prompt_regrades_missing_digests_after_a_restart_without_a_store(E, monk
     prompt = env.get_question()
     assert '## Feedback on the parent rule' in prompt
     assert sorted(e for _, e in farm.calls[n:]) == ['p1097', 'p1197', 'p1297']
+
+
+def test_digest_store_creates_its_directory(E, monkeypatch, tmp_path):
+    """JANESTREET_DIGEST_DIR comes from the profile and may not exist yet (12-13 launch: first write crashed the client)."""
+    monkeypatch.setattr(E, '_STORE_DIR', [str(tmp_path / 'not' / 'yet')])
+    E.save_digest(rule('x'), 'p1097', dict(a=1), dict(r2_base=0.02))
+    assert (tmp_path / 'not' / 'yet' / (E.source_sha(rule('x')) + '.json')).is_file()

@@ -534,6 +534,7 @@ def _update_entry(code, **fields):
         snapshot = json.dumps(entry, separators=(',', ':'), default=float)
     path = _store_path(sha)
     if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)   # JANESTREET_DIGEST_DIR from the env is never created elsewhere
         tmp = path.with_name(f'{path.name}.{threading.get_ident()}.tmp')
         tmp.write_text(snapshot)
         os.replace(tmp, path)
