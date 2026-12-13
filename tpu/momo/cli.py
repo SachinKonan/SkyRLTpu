@@ -6,7 +6,7 @@ deps there); see DESIGN.md "Launch layout" for the Ray session a circuit block m
 Block spec (JSON; unknown keys are rejected):
 {
   "block": "circuit-b1",                       # name, used in logs
-  "problem": "circuit" | "erdos" | "ahc" | "kakeya" | "qubit",
+  "problem": "circuit" | "erdos" | "ahc" | "kakeya" | "qubit" | "janestreet",
   "out_dir": "/path/out",                      # checkpoint.json, jobs.jsonl, pool_final.json, summary.json
   "budget": {"jobs": 78, "parents_per_job": 8, "children": 32},   # programs = jobs x parents x children
   "pending_cap": 1,                            # max jobs in flight per state
@@ -212,7 +212,11 @@ V6_ONLY_KEYS = {'groups_per_update', 'inflight_fb', 'dispatch_fallback_seconds',
 V6_REFUSED_KEYS = {'every_jobs', 'frozen', 'pause_on_update', 'pause_deadline_seconds'}   # legacy-mode settings
 HEALTH_KEYS = {'zero_valid_jobs', 'window_jobs', 'min_valid_rate'}
 PROBLEM_ENV = {'circuit': 'science_placement', 'erdos': 'erdos_min_overlap', 'ahc': 'science_ahc',
-               'kakeya': 'kakeya_thin_triangles', 'qubit': 'science_routing'}
+               'kakeya': 'kakeya_thin_triangles', 'qubit': 'science_routing',
+               'janestreet': 'janestreet_online_update'}
+# Problems whose env keeps the start rules as parents for the whole run (env_type.puct_roots_eligible; Jane Street v4
+# tree loop): their pool is built with Pool(roots_eligible=True). build() checks the env class agrees.
+ROOTS_ELIGIBLE_PROBLEMS = frozenset({'janestreet'})
 
 # TTD_ENV -> (module, class): the same map as tpu/run_ttd_ensemble.py for the problems MOMO runs.
 ENV_CLASSES = {
@@ -222,6 +226,9 @@ ENV_CLASSES = {
     'science_routing': ('tpu.science.training_env', 'RoutingTrainingEnv'),
     'science_ahc': ('tpu.science.training_env', 'AHCTrainingEnv'),
     'kakeya_thin_triangles': ('tpu.science.kakeya_env', 'KakeyaEnv'),
+    # Jane Street v4 tree loop (SkyRL agent/js-v4; TTD_JS_LOOP=tree must be set before the module is imported:
+    # process_environment requires it in the client env and apply_process_environment sets it before prepare())
+    'janestreet_online_update': ('tpu.science.janestreet.env', 'JaneStreetEnv'),
 }
 
 
@@ -667,7 +674,8 @@ def tree_schedule_jobs(spec: dict) -> tuple[int, int] | None:
 def load_pool(spec: dict) -> Pool:
     """The block's merged pool; every adapter's model must be a writer tag of it."""
     pool = Pool.from_trees([TreeSource(t['path'], t['tree_id'], t['owner']) for t in spec['trees']],
-                           pending_cap=int(spec.get('pending_cap', 1)), tree_quota=spec.get('tree_quota'))
+                           pending_cap=int(spec.get('pending_cap', 1)), tree_quota=spec.get('tree_quota'),
+                           **(dict(roots_eligible=True) if spec['problem'] in ROOTS_ELIGIBLE_PROBLEMS else {}))
     check_writers(pool, spec)
     return pool
 
@@ -866,10 +874,20 @@ def process_environment(spec: dict, envs: dict[str, dict] | None = None) -> tupl
         if spec['models'][m]['kind'] == 'farm_train':
             warnings += check_train_env(m, envs[m], spec['models'][m])
         ttd_env = envs[m].get('TTD_ENV', 'erdos_min_overlap')
-        if spec['problem'] in ('kakeya', 'qubit') and ttd_env != PROBLEM_ENV[spec['problem']]:   # (older problems: unchanged behaviour)
+        if spec['problem'] in ('kakeya', 'qubit', 'janestreet') and ttd_env != PROBLEM_ENV[spec['problem']]:   # (older problems: unchanged behaviour)
             # the env class comes from TTD_ENV, not from 'problem': a mismatch would run another problem's env on these trees
             raise SpecError(f"{m}: client env TTD_ENV {ttd_env!r} does not match problem {spec['problem']!r} "
                             f"(expects {PROBLEM_ENV[spec['problem']]!r})")
+    if spec['problem'] == 'janestreet':
+        # JaneStreetEnv reads its loop at import (class attributes: tree loop, validate_parents, roots eligible) and
+        # grades only on the janestreet TPU farms. JANESTREET_* / TTD_JS_* are process-wide keys: the models' client
+        # envs must agree on them (checked above) and all reach this process.
+        if env.get('TTD_JS_LOOP') != 'tree':
+            raise SpecError(f"problem janestreet needs TTD_JS_LOOP=tree in the client environment (the v4 tree loop), "
+                            f"got {env.get('TTD_JS_LOOP')!r}")
+        if env.get('TTD_EVAL_BACKEND') != 'farm':
+            raise SpecError(f"problem janestreet needs TTD_EVAL_BACKEND=farm in the client environment, got "
+                            f"{env.get('TTD_EVAL_BACKEND')!r}")
     if spec['problem'] == 'kakeya' and not env.get('SKYRL_GRADER_HASH_FILES'):
         raise SpecError('problem kakeya needs SKYRL_GRADER_HASH_FILES (the slim kakeya list) in the client environment: '
                         'without it the local grader hash covers all of tpu/science and matches no kkfarm')
@@ -886,7 +904,7 @@ def process_environment(spec: dict, envs: dict[str, dict] | None = None) -> tupl
     return env, info, warnings
 
 
-PREFLIGHT_FAMILY = {'kakeya': 'kakeya', 'erdos': 'math', 'qubit': 'routing'}
+PREFLIGHT_FAMILY = {'kakeya': 'kakeya', 'erdos': 'math', 'qubit': 'routing', 'janestreet': 'janestreet'}
 
 
 def grading_preflight(problem: str, environ=os.environ, get=None) -> dict:
@@ -934,6 +952,30 @@ def grading_preflight(problem: str, environ=os.environ, get=None) -> dict:
                         f'{environ["SKYRL_GRADING_REGISTRY"]} accept client grader {client[:16]} (need {need}): '
                         f'{summary}. Fix SKYRL_GRADER_HASH_FILES in the client env (the farms\' shipped modules).')
     return dict(client_grader=client[:16], family=family, matched=matched, farms=len(seen), summary=summary)
+
+
+def attach_parent_validation(runner, spec: dict, expanders: dict) -> None:
+    """After the env classes are built: the pool's roots_eligible must be what the env classes say
+    (puct_roots_eligible), and an env with the validate_parents hook (Jane Street v4) gives the runner its parent
+    validation (backends.parent_validator). Every other problem: nothing is set."""
+    env_types = []
+    for e in expanders.values():
+        for u in (getattr(e, 'units', None) or {'': e}).values():
+            if getattr(u, '_env_type', None) is not None:
+                env_types.append(u._env_type)
+    want = runner.pool.roots_eligible
+    got = {bool(getattr(t, 'puct_roots_eligible', False)) for t in env_types}
+    if got - {want} or (want and not env_types):
+        raise SpecError(f"problem {spec['problem']!r}: the pool has roots_eligible={want} but the env classes say "
+                        f"{sorted(got)} (janestreet: every model must be a farm model whose env was imported with "
+                        f"TTD_JS_LOOP=tree; a resumed out_dir must come from the same problem)")
+    from .backends import parent_validator
+    validators = [v for v in map(parent_validator, env_types) if v is not None]
+    if want and (len(validators) != len(env_types)
+                 or any(mc['kind'] not in FARM_KINDS for mc in spec['models'].values())):
+        raise SpecError(f"problem {spec['problem']!r} needs farm models only, each with the env's validate_parents hook")
+    if validators:
+        runner.validate_parents = validators[0]     # (one process, one env module: every model's hook is the same)
 
 
 def apply_process_environment(env: dict, environ=os.environ) -> list[str]:
@@ -1270,6 +1312,8 @@ def build(spec: dict, *, dry_run: bool = False, resume: bool = False):
                     ad = next(a for a in spec['adapters'] if a['model'] == m)
                     check_train_shim_fresh(m, mc['train_url'], ad['sampler_path'])
         runner = MomoRunner(load_pool(spec), selector, expanders, slots, cfg)
+    if not dry_run:
+        attach_parent_validation(runner, spec, expanders)
     runner.out_dir_lock = lock     # held for the life of the process
     return runner, cfg
 

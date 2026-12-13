@@ -238,6 +238,9 @@ async def _rollout_parent_untimed(spec: ModelSpec, env_type, sampling_client, pa
     renderer = renderers.get_renderer(spec.renderer_name, tokenizer=get_tokenizer(spec.model_name))
     ds = SingleProblemDataset(config=cfg, renderer=renderer, sampler=cap)
     state = state_from_dict(parent, state_type=env_type.state_type)
+    hook = getattr(env_type, 'validate_parents', None)       # Jane Street v4 only (None: nothing changes)
+    if hook is not None:
+        n_tried = _enter_validated(hook, state, parent)
     builder = ds._make_env_group_builder(state, n)
     try:
         group = await do_group_rollout_and_filter_constant_reward(
@@ -252,6 +255,8 @@ async def _rollout_parent_untimed(spec: ModelSpec, env_type, sampling_client, pa
         logger.warning('%s cannot expand parent %s: %s', spec.model_name, parent.get('id'), exc)
         return ParentResult(parent['id'], _to_children([], n))
     out = ParentResult(parent['id'], _to_children(cap.children, n, grades))
+    if hook is not None:       # the entries env.step appended to THIS State object; Pool.commit adds them to the pool
+        out.tried = [dict(e) for e in (getattr(state, 'tried', None) or [])[n_tried:]]
     if group is not None:      # kept for MOMO-train (runner persists it per job); ignored by the pool
         try:
             tags = list(builder.logging_tags())
@@ -259,6 +264,42 @@ async def _rollout_parent_untimed(spec: ModelSpec, env_type, sampling_client, pa
             tags = []
         out.trajectory = TrainGroup(group, builder, tags, parent['id'])
     return out
+
+
+def _enter_validated(hook, state, parent: dict) -> int:
+    """Jane Street v4, before the parent's prompts are built: the runner has graded this parent's validation stretch
+    (MomoRunner._gate; the grade came with the pool dict), so the hook grades nothing here and only sets the State's
+    transient js_step to the job's step. Returns how many "Already tried" entries the pool dict holds (the State's
+    list beyond them is this rollout's)."""
+    from .runner import JOB_STEP
+    step = JOB_STEP.get()
+    if step is None:
+        raise RuntimeError('this env validates its parents (validate_parents) but the rollout has no job step')
+    if not parent.get('validation') or not getattr(state, 'validation', None):
+        # (the second: a ttt_discover whose State does not carry 'validation' / 'tried', i.e. older than 2ec425a)
+        raise RuntimeError(f'parent {parent.get("id")} reached a rollout without a validation grade')
+    out = hook([state], step)
+    if out.get('failed'):
+        raise RuntimeError(f'parent {parent.get("id")} failed its validation stretch but was selected')
+    return len(parent.get('tried') or [])
+
+
+def parent_validator(env_type):
+    """MomoRunner.validate_parents for an env with the validate_parents hook (Jane Street v4), else None.
+    The callable takes pool states (dicts; it does not change them) and the step, runs the hook on States built from
+    them (it grades the validation stretch once per rule) and returns dict(graded, failed=[ids], validation={id:
+    grade}); the runner copies the grades into the pool (Pool.apply_validation). Blocking: call it in a thread."""
+    hook = getattr(env_type, 'validate_parents', None)
+    if hook is None:
+        return None
+
+    def validate(parents: list[dict], step: int) -> dict:
+        from ttt_discover.tinker_utils.state import state_from_dict
+        states = [state_from_dict(p, state_type=env_type.state_type) for p in parents]
+        out = hook(states, step)
+        return dict(graded=out['graded'], failed=list(out['failed']),
+                    validation={s.id: dict(s.validation) for s in states if getattr(s, 'validation', None)})
+    return validate
 
 
 async def gather_or_cancel(coros) -> list:

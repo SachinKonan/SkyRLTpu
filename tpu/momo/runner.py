@@ -194,6 +194,9 @@ logger = logging.getLogger(__name__)
 # a retried job is a new dispatch with a new id; the incarnation rises on every start). The Inkling shim keys its
 # rollout groups by it.
 JOB_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar('momo_job_id', default=None)
+# The job's draw number (Pool.step_base + its sequence number), set with JOB_ID. Read only by a rollout whose env has
+# the validate_parents hook (Jane Street v4: the parent State's js_step, the cut-off of its "Already tried" list).
+JOB_STEP: contextvars.ContextVar[int | None] = contextvars.ContextVar('momo_job_step', default=None)
 
 
 class Expander:
@@ -462,6 +465,12 @@ class MomoRunner:
         self.jobs_done = jobs_done
         self.failures = 0
         self.fatal: Exception | None = None
+        # Jane Street v4 (set by the CLI from env_type.validate_parents, backends.parent_validator; None = every
+        # other problem, nothing changes): callable(parents, step) -> dict(graded, failed=[ids], validation={id:
+        # grade}). A draw whose parents lack a validation grade is not dispatched: the dispatcher grades them
+        # (_validate_pending) and draws again; a failed rule is no candidate from then on (Pool.validation_failed).
+        self.validate_parents = None
+        self._unvalidated: list[dict] = []
         self.queues = {m: asyncio.Queue() for m in expanders}
         self.outstanding = 0
         self.changed = asyncio.Event()
@@ -596,6 +605,38 @@ class MomoRunner:
         return f'{self.cfg.job_prefix}:{base}' if self.cfg.job_prefix else base
 
     # ------------------------------------------------------------------ dispatch
+    def _job_step(self, job: 'Job') -> int:
+        return self.pool.step_base + int(job.job_id[1:])
+
+    def _gate(self, parents: list[dict]) -> list[dict]:
+        """parents, or [] (and they are noted for _validate_pending) when validate_parents is on and one of them has
+        no validation grade yet. Called before any adapter draw, so a gated draw leaves no trace."""
+        if self.validate_parents is None:
+            return parents
+        todo = [p for p in parents if not p.get('validation')]
+        if not todo:
+            return parents
+        self._unvalidated = todo
+        return []
+
+    async def _validate_pending(self) -> None:
+        """Grade the validation stretch of the states the last draw wanted (in a thread: the grades go to the farms),
+        copy the grades into the pool. The hook raises when a start rule fails (the run stops)."""
+        todo = list({p['id']: p for p in self._unvalidated
+                     if not p.get('validation') and p['id'] in self.pool.by_id}.values())
+        self._unvalidated = []
+        if not todo:
+            return
+        step = self.pool.step_base + self._seq + 1          # the step of the job being drawn
+        started = time.monotonic()
+        out = await asyncio.to_thread(self.validate_parents, [dict(p) for p in todo], step)
+        self.pool.apply_validation(out.get('validation') or {}, out.get('failed') or ())
+        missing = [p['id'] for p in todo if p['id'] in self.pool.by_id and not self.pool.by_id[p['id']].get('validation')]
+        if missing:
+            raise RuntimeError(f'parent validation returned no grade for {missing}')
+        logger.info('parent validation (step %d): %d states, %d graded, failed %s, %.0f s', step, len(todo),
+                    out.get('graded', 0), list(out.get('failed') or ()), time.monotonic() - started)
+
     def _remaining(self) -> int:
         return self.cfg.budget_programs - self.charged
 
@@ -634,7 +675,7 @@ class MomoRunner:
                 self.block_lapses += 1
                 logger.info('pick for %s waited %.0f s: re-picking among the other models', skip,
                             time.monotonic() - self.blocked_since)
-        parents = self.pool.select(k)
+        parents = self._gate(self.pool.select(k))
         if not parents:
             return False
         writers = [self.pool.writer.get(p['id'], '?') for p in parents]
@@ -665,7 +706,7 @@ class MomoRunner:
         allowed = self._with_room(healthy) if fallback else healthy
         if not allowed:
             return False
-        parents = self.pool.select(k)
+        parents = self._gate(self.pool.select(k))
         if not parents:
             return False
         writers = [self.pool.writer.get(p['id'], '?') for p in parents]
@@ -743,7 +784,8 @@ class MomoRunner:
                 for i, c in enumerate(st['plan']):
                     if c['done'] or (tree, i) in self.plan_inflight:
                         continue
-                    c['ids'] = [x for x in c['ids'] if x in self.pool.by_id][:k]     # [:k]: the budget's last job
+                    c['ids'] = [x for x in c['ids'] if x in self.pool.by_id          # [:k]: the budget's last job
+                                and not self.pool.validation_failed(self.pool.by_id[x])][:k]
                     if c['ids']:
                         return [self.pool.by_id[x] for x in c['ids']], phase, (tree, i)
                     c['done'], skipped = True, True
@@ -806,6 +848,8 @@ class MomoRunner:
             return self._refill_v7()
         explore = bool(self.cfg.explore_every) and (self._seq + 1) % self.cfg.explore_every == 0
         parents = self._explore_parents(k) if explore else []
+        if parents and not self._gate(parents):
+            return False                       # (validate_parents: grade the picks first, then draw again)
         redraw = None
         if parents:                            # v8-fast exploration job: each tree's own adapter, no draw
             phase, plan = 'C', None
@@ -813,6 +857,7 @@ class MomoRunner:
         else:
             explore = False                    # (no tree has a selectable state: a normal job)
             parents, phase, plan = self._next_parents_v7(k)
+            parents = self._gate(parents)
             if not parents:
                 return False
             if self.cfg.fill_idle:
@@ -866,8 +911,8 @@ class MomoRunner:
         for i in range(len(job.parents)):
             if job.slot_done[i]:
                 kept = self.pool.by_id.get(job.parents[i]['id'])
-                blocked |= self.pool.lineage(kept) if kept is not None else {job.parents[i]['id']}
-        parents = self.pool.select(len(need), blocked=blocked)
+                blocked |= self.pool.blocks(kept) if kept is not None else {job.parents[i]['id']}
+        parents = self._gate(self.pool.select(len(need), blocked=blocked))
         if len(parents) < len(need):
             return False                       # not enough selectable parents right now: wait, as for a new job
         if self.cfg.fill_idle:
@@ -954,7 +999,7 @@ class MomoRunner:
                 if s['id'] in blocked or self.pool.pending.get(s['id'], 0) >= self.pool.pending_cap:
                     continue
                 picked.append(s)
-                blocked |= self.pool.lineage(s)
+                blocked |= self.pool.blocks(s)
                 break
         return picked
 
@@ -1043,11 +1088,12 @@ class MomoRunner:
             base = job.ext if slot is None else f'{job.ext}.p{slot}'
             bid = f'{base}~r{attempt}' if unit is not None and attempt else base
             try:
-                token = JOB_ID.set(bid)
+                token, step_token = JOB_ID.set(bid), JOB_STEP.set(self._job_step(job))
                 try:
                     task = asyncio.ensure_future(self.exp[model].expand(adapter, parents, self.cfg.children))
                 finally:
                     JOB_ID.reset(token)
+                    JOB_STEP.reset(step_token)
                 results = await _expand_within(task, self.cfg.job_timeout)
                 self.pool.check_results(results, [p['id'] for p in parents])
                 if slot is not None:
@@ -1440,6 +1486,9 @@ class MomoRunner:
                 self._start_waiting_v7()       # room freed or a backoff ended: waiting jobs first, as drawn
             while self._may_draw() and self._room() and self._dispatch_one():
                 pass
+            if self._unvalidated:              # validate_parents: the draw's picks get their grade, then draw again
+                await self._validate_pending()
+                continue
             wait = self._backoff_wait()
             if self.waiting and len(self.waiting) == self.outstanding and wait is None:
                 raise RuntimeError(f'{len(self.waiting)} drawn jobs wait but nothing is in flight or in backoff')
@@ -1624,12 +1673,13 @@ class MomoRunner:
                     await self.open[model].wait()    # the model is updating: start on the new weights
                 started = time.monotonic()
                 try:
-                    token = JOB_ID.set(job.ext)
+                    token, step_token = JOB_ID.set(job.ext), JOB_STEP.set(self._job_step(job))
                     try:
                         job.task = asyncio.ensure_future(
                             self.exp[model].expand(job.adapter, job.parents, self.cfg.children))
                     finally:
                         JOB_ID.reset(token)
+                        JOB_STEP.reset(step_token)
                     try:
                         results = await _expand_within(job.task, self.cfg.job_timeout)
                     except asyncio.CancelledError:
