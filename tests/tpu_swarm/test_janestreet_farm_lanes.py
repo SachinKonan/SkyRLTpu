@@ -5,6 +5,8 @@ a grade for p997 can only run on the host's p997 chip. Admitting against the fam
 one episode (3 grades waiting in Ray for its single chip) while its other chips idled and grades for their
 episodes were refused 429 (JS v2 run, 2026-12-11)."""
 import asyncio
+
+import pytest
 from types import SimpleNamespace
 import uuid
 
@@ -15,6 +17,13 @@ OPEN = dict(lease_id=None, owner_run='trained', token='t')
 LEASED = dict(lease_id='lease-1', owner_run='trained')
 FAMILIES = {'janestreet': dict(slots_per_host=JANESTREET_SLOTS, cpus=JANESTREET_CPUS, memory_gib=JANESTREET_GIB)}
 EPISODES = ('p997', 'p1097', 'p1197', 'p1297')
+
+
+@pytest.fixture(autouse=True)
+def four_episode_host(monkeypatch):
+    """These lane tests use the v2/v3 host layout (one chip per practice episode); v4's per-host map is tested
+    below with its own layouts."""
+    monkeypatch.setenv('JANESTREET_CHIP_WINDOWS', ','.join(EPISODES))
 
 
 def service(hosts=1):
@@ -119,3 +128,40 @@ def test_other_families_are_not_laned():
     grading.families, grading.ips = config.grading_families, ['h']
     assert grading.lane('kakeya', dict(window='p997')) is None and grading.lanes('kakeya') == {}
     assert grading.lanes('janestreet') == {e: 1 for e in EPISODES}
+
+
+def test_v4_host_without_the_validation_chip_refuses_it_with_429_so_the_client_moves_on(monkeypatch):
+    """v4 per-host map: a practice episode this host has no chip for is admitted to an empty lane -> 429 with a short
+    retry_after (the transport then tries another farm), never 400 (which would fail the candidate)."""
+    monkeypatch.setenv('JANESTREET_CHIP_WINDOWS', 'p1097,p1097,p1197,p1197')     # an even v4 host
+
+    async def run():
+        grading, futures = service()
+        status, view = await grading.submit(OPEN, body(grading, 'p1297'))
+        assert status == 429 and view['lane'] == 'p1297' and view['retry_after'] == LANE_RETRY_AFTER_S
+        assert view['lane_load']['total'] == 0
+        assert grading.lanes('janestreet') == {'p1097': 2, 'p1197': 2}
+        statuses = [(await grading.submit(OPEN, body(grading, 'p1097')))[0] for _ in range(4)]
+        assert statuses == [202, 202, 202, 429]  # two p1097 chips x open queue factor 1.5
+        await settle()
+        assert running_by_episode(futures) == ['p1097', 'p1097']
+        status, _ = await grading.submit(OPEN, body(grading, 'search'))
+        assert status == 400                    # not a practice episode at all: a bad request
+        await grading.close()
+    asyncio.run(run())
+
+
+def test_v4_validation_host_serves_p1297_on_one_chip(monkeypatch):
+    from tpu.science.janestreet import settings as S
+    monkeypatch.delenv('JANESTREET_CHIP_WINDOWS')
+    monkeypatch.setenv('JANESTREET_HOST_INDEX', '7')
+    assert S.chip_windows() == ('p1297', 'p1197', 'p1097', 'p1197')
+
+    async def run():
+        grading, futures = service()
+        assert grading.lanes('janestreet') == {'p1297': 1, 'p1197': 2, 'p1097': 1}
+        assert (await grading.submit(OPEN, body(grading, 'p1297')))[0] == 202
+        await settle()
+        assert running_by_episode(futures) == ['p1297']
+        await grading.close()
+    asyncio.run(run())

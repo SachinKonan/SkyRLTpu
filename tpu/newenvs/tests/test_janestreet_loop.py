@@ -68,10 +68,17 @@ def test_farm_requires_a_practice_episode_and_books_its_token(tmp_path):
     service = GradingService.__new__(GradingService)
     spec = service.validate_janestreet(dict(source='x', window='p1197'))
     assert spec['window'] == 'p1197'
+    # v4: any practice episode is a valid request (an unserved one gets a 429 from its empty lane, see
+    # tests/tpu_swarm/test_janestreet_farm_lanes.py); anything else is a bad request
+    assert service.validate_janestreet(dict(source='x', window='p997'))['window'] == 'p997'
     for bad in (None, 'search', 'p1397'):
         with pytest.raises(ValueError, match='practice episode'):
             service.validate_janestreet(dict(source='x', **({} if bad is None else dict(window=bad))))
-    assert janestreet_episode_tokens() == {f'grading_janestreet_{e}': 1 for e in PRACTICE}
+    # tokens = this host's chip layout (v4 per-host map; a non-farm machine gets host 0's)
+    from collections import Counter
+    from tpu.science.janestreet import settings as S
+    assert janestreet_episode_tokens() == {f'grading_janestreet_{e}': n for e, n in Counter(S.chip_windows()).items()}
+    assert janestreet_episode_tokens() == {'grading_janestreet_p1097': 2, 'grading_janestreet_p1197': 2}
     assert janestreet_token('p997') == 'grading_janestreet_p997'
 
 
@@ -99,7 +106,7 @@ def test_farm_host_declares_one_token_per_chip_episode():
     tokens = workload_resources(config, 0)
     assert tokens['grading_janestreet'] == 4
     assert {k: v for k, v in tokens.items() if k.startswith('grading_janestreet_')} == {
-        f'grading_janestreet_{e}': 1 for e in PRACTICE}
+        'grading_janestreet_p1097': 2, 'grading_janestreet_p1197': 2}     # v4 host-0 layout (non-farm machine)
     other = SimpleNamespace(idle_ranks=(), inference_only=True, chips_per_host=4,
                             grading_families={'kakeya': {'slots_per_host': 4}})
     assert not any(k.startswith('grading_janestreet') for k in workload_resources(other, 0))

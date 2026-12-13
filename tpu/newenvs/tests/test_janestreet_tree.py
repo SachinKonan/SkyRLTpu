@@ -37,10 +37,39 @@ class Farm:
             return dict(status='resource_exceeded', window=episode, summary=dict(failure=dict(
                 message='requested 3.35 passes; limit 3.0 per network per morning')), metrics={}), False
         u = TEST_U[episode] + self.delta(code)
-        return dict(status='ok', window=episode, weighted_r2=0.018 + 0.003 * u, u=u, reward=0.5,
-                    daily_r2=[0.02] * 30, daily_sse=[0.9] * 30, daily_energy=[1.0] * 30,
-                    calibration=dict(r2_base=0.021, r2_noadapt=0.018, sha256='c'),
+        r2 = 0.018 + 0.003 * u
+        sse = daily_sse(r2, code + episode)
+        return dict(status='ok', window=episode, weighted_r2=r2, u=u, reward=0.5,
+                    daily_r2=[0.02] * N_DAYS, daily_sse=sse, daily_energy=[1.0] * N_DAYS,
+                    calibration=CALIBRATION, digest=make_digest(r2, sse, diagnostics=episode == 'p1297'),
                     feedback=f'=== Evaluator feedback ===\nclues of {episode}\n=== end feedback ==='), False
+
+
+N_DAYS = 30
+
+
+def daily_sse(r2, salt):
+    """Per-day sse with day noise (sums to (1 - r2) * N_DAYS, energy 1 per day)."""
+    rng = np.random.default_rng(abs(hash(salt)) % 2**32)
+    noise = 0.01 * rng.standard_normal(N_DAYS)
+    return list((1 - r2) + noise - noise.mean())
+
+
+CALIBRATION = dict(r2_base=0.021, r2_noadapt=0.018, sha256='c', base_day_sse=daily_sse(0.021, 'base'),
+                   base_day_energy=[1.0] * N_DAYS, noadapt_day_sse=daily_sse(0.018, 'noadapt'),
+                   tercile_cutoffs=[0.8, 1.2])
+
+
+def make_digest(r2, sse, diagnostics=False):
+    """Shape of evaluator.jsonline.feedback.digest(record) (v4 evaluator, envsjs 227703f)."""
+    n = len(sse)
+    d = dict(status='ok', weighted_r2=r2, drift=None, diagnostics=None, sse=list(sse), energy=[1.0] * n,
+             fy=[0.02] * n, ff=[0.03] * n, prev_target_sd=[0.5 + i / n for i in range(n)],
+             sse_before_update=[None] * n, prev_sse_after_update=[None] * n)
+    if diagnostics:
+        d.update(sse_before_update=[x + 0.001 for x in sse], prev_sse_after_update=[x - 0.001 for x in sse],
+                 diagnostics=dict(clip_calls=10, clip_active=7))
+    return d
 
 
 @pytest.fixture
@@ -226,10 +255,16 @@ def test_tried_list_rendering(E):
 
 def test_env_records_children_on_the_parent_and_renders_them_next_step(E, monkeypatch):
     from ttt_discover.tinker_utils.state import State
-    use_farm(E, monkeypatch, Farm(lambda c: 0.02 if 'good' in c else -0.01))
+    use_farm(E, monkeypatch, Farm(lambda c: 0.02 if 'good' in c else -0.03 if 'bad' in c else -0.01))
     monkeypatch.setenv('TTD_ANSWER_MODEL_FAMILY', 'qwen')
-    parent = State(timestep=0, construction=[TEST_U['p1097'], TEST_U['p1197']], code=rule('parent'), value=0.6,
-                   observation=E.test_header(1.0875, 0.0012, 1.0863))
+    # the parent was graded as a child of a grandparent (its hidden-test digests + its parent's sha), then picked
+    grand = State(timestep=-1, construction=[TEST_U['p1097'], TEST_U['p1197']], code=rule('grand'), value=0.6)
+    E.grade_test(rule('grand'))
+    E.validate_states([grand], step=0)
+    row = E.grade_tree_child(rule('parent'), grand)
+    parent = State(timestep=0, construction=row['result_construction'], code=rule('parent'), value=row['reward'],
+                   observation=row['stdout'])
+    assert E.parse_test(parent.observation)['parent_sha'] == E.source_sha(rule('grand'))
     E.validate_states([parent], step=1)
 
     class Renderer:
@@ -252,10 +287,17 @@ def test_env_records_children_on_the_parent_and_renders_them_next_step(E, monkey
 
     env = make()
     prompt1 = env.get_question()
-    u_parent = (TEST_U['p1097'] + TEST_U['p1197']) / 2
-    assert f'Score {u_parent:.3f}. Change from the earlier rule: +0.001.' in prompt1
-    assert 'clues of p1297' in prompt1 and 'None yet' in prompt1 and 'CHANGE: <your edit' in prompt1
-    assert 'clues of p1097' not in prompt1 and 'clues of p1197' not in prompt1
+    u_parent = (TEST_U['p1097'] + TEST_U['p1197']) / 2 - 0.01        # the stub farm: -0.01 for non-'good' code
+    # the real render_v4 (envsjs 227703f) on v4-shaped digests: parent vs its earlier rule, no tried list yet
+    assert prompt1.count('## Feedback on the parent rule') == 1 and '"Earlier rule" = ' in prompt1
+    import re
+    score = re.search(r'Score (\d\.\d{3})\. Change from the earlier rule: ', prompt1)
+    assert score and float(score.group(1)) == pytest.approx(u_parent, abs=6e-4)
+    assert '1. Overall: ' in prompt1 and 'clipped on 70% of its calls' in prompt1
+    assert '### Already tried' not in prompt1 and 'CHANGE: <your edit' in prompt1
+    assert prompt1.index(rule('parent').strip()) < prompt1.index('## Feedback on the parent rule') < \
+        prompt1.index('## What to return')
+    assert 'clues of p1' not in prompt1                      # the old feedback blocks are not shown
     replies = ['</think>CHANGE: good edit\n```python\n' + rule('good') + '```',
                '</think>CHANGE: bad edit\n```python\n' + rule('bad') + '```',
                '</think>CHANGE: too many passes\n```python\n' + rule('FAIL:p1197') + '```',
@@ -263,16 +305,16 @@ def test_env_records_children_on_the_parent_and_renders_them_next_step(E, monkey
     for reply in replies:
         asyncio.run(make().step(reply, 1))
     assert [e['change'] for e in parent.tried] == ['good edit', 'bad edit', 'too many passes']
-    assert parent.tried[0]['delta'] == pytest.approx(0.02) and parent.tried[2]['reason'] == 'over the pass limit'
+    assert parent.tried[0]['delta'] == pytest.approx(0.03) and parent.tried[1]['delta'] == pytest.approx(-0.02) and parent.tried[2]['reason'] == 'over the pass limit'
     assert len(sampler.staged) == 2 and sampler.failed == 2
     child = sampler.staged[0]
     assert child.value == pytest.approx(sig((TEST_U['p1097'] + TEST_U['p1197']) / 2 + 0.02))
-    assert E.parse_test(child.observation)['delta'] == pytest.approx(0.02)
+    assert E.parse_test(child.observation)['delta'] == pytest.approx(0.03)
     assert env.get_question() == prompt1                    # rendered once per env (same step)
     E.validate_states([parent], step=2)                     # next step
     prompt2 = make().get_question()
-    assert '3 earlier edits of this rule: 2 scored, 1 failed.' in prompt2
-    assert '- good edit: +0.020\n- bad edit: -0.010\n- too many passes: failed, over the pass limit' in prompt2
+    assert ('### Already tried from this rule (hidden-test result for each)\n- good edit: +0.030 (better)\n'
+            '- bad edit: -0.020 (worse)\n- too many passes: failed, over the pass limit') in prompt2
     back = State.from_dict(parent.to_dict())
     assert back.tried == parent.tried
 

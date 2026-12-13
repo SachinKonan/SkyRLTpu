@@ -169,4 +169,4 @@ def test_vendored_start_champions_resolve_relative_and_stay_outside_the_family_h
         assert path.is_absolute() and hashlib.sha256(path.read_bytes()).hexdigest() == sha
         assert E.static_check(path.read_text()) is None
         assert path not in E.S.family_files()
-    assert E.S.family_sha256() == 'ba7b4e9b9c26010df2c05044bfc0bfd0175703682e47e87b0f445d596e4c1dc2'   # 83e9fad (56708bd1)
+    assert E.S.family_sha256() == '371fbc2e77ccd3cb55dfc6bb46554c9a04b5614acd90ee17b653263c83d9e7ec'   # v4 evaluator 227703f (envsjs 18d0a29e)

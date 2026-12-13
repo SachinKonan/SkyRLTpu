@@ -23,10 +23,13 @@ def janestreet_token(episode):
 
 
 def janestreet_episode_tokens():
-    """{grading_janestreet_<episode>: chips of a host serving it}: one per chip, from settings.CHIP_WINDOWS."""
-    from tpu.science.janestreet.settings import CHIP_WINDOWS
+    """{grading_janestreet_<episode>: chips of a host serving it}: one per chip of THIS host's layout
+    (settings.chip_windows(): v4 per-host map by hostname index / JANESTREET_HOST_INDEX / JANESTREET_CHIP_WINDOWS,
+    resolved at call time; older settings: CHIP_WINDOWS)."""
+    from tpu.science.janestreet import settings as js
+    windows = js.chip_windows() if hasattr(js, 'chip_windows') else js.CHIP_WINDOWS
     tokens = {}
-    for episode in CHIP_WINDOWS:
+    for episode in windows:
         tokens[janestreet_token(episode)] = tokens.get(janestreet_token(episode), 0) + 1
     return tokens
 

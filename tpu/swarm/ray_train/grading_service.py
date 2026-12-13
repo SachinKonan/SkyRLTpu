@@ -353,11 +353,13 @@ class GradingService:
         source = spec.get('source')
         if not isinstance(source, str) or not source or len(source.encode()) > MAX_PROGRAM_BYTES:
             raise ValueError('source must be a nonempty string of at most 1 MiB')
-        # v2: the episode is required (no default) and must be a practice episode one of this farm's chips serves.
+        # v2: the episode is required (no default) and must be a practice episode. v4 (per-host chip map): a
+        # practice episode this host has no chip for is NOT a bad request -- it is admitted to its lane, which has
+        # 0 slots here, so the farm answers 429 (retry_after LANE_RETRY_AFTER_S) and the client tries another farm
+        # (the transport is family-aware, not lane-aware; a 400 would fail the candidate).
         window = spec.get('window')
-        served = [name for name in js.PRACTICE if name in set(js.CHIP_WINDOWS)]
-        if window not in served:
-            raise ValueError(f'window must be a practice episode this farm serves: {served}')
+        if window not in js.PRACTICE:
+            raise ValueError(f'window must be a practice episode: {list(js.PRACTICE)}')
         admission = spec.get('admission_timeout_s', 1800)
         if type(admission) is not int or admission < 1:
             raise ValueError('admission_timeout_s must be a positive integer')
