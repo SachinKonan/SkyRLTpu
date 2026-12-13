@@ -165,3 +165,44 @@ def test_v4_validation_host_serves_p1297_on_one_chip(monkeypatch):
         assert running_by_episode(futures) == ['p1297']
         await grading.close()
     asyncio.run(run())
+
+
+def test_validation_diagnostics_flag_reaches_grade_py(monkeypatch):
+    """12-13 bug: validate_janestreet rebuilt the spec without 'diagnostics', so v4 validation grades ran plain. The
+    flag must survive admission and reach grade.grade_janestreet's spec (which puts it in the worker request)."""
+    monkeypatch.setenv('JANESTREET_CHIP_WINDOWS', 'p1297,p1097,p1197,p1097')
+    service = GradingService.__new__(GradingService)
+    assert service.validate_janestreet(dict(source='x', window='p1297', diagnostics=True))['diagnostics'] is True
+    assert service.validate_janestreet(dict(source='x', window='p1097'))['diagnostics'] is False
+    import pytest as _pt
+    with _pt.raises(ValueError, match='diagnostics'):
+        service.validate_janestreet(dict(source='x', window='p1297', diagnostics='yes'))
+    from tpu.science.janestreet import grade as G
+    sent = []
+
+    class Remote:
+        def options(self, **kw):
+            return SimpleNamespace(remote=lambda spec, *a, **k: sent.append(spec) or 'ref')
+    monkeypatch.setattr(G, 'grade_janestreet', Remote())
+    service.families, service.worker_root = {}, '/tmp'
+
+    async def run():
+        grading, futures = service_with_dispatch(monkeypatch)
+        status, _ = await grading.submit(OPEN, dict(body(grading, 'p1297'), spec=dict(source='x', window='p1297',
+                                         diagnostics=True, family_sha256=grading.janestreet_sha256())))
+        await settle()
+        assert status == 202 and futures and futures[0].spec.get('diagnostics') is True
+        await grading.close()
+    asyncio.run(run())
+
+
+def service_with_dispatch(monkeypatch):
+    grading, futures = service()
+
+    def dispatch(task, spec):
+        future = asyncio.get_running_loop().create_future()
+        future.window, future.spec = spec['window'], spec
+        futures.append(future)
+        return future
+    grading.dispatch = dispatch
+    return grading, futures

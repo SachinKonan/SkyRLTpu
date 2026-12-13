@@ -393,7 +393,9 @@ def grade_code(code, episode, grade=grade_farm):
     S.window(episode)
     check_loop_episodes((episode,))
     # a diagnostics (v4 validation) grade has its own request id: a plain grade of the window never stands in for it
-    key = cache_key(code, episode, replica='diagnostics' if diagnostics_episode(episode) else None)
+    # 'diagnostics2': validation grades made before the farm passed the flag through (12-13 <= 19:xxZ) were plain
+    # grades under the old replica id; the new id never reuses them.
+    key = cache_key(code, episode, replica='diagnostics2' if diagnostics_episode(episode) else None)
     rejected = static_check(code)
     if rejected:
         block = static_feedback(*rejected)

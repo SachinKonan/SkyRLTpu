@@ -404,11 +404,11 @@ def test_diagnostics_requested_only_on_validation_with_the_v4_evaluator(E, monke
     E.grade_farm('src', 'k2', 'p1097')
     assert sent[0].spec.get('diagnostics') is True and 'diagnostics' not in sent[1].spec
     # the validation grade's request id differs from a plain grade of the same window
-    assert E.cache_key('src', 'p1297', replica='diagnostics') != E.cache_key('src', 'p1297')
+    assert E.cache_key('src', 'p1297', replica='diagnostics2') != E.cache_key('src', 'p1297')
     keys = []
     monkeypatch.setattr(E, 'grade_farm', None)
     E.grade_code(RULE, 'p1297', grade=lambda c, k, e: (keys.append(k), Farm()(c, k, e))[1])
-    assert keys == [E.cache_key(RULE, 'p1297', replica='diagnostics')]
+    assert keys == [E.cache_key(RULE, 'p1297', replica='diagnostics2')]
     assert sent[0].time_cap_s == sent[1].time_cap_s + E.VALIDATION_EXTRA_S
 
 

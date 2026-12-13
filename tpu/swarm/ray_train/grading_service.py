@@ -366,8 +366,13 @@ class GradingService:
         label = spec.get('label', '')
         if not isinstance(label, str) or len(label) > 200:
             raise ValueError('label must be a short string')
+        diagnostics = spec.get('diagnostics', False)
+        if not isinstance(diagnostics, bool):
+            raise ValueError('diagnostics must be a boolean')
+        # v4: the validation grade asks for the evaluator's diagnostics (grade.py -> worker); dropping the flag here
+        # graded every v4 validation without them (12-13: no clue line 2, no clip rate).
         return dict(source=source, window=window, admission_timeout_s=admission, label=label,
-                    family_sha256=spec.get('family_sha256'))
+                    family_sha256=spec.get('family_sha256'), diagnostics=diagnostics)
 
     # -- dispatch (monkeypatchable seam) ---------------------------------
     def dispatch(self, task, spec):
