@@ -388,7 +388,9 @@ class RunConfig:
     fill_idle_waiting: dict = field(default_factory=dict)
     # models whose picks are never redrawn to another model (their slots wait for room / backoff instead): a slow
     # or briefly unavailable model keeps the share the selector gives it (qubit 12-12: Tinker outages sent
-    # Inkling's parents to Gemma/Qwen). Empty = v8-fast as before, bit for bit.
+    # Inkling's parents to Gemma/Qwen). While such a model's waiting slots are at its fill_idle quota no job is
+    # drawn (qubit 12-14: with no bound, all 144 jobs were drawn in 3 h from the early pool and ~730 Inkling slots
+    # queued behind them). Empty = v8-fast as before, bit for bit.
     fill_idle_no_redirect: frozenset = frozenset()
     explore_every: int = 0               # every N-th drawn job is a late-bloomer exploration job (0 = off)
 
@@ -913,7 +915,10 @@ class MomoRunner:
     def _draw_fill_idle(self, parents: list[dict]) -> tuple[list[Adapter], list[bool]] | None:
         """fill_idle: per parent, the selector's normal draw; when its model is not allowed (in backoff, or its
         waiting slots, counting the ones this job already took, are at its quota) one more draw restricted to the
-        allowed models' adapters. None (nothing reserved or charged) when some parent has no allowed model."""
+        allowed models' adapters. None (nothing reserved or charged) when some parent has no allowed model.
+        fill_idle_no_redirect: a listed model's pick is never redrawn (not in backoff, not at quota); when its waiting
+        slots are already at its quota the job is not drawn now (None), so draws follow that model's own pace instead
+        of piling its picks up behind the other models' free capacity."""
         quota, waiting, healthy = self._fill_quota(), self._waiting_by_model(), self._healthy()
         adapters, redraw = [], []
         for p in parents:
@@ -924,7 +929,10 @@ class MomoRunner:
                 return None
             a = self.sel.choose(tree)
             again = False
-            if a.model not in keep:                # a no-redirect model's pick always stands (its slot waits)
+            if a.model in keep:                    # a no-redirect model's pick is never redrawn to another model:
+                if waiting[a.model] >= quota[a.model]:     # with its waiting slots full the job is not drawn now
+                    return None                    # (drawn again later, from the live pool): draws keep its pace
+            else:                                  # (backoff alone does not hold it: its picks wait out an outage)
                 if not allowed:
                     return None
                 again = a.model not in allowed

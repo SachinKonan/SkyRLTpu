@@ -28,17 +28,34 @@ def stub(picks, keep, healthy, waiting):
 P = [{'id': 'p1'}, {'id': 'p2'}]
 
 
-def test_inkling_pick_stands_when_full_or_in_backoff():
-    # inkling at its quota AND unhealthy (backoff): its picks stay inkling, no redraw
-    r = stub(['inkling', 'inkling'], {'inkling'}, {'gemma', 'qwen'}, {'inkling': 2})
+def test_inkling_pick_stands_in_backoff_when_it_has_room():
+    # inkling unhealthy (backoff) but below its quota: its picks stay inkling, no redraw
+    r = stub(['inkling', 'inkling'], {'inkling'}, {'gemma', 'qwen'}, {})
     adapters, redraw = MomoRunner._draw_fill_idle(r, P)
     assert [a.model for a in adapters] == ['inkling', 'inkling'] and redraw == [False, False]
 
 
-def test_inkling_pick_stands_even_when_no_model_has_room():
+def test_inkling_pick_stands_even_when_no_model_is_healthy():
     r = stub(['inkling', 'inkling'], {'inkling'}, set(), {})
     adapters, redraw = MomoRunner._draw_fill_idle(r, P)
     assert [a.model for a in adapters] == ['inkling', 'inkling']
+
+
+def test_inkling_at_quota_holds_the_draw_instead_of_redirecting():
+    # inkling's waiting slots full: the job is not drawn now (None), never redrawn to gemma/qwen
+    r = stub(['inkling'], {'inkling'}, {'gemma', 'qwen', 'inkling'}, {'inkling': 2})
+    assert MomoRunner._draw_fill_idle(r, P) is None
+    assert r.sel.calls == [None]                       # one unrestricted draw, no restricted redraw
+
+
+def test_inkling_quota_counts_the_slots_this_job_takes():
+    # one slot of room: the first parent takes it, the second inkling pick holds the job
+    r = stub(['inkling', 'inkling'], {'inkling'}, {'gemma', 'qwen', 'inkling'}, {'inkling': 1})
+    assert MomoRunner._draw_fill_idle(r, P) is None
+    # a gemma pick for the second parent is fine
+    r = stub(['inkling', 'gemma'], {'inkling'}, {'gemma', 'qwen', 'inkling'}, {'inkling': 1})
+    adapters, redraw = MomoRunner._draw_fill_idle(r, P)
+    assert [a.model for a in adapters] == ['inkling', 'gemma'] and redraw == [False, False]
 
 
 def test_other_models_still_redraw_and_default_is_unchanged():
