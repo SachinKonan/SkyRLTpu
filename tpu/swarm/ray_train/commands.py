@@ -224,6 +224,13 @@ def inference_environment(config, root, run, head=None, group=None, slot=0):
             raise ValueError("invalid TP8 v6e-8 engine slot")
         env.update(TPU_VISIBLE_CHIPS="0,1,2,3,4,5,6,7",
                    TPU_CHIPS_PER_PROCESS_BOUNDS="2,4,1")
+    elif v.tp == 1:
+        # One engine per chip of a 4-chip v5p host: a 1x1x1 process on its own chip and TPU port.
+        if slot not in range(config.engines_per_host) or pair:
+            raise ValueError("invalid TP1 engine slot")
+        port = config.ports.inference_tpu + slot
+        env.update(TPU_VISIBLE_CHIPS=str(slot), TPU_CHIPS_PER_PROCESS_BOUNDS="1,1,1", TPU_PROCESS_PORT=str(port),
+                   TPU_PROCESS_ADDRESSES=f"localhost:{port}", ALLOW_MULTIPLE_LIBTPU_LOAD="1")
     elif v.tp == 2:
         if slot not in (0, 1) or pair:
             raise ValueError("invalid TP2 engine slot")
