@@ -474,6 +474,11 @@ def seed_state_fields():
     return dict(_SEED)
 
 
+if os.environ.get('SELFOPT_POLICY'):   # self-optimization: a candidate program picks the parents (client only)
+    from tpu.swarm.ray_train import selfopt_policy
+    selfopt_policy.install()
+
+
 class KakeyaEnv(Environment):
     reward_function = KakeyaReward
     state_type = State
@@ -513,6 +518,9 @@ class KakeyaEnv(Environment):
             prompt = render_prompt(code, feedback, parent_area, grandparent, ideas=False)
             if self._count_tokens(prompt) > PROMPT_TOKEN_TARGET:
                 prompt = render_prompt(code, compact_feedback(feedback), parent_area, grandparent, ideas=False)
+        if os.environ.get('SELFOPT_POLICY'):   # self-optimization: the candidate's guidance for this parent
+            from tpu.swarm.ray_train import selfopt_policy
+            prompt = selfopt_policy.with_suffix(prompt, state.id)
         return prompt
 
     def _build_metrics(self, outs, correct_format, message, parsed_code):
