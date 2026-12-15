@@ -1,6 +1,7 @@
 """The janestreet grading family: the Ray task's chip routing against a fake worker socket, readiness, the farm
 service's validation and family-hash fence, the client's static check, and the hashes the family must not move."""
 import asyncio
+import collections
 import json
 import socket
 import threading
@@ -162,9 +163,14 @@ def test_supervisor_worker_env_is_one_chip():
     assert command[command.index('--pass-cap') + 1] == '3.0' and command[command.index('--source-cap') + 1] == '4000'
     S = supervise.S
     assert S.CHIP_WINDOWS == S.chip_windows() and len(S.CHIP_WINDOWS) == 4
-    served = [w for h in S.V4_HOSTS for w in S.chip_windows(h)]
+    served = [w for h in S.V4_HOSTS for w in S.chip_windows(h, 4, 'e90d80f2')]
     assert (served.count('p1297'), served.count('p1097'), served.count('p1197'), served.count('p997')) == (3, 29, 28, 0)
-    assert S.host_index('t1v-n-e90d80f2-w-11') == 11 and S.chip_windows(7)[0] == S.VALIDATION == 'p1297'
+    assert S.host_index('t1v-n-e90d80f2-w-11') == 11 and S.chip_windows(7, 4, 'e90d80f2')[0] == S.VALIDATION == 'p1297'
+    # a v6e-8 host serves all 8 chips, and a spot slice gets hidden tests only (a lost validation grade blocks a step)
+    assert len(S.chip_windows(0, 8, 'e90d80f2')) == 8 and S.host_slice('t1v-n-261d6877-w-7') == '261d6877'
+    assert S.VALIDATION not in S.chip_windows(7, 8, '261d6877')
+    assert sorted(collections.Counter(S.chip_windows(0, 8, '261d6877')).values()) == [4, 4]
+    assert S.host_chips() >= 1
     # chip kinds: each kind reads its own calibration, and the monitor/final kind is the first listed (v6e)
     assert S.DEVICE_KIND == S.DEVICE_KINDS[0] == 'TPU v6 lite' and 'TPU v5' in S.DEVICE_KINDS
     assert S.calibration_object('p1097') == 'calibration/v4/tpu-v6-lite/t1097-1098-1197.json'

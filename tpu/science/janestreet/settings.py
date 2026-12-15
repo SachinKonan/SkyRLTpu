@@ -77,6 +77,17 @@ GRADE_MARGIN_S = 600
 VALIDATION_HOSTS = {1: ('p1297', 'p1097', 'p1197', 'p1097'),
                     7: ('p1297', 'p1197', 'p1097', 'p1197'),
                     14: ('p1297', 'p1097', 'p1197', 'p1097')}
+# Validation chips live only on this slice. A validation grade blocks a parent's whole step, so it must not sit on a
+# preemptible host: a spot v6e-8 that is taken away mid-grade would stall a step until the farm came back, while a
+# lost hidden-test grade is simply regraded elsewhere by the transport.
+VALIDATION_SLICES = ('e90d80f2',)         # the reserved v6e-128 slice (hostnames t1v-n-<slice>-w-<index>)
+
+
+def host_slice(hostname=None):
+    """The slice id in a TPU hostname 't1v-n-<slice>-w-<index>', or '' if the name has no such part."""
+    import socket
+    parts = (hostname or socket.gethostname()).split('-')
+    return parts[2] if len(parts) > 3 and parts[0] == 't1v' else ''
 V4_HOSTS = (*range(13), 14, 16)      # v6e-128 slice 8qhe: h00-h12, h14, h16 (h13 serves another family)
 
 
@@ -90,8 +101,31 @@ def host_index(hostname=None):
     return int(value) if str(value).isdigit() else None
 
 
-def chip_windows(index=None):
-    """The window of each of the 4 chips of host ``index`` (default: this host; a non-farm machine gets host 0's)."""
+CHIPS_PER_HOST = 4                    # a v6e-128 or v5p host; a v6e-8 is a single host with 8 chips
+
+
+def host_chips():
+    """How many TPU chips this host has: env JANESTREET_CHIPS, else the /dev/vfio device count, else CHIPS_PER_HOST.
+
+    Read without jax so every process that imports this module (supervisor, Ray workers, bootstrap) agrees on the
+    chip count, and a v6e-8 host serves all 8 chips instead of leaving half idle.
+    """
+    value = os.environ.get('JANESTREET_CHIPS')
+    if value and value.isdigit() and int(value) > 0:
+        return int(value)
+    try:
+        n = len([p for p in os.listdir('/dev/vfio') if p.isdigit()])
+    except OSError:
+        n = 0
+    return n or CHIPS_PER_HOST
+
+
+def chip_windows(index=None, chips=None, slice_id=None):
+    """The window of each chip of host ``index`` (default: this host; a non-farm machine gets host 0's).
+
+    The hidden-test windows alternate in pairs and the pattern repeats to however many chips the host has, so the
+    two stretches always get the same number of chips on an even chip count. A validation host keeps p1297 on chip 0.
+    """
     if index is None:
         # Per-host override, e.g. JANESTREET_CHIP_WINDOWS="p1297,p1097,p1197,p1097". It must then be set for EVERY
         # process of the host that loads this module (supervisor, Ray workers, bootstrap), which is why the default
@@ -99,14 +133,21 @@ def chip_windows(index=None):
         named = tuple(w for w in os.environ.get('JANESTREET_CHIP_WINDOWS', '').split(',') if w)
         if named:
             unknown = [w for w in named if w not in WINDOWS]
-            if unknown or len(named) != 4:
-                raise ValueError(f'JANESTREET_CHIP_WINDOWS must name 4 of {sorted(WINDOWS)}, got {named}')
+            if unknown:
+                raise ValueError(f'JANESTREET_CHIP_WINDOWS must name windows of {sorted(WINDOWS)}, got {named}')
+            if len(named) != (chips or host_chips()):
+                raise ValueError(f'JANESTREET_CHIP_WINDOWS names {len(named)} windows, this host has '
+                                 f'{chips or host_chips()} chips')
             return named
         index = host_index()
-    if index in VALIDATION_HOSTS:
-        return VALIDATION_HOSTS[index]
-    return (('p1097', 'p1097', 'p1197', 'p1197') if not (index or 0) % 2 else
-            ('p1197', 'p1197', 'p1097', 'p1097'))
+        slice_id = host_slice()
+    n = chips or host_chips()
+    if index in VALIDATION_HOSTS and (slice_id is None or slice_id in VALIDATION_SLICES):
+        base = VALIDATION_HOSTS[index]
+    else:
+        base = (('p1097', 'p1097', 'p1197', 'p1197') if not (index or 0) % 2 else
+                ('p1197', 'p1197', 'p1097', 'p1097'))
+    return tuple(base[i % len(base)] for i in range(n))
 
 
 CHIP_WINDOWS = chip_windows()
