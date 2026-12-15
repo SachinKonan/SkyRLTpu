@@ -74,13 +74,24 @@ GRADE_MARGIN_S = 600
 # Window of each chip's worker on a grading host (4 chips). v4 (train-faster's map, 15 v6e hosts): hidden tests on
 # every chip but one validation chip on each of three hosts; even and odd hosts mirror each other so the two hidden
 # tests get the same number of chips. p997 is served by no v4 farm.
-VALIDATION_HOSTS = {1: ('p1297', 'p1097', 'p1197', 'p1097'),
-                    7: ('p1297', 'p1197', 'p1097', 'p1197'),
-                    14: ('p1297', 'p1097', 'p1197', 'p1097')}
-# Validation chips live only on this slice. A validation grade blocks a parent's whole step, so it must not sit on a
-# preemptible host: a spot v6e-8 that is taken away mid-grade would stall a step until the farm came back, while a
-# lost hidden-test grade is simply regraded elsewhere by the transport.
-VALIDATION_SLICES = ('e90d80f2',)         # the reserved v6e-128 slice (hostnames t1v-n-<slice>-w-<index>)
+# A validation grade blocks a parent's whole step, so validation chips live only on NON-PREEMPTIBLE slices: a spot
+# host taken away mid-grade would stall a step until the farm came back, while a lost hidden-test grade is simply
+# regraded elsewhere by the transport. Hostnames are t1v-n-<slice>-w-<index>.
+VALIDATION_SLICES = ('e90d80f2', '261d6877')      # the two reserved v6e-128 slices (8qhe, 4qbm)
+# One validation chip (chip 0) on every VALIDATION_EVERY-th host of such a slice, so a slice of ~30 hosts carries
+# ~7 of them and losing one slice cannot take the count to zero. 3 chips served ~16 parent grades per step across
+# 2 runs; more runs or shorter steps need more, hence one per four hosts rather than a fixed list.
+VALIDATION_EVERY = 4
+VALIDATION_OFFSET = 3                             # index % VALIDATION_EVERY == OFFSET -> h03, h07, h11, h15, ...
+
+
+def is_validation_host(index, slice_id=None):
+    """Whether host ``index`` of ``slice_id`` serves the validation stretch on its chip 0."""
+    if index is None:
+        return False
+    if slice_id is not None and slice_id not in VALIDATION_SLICES:
+        return False
+    return index % VALIDATION_EVERY == VALIDATION_OFFSET
 
 
 def host_slice(hostname=None):
@@ -142,12 +153,12 @@ def chip_windows(index=None, chips=None, slice_id=None):
         index = host_index()
         slice_id = host_slice()
     n = chips or host_chips()
-    if index in VALIDATION_HOSTS and (slice_id is None or slice_id in VALIDATION_SLICES):
-        base = VALIDATION_HOSTS[index]
-    else:
-        base = (('p1097', 'p1097', 'p1197', 'p1197') if not (index or 0) % 2 else
-                ('p1197', 'p1197', 'p1097', 'p1097'))
-    return tuple(base[i % len(base)] for i in range(n))
+    hidden = (('p1097', 'p1097', 'p1197', 'p1197') if not (index or 0) % 2 else
+              ('p1197', 'p1197', 'p1097', 'p1097'))
+    if is_validation_host(index, slice_id):
+        # chip 0 validates; the rest of the host's chips keep the hidden-test pattern
+        return (VALIDATION,) + tuple(hidden[i % len(hidden)] for i in range(n - 1))
+    return tuple(hidden[i % len(hidden)] for i in range(n))
 
 
 CHIP_WINDOWS = chip_windows()

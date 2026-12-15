@@ -164,8 +164,13 @@ def test_supervisor_worker_env_is_one_chip():
     S = supervise.S
     assert S.CHIP_WINDOWS == S.chip_windows() and len(S.CHIP_WINDOWS) == 4
     served = [w for h in S.V4_HOSTS for w in S.chip_windows(h, 4, 'e90d80f2')]
-    assert (served.count('p1297'), served.count('p1097'), served.count('p1197'), served.count('p997')) == (3, 29, 28, 0)
+    assert served.count('p997') == 0 and served.count('p1297') == len([h for h in S.V4_HOSTS if S.is_validation_host(h, 'e90d80f2')])
+    assert abs(served.count('p1097') - served.count('p1197')) <= 4 and len(served) == 4 * len(S.V4_HOSTS)
     assert S.host_index('t1v-n-e90d80f2-w-11') == 11 and S.chip_windows(7, 4, 'e90d80f2')[0] == S.VALIDATION == 'p1297'
+    # validation: chip 0 of every 4th host of a RESERVED slice, so losing one slice cannot take the count to zero
+    assert S.is_validation_host(7, 'e90d80f2') and S.is_validation_host(11, '261d6877')
+    assert not S.is_validation_host(8, 'e90d80f2') and not S.is_validation_host(7, 'spot1234')
+    assert len([h for h in range(5, 32) if S.is_validation_host(h, '261d6877')]) == 7
     # a v6e-8 host serves all 8 chips, and a spot slice gets hidden tests only (a lost validation grade blocks a step)
     assert len(S.chip_windows(0, 8, 'e90d80f2')) == 8 and S.host_slice('t1v-n-261d6877-w-7') == '261d6877'
     assert S.VALIDATION not in S.chip_windows(7, 8, '261d6877')
