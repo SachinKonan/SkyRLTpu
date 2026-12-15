@@ -173,8 +173,8 @@ def test_supervisor_worker_env_is_one_chip():
     assert len([h for h in range(5, 32) if S.is_validation_host(h, '261d6877')]) == 7
     # a v6e-8 host serves all 8 chips, and a spot slice gets hidden tests only (a lost validation grade blocks a step)
     assert len(S.chip_windows(0, 8, 'e90d80f2')) == 8 and S.host_slice('t1v-n-261d6877-w-7') == '261d6877'
-    assert S.VALIDATION not in S.chip_windows(7, 8, '261d6877')
-    assert sorted(collections.Counter(S.chip_windows(0, 8, '261d6877')).values()) == [4, 4]
+    assert S.VALIDATION not in S.chip_windows(7, 8, 'spot1234')          # a spot slice: hidden tests only
+    assert sorted(collections.Counter(S.chip_windows(0, 8, 'spot1234')).values()) == [4, 4]
     assert S.host_chips() >= 1
     # chip kinds: each kind reads its own calibration, and the monitor/final kind is the first listed (v6e)
     assert S.DEVICE_KIND == S.DEVICE_KINDS[0] == 'TPU v6 lite' and 'TPU v5' in S.DEVICE_KINDS
