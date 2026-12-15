@@ -165,6 +165,10 @@ def test_supervisor_worker_env_is_one_chip():
     served = [w for h in S.V4_HOSTS for w in S.chip_windows(h)]
     assert (served.count('p1297'), served.count('p1097'), served.count('p1197'), served.count('p997')) == (3, 29, 28, 0)
     assert S.host_index('t1v-n-e90d80f2-w-11') == 11 and S.chip_windows(7)[0] == S.VALIDATION == 'p1297'
+    # chip kinds: each kind reads its own calibration, and the monitor/final kind is the first listed (v6e)
+    assert S.DEVICE_KIND == S.DEVICE_KINDS[0] == 'TPU v6 lite' and 'TPU v5p' in S.DEVICE_KINDS
+    assert S.calibration_object('p1097') == 'calibration/v4/tpu-v6-lite/t1097-1098-1197.json'
+    assert S.calibration_object('p1097', 'TPU v5p') == 'calibration/v4/tpu-v5p/t1097-1098-1197.json'
     assert [(w['first'], w['last']) for w in supervise.S.WINDOWS.values()] == [(998, 1097), (1098, 1197), (1198, 1297), (1298, 1397)]
 
 

@@ -154,9 +154,10 @@ def check_reference(result, tolerance=S.READINESS_TOLERANCE):
     if r2 is None or base is None:
         return 'seed rule grade or calibration lacks a weighted R^2'
     device = (result.get('metrics') or {}).get('device_kind')
-    if device != S.DEVICE_KIND or calibration.get('device_kind') != device:
-        # R^2 differs ~8e-7 across chip types: the calibration must be made on the grading chip type (v6e only).
-        return f"chip {device!r} / calibration made on {calibration.get('device_kind')!r}; both must be {S.DEVICE_KIND!r}"
+    if device not in S.DEVICE_KINDS or calibration.get('device_kind') != device:
+        # R^2 differs ~8e-7 across chip kinds: the calibration must be made on the grading chip's own kind.
+        return (f"chip {device!r} / calibration made on {calibration.get('device_kind')!r}; the chip must be one of "
+                f"{list(S.DEVICE_KINDS)} and the calibration must be from that same kind")
     if abs(float(r2) - float(base)) > tolerance:
         return f'seed rule weighted R^2 {r2:.6f} differs from calibration r2_base {base:.6f} by more than {tolerance:g}'
     return None

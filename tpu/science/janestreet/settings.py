@@ -54,7 +54,7 @@ PRACTICE_CUTOFFS = (997, 1097, 1197, 1297)
 
 def _episode(cutoff):
     tag = f't{cutoff}'
-    return dict(first=cutoff + 1, last=cutoff + EPISODE_DAYS, days='days-cv',
+    return dict(tag=tag, first=cutoff + 1, last=cutoff + EPISODE_DAYS, days='days-cv',
                 normalization=f'sets/{tag}/normalization.npz', ckpt=f'sets/{tag}/ckpt',
                 pattern='{arch}-seed{seed}-' + tag, checkpoint='fitted.npz',
                 calibration=f'calibration/v4/{tag}-{cutoff + 1}-{cutoff + EPISODE_DAYS}.json',
@@ -115,8 +115,25 @@ MEMBERS = 3
 
 # Readiness: the seed rule (Evgenia's) graded on every chip must reproduce the calibration's r2_base.
 READINESS_TOLERANCE = 1e-9   # envsjs: all 32 v6e chips bitwise identical; chip types differ by ~8e-7, a misconfiguration by >= 1e-3
-# Grading is v6e only, and the calibration must come from the same chip type (its device_kind).
-DEVICE_KIND = 'TPU v6 lite'
+# Grading may run on any chip kind listed here, and a grade's calibration must come from the SAME kind: a rule's R^2
+# differs by about 8e-7 between kinds, which is 1e-3 of an episode's baseline-vs-no-update gap, so u is comparable
+# across kinds only when each kind has its own calibration. The readiness gate (grade.check_reference) still demands
+# the seed rule to reproduce that calibration's r2_base to READINESS_TOLERANCE on every chip.
+DEVICE_KINDS = ('TPU v6 lite', 'TPU v5p')
+DEVICE_KIND = DEVICE_KINDS[0]              # the kind monitor and final-test grades must use (v6e), and the default
+# Calibrations are stored per chip kind: calibration/v4/<slug>/<tag>-<first>-<last>.json, slug from the device kind.
+CALIBRATION_ROOT = 'calibration/v4'
+
+
+def kind_slug(device_kind=None):
+    """Bucket folder for a chip kind: 'TPU v6 lite' -> 'tpu-v6-lite'."""
+    return (device_kind or DEVICE_KIND).lower().replace(' ', '-')
+
+
+def calibration_object(name, device_kind=None):
+    """Bucket path of one window's calibration for a chip kind."""
+    w = window(name)
+    return f"{CALIBRATION_ROOT}/{kind_slug(device_kind)}/{w['tag']}-{w['first']}-{w['last']}.json"
 # Per-host state (sockets, locks, staged data, venv): one Jane Street farm per host.
 STATE = Path(os.environ.get('JANESTREET_STATE') or Path.home() / '.cache' / 'janestreet')
 

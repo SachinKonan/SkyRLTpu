@@ -91,17 +91,38 @@ def stage(name):
     return p
 
 
-def fetch_calibration(name):
-    """The calibration JSON is fetched on every (re)start, so envsjs's upload takes effect at the next restart."""
+def device_kind(python):
+    """This host's TPU kind, read from chip 0 under the one-chip environment (cached in STATE)."""
+    cache = S.STATE / 'device_kind.txt'
+    if cache.is_file():
+        kind = cache.read_text().strip()
+        if kind:
+            return kind
+    out = subprocess.run([str(python), '-c', 'import jax; print(jax.devices()[0].device_kind)'],
+                         env=chip_env(0), capture_output=True, text=True, timeout=600)
+    kind = (out.stdout or '').strip().splitlines()[-1] if out.stdout.strip() else ''
+    if not kind:
+        raise RuntimeError(f'could not read the TPU kind: {out.stderr[-400:]}')
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(kind + chr(10))
+    log('janestreet_device_kind', device_kind=kind)
+    return kind
+
+
+def fetch_calibration(name, kind=None):
+    """The calibration JSON of this host's chip kind, fetched on every (re)start, so envsjs's upload takes effect at
+    the next restart. A rule's R^2 differs between chip kinds, so a v5p farm must never read the v6e calibration."""
     w, p = S.window(name), window_paths(name)
     tmp = p['calibration'].with_suffix('.tmp')
-    r = gcloud('cp', f"{S.BUCKET}/{w['calibration']}", str(tmp))
+    r = gcloud('cp', f"{S.BUCKET}/{S.calibration_object(name, kind)}", str(tmp))
     if r.returncode:
         return None
     data = json.loads(tmp.read_text())
     if (data.get('first'), data.get('last')) != (w['first'], w['last']) or not data.get('r2_base') \
             or data.get('r2_noadapt') is None:
         raise RuntimeError(f'calibration for {name} does not cover {w["first"]}-{w["last"]} or lacks r2_base/r2_noadapt')
+    if kind and data.get('device_kind') != kind:
+        raise RuntimeError(f'calibration for {name} was made on {data.get("device_kind")!r}, this host is {kind!r}')
     tmp.replace(p['calibration'])
     return p['calibration']
 
@@ -149,9 +170,10 @@ class Worker:
 
     def start(self):
         self.clear()
-        if fetch_calibration(self.name) is None:
-            log('janestreet_calibration_missing', chip=self.chip, window=self.name,
-                uri=f"{S.BUCKET}/{S.window(self.name)['calibration']}")
+        kind = device_kind(self.python)
+        if fetch_calibration(self.name, kind) is None:
+            log('janestreet_calibration_missing', chip=self.chip, window=self.name, device_kind=kind,
+                uri=f"{S.BUCKET}/{S.calibration_object(self.name, kind)}")
             self.next_start = time.monotonic() + 300
             return
         logfile = S.STATE / 'run' / f'chip{self.chip}.log'
