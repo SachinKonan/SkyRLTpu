@@ -119,7 +119,7 @@ READINESS_TOLERANCE = 1e-9   # envsjs: all 32 v6e chips bitwise identical; chip 
 # differs by about 8e-7 between kinds, which is 1e-3 of an episode's baseline-vs-no-update gap, so u is comparable
 # across kinds only when each kind has its own calibration. The readiness gate (grade.check_reference) still demands
 # the seed rule to reproduce that calibration's r2_base to READINESS_TOLERANCE on every chip.
-DEVICE_KINDS = ('TPU v6 lite', 'TPU v5p')
+DEVICE_KINDS = ('TPU v6 lite', 'TPU v5')      # exactly what jax reports: a v5p host says 'TPU v5'
 DEVICE_KIND = DEVICE_KINDS[0]              # the kind monitor and final-test grades must use (v6e), and the default
 # Calibrations are stored per chip kind: calibration/v4/<slug>/<tag>-<first>-<last>.json, slug from the device kind.
 CALIBRATION_ROOT = 'calibration/v4'
