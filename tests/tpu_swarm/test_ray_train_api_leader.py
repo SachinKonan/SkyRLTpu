@@ -126,3 +126,24 @@ def test_log_writeback_uploads_only_changed_files(tmp_path, monkeypatch):
     fail[0] = False
     module.Host.sync_run(host)
     assert uploads[-1] == ['a.log']
+
+
+def test_client_writeback_syncs_only_changes_into_client_prefix(tmp_path, monkeypatch):
+    calls = []
+    class GCS:
+        def __init__(self, *args):
+            pass
+        def transfer(self, command, label, **kwargs):
+            calls.append((label, command))
+    monkeypatch.setattr(module, 'GCS', GCS)
+    (tmp_path / 'client/tinker_log').mkdir(parents=True)
+    (tmp_path / 'client/tinker_log/1.json').write_text('{}')
+    host = SimpleNamespace(rank=0, trainer_leader=0, run=tmp_path, log=tmp_path / 'host.jsonl',
+                           config=SimpleNamespace(run_gcs='gs://test/run', cache=None))
+    host.run_sync_lock, host.stopping = threading.Lock(), threading.Event()
+    host._sync_run = lambda: module.Host._sync_run(host)
+    module.Host.sync_run(host)
+    command = next(command for label, command in calls if label == 'client-writeback')
+    # rsync (changed files only, never deletes) into the same prefix `cp --recursive client run/` used to fill.
+    assert command[:2] == ['rsync', '--recursive'] and '--delete-unmatched-destination-objects' not in command
+    assert command[-2:] == [str(tmp_path / 'client'), 'gs://test/run/client']

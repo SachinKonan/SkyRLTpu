@@ -703,7 +703,11 @@ class Host:
         gcs = GCS(self.run / "run-writeback", self.config.cache)
         client = self.run / "client"
         if self.rank == 0 and client.exists() and any(client.iterdir()):
-            gcs.transfer(["cp", "--recursive", str(client), self.config.run_gcs + "/"], "client-writeback", timeout=300)
+            # rsync uploads only new or changed files. `cp --recursive` re-wrote every file each sync: JS v4 runs keep
+            # 3.6-6.3k files in client/tinker_log, which cost ~17M GCS writes (~$86) on 2026-12-14. No deletes, so
+            # nothing written to the bucket by other means is removed.
+            gcs.transfer(["rsync", "--recursive", str(client), self.config.run_gcs + "/client"], "client-writeback",
+                         timeout=300)
             from .checkpoint_retention import PLAN, checkpoint_plan, reclaim_completed_checkpoints
             plan = None
             try:
