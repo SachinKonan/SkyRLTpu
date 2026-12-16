@@ -732,6 +732,7 @@ def model_spec_from_env(env: dict, model_tag: str, overrides: dict | None = None
                   phase1_max_tokens=int(env.get('TTD_M0_PHASE1_MAX_TOKENS') or env.get('PHASE1_MAX_TOKENS') or 26000),
                   context_window=int(env.get('TTD_M0_CONTEXT_WINDOW') or env.get('CONTEXT_WINDOW') or 32768),
                   temperature=float(env.get('TEMPERATURE', '1.0')), eval_timeout=int(env.get('EVAL_TIMEOUT', '1100')),
+                  grade_wait_timeout=float(env.get('TTD_GRADE_WAIT_TIMEOUT') or 8000.0),
                   num_cpus_per_task=int(env.get('NUM_CPUS_PER_TASK', '1')),
                   eval_backend=env.get('TTD_EVAL_BACKEND') or 'local', log_path=log_path,
                   answer_family=env.get('TTD_ANSWER_MODEL_FAMILY', '') if env.get('TTD_ANSWER_ONLY_CODE') == '1' else '')

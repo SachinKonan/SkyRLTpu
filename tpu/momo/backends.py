@@ -69,6 +69,10 @@ class ModelSpec:
     context_window: int = 28672
     temperature: float = 1.0
     eval_timeout: int = 1100
+    # how long a rollout waits for its children's grades (TTD_GRADE_WAIT_TIMEOUT of the frozen runs). Past it the
+    # dataset builder scores the child 0.0 as if invalid, so starved grading lanes would silently zero children
+    # (JS b2, 12-16: 152 of 192). 8000 = ttt_discover's default, used when the client env does not set it.
+    grade_wait_timeout: float = 8000.0
     num_cpus_per_task: int = 2
     eval_backend: str = 'local'     # TTD_EVAL_BACKEND of the frozen runs (run_ttd_ensemble's default is 'local')
     log_path: str = '/tmp/momo'
@@ -234,7 +238,8 @@ async def _rollout_parent_untimed(spec: ModelSpec, env_type, sampling_client, pa
     cfg = DatasetConfig(problem_type=spec.problem_type, env_type=env_type, batch_size=1,
                         model_name_for_tokenizer=spec.model_name, renderer_name=spec.renderer_name, group_size=n,
                         num_cpus_per_task=spec.num_cpus_per_task, eval_timeout=spec.eval_timeout,
-                        eval_backend=spec.eval_backend, log_path=spec.log_path, member_tag=None)
+                        eval_backend=spec.eval_backend, log_path=spec.log_path, member_tag=None,
+                        timeout=spec.grade_wait_timeout)
     renderer = renderers.get_renderer(spec.renderer_name, tokenizer=get_tokenizer(spec.model_name))
     ds = SingleProblemDataset(config=cfg, renderer=renderer, sampler=cap)
     state = state_from_dict(parent, state_type=env_type.state_type)

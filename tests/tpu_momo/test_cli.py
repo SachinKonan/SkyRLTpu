@@ -313,6 +313,9 @@ def test_model_spec_from_client_env():
     # Smoke 2026-11-26: DatasetConfig defaulted to eval_backend 'ray', which science grading refuses.
     assert (ms.eval_backend, ms.num_cpus_per_task) == ('local', 4)
     assert cli.model_spec_from_env(dict(env, TTD_ANSWER_ONLY_CODE='0'), 'gemma').answer_family == ''
+    # the grade wait of the frozen runs is used; unset keeps ttt_discover's 8000 s
+    assert ms.grade_wait_timeout == 8000.0
+    assert cli.model_spec_from_env(dict(env, TTD_GRADE_WAIT_TIMEOUT='172800'), 'gemma').grade_wait_timeout == 172800.0
     for bad in ({'TTD_EVAL_BACKEND': 'ray'}, {'NUM_CPUS_PER_TASK': '1'}):
         with pytest.raises(cli.SpecError, match='science envs grade'):
             cli.model_spec_from_env(dict(env, **bad), 'gemma')
