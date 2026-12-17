@@ -151,23 +151,129 @@ def with_suffix(prompt, state_id):
 
 
 def install():
-    """Route PUCTSampler.sample_states through the candidate when SELFOPT_POLICY is set. Idempotent."""
+    """Route PUCTSampler.sample_states through the candidate (SELFOPT_POLICY) and/or the per-step advisor
+    (SELFOPT_ADVISOR_URL). Idempotent."""
     global _installed
-    if _installed or not policy_path():
+    if _installed or not (policy_path() or advisor_url()):
         return False
     from ttt_discover.tinker_utils.sampler import PUCTSampler
     stock = PUCTSampler.sample_states
 
     def sample_states(self, num_states):
-        picked = policy_sample(self, num_states)
-        if picked is not None:
-            return picked
-        _suffix.clear()
-        return stock(self, num_states)
+        picked = policy_sample(self, num_states) if policy_path() else None
+        if picked is None:
+            _suffix.clear()
+            picked = stock(self, num_states)
+        if advisor_url():
+            advise(self, picked)
+        return picked
 
     PUCTSampler.sample_states = sample_states
     _installed = True
     return True
+
+
+# ---- per-step advisor: a model reads a parent's lineage and writes the guidance for its next children -----------------
+ADVISOR_PROMPT = """You are advising a smaller model that is improving a program step by step. The task is Kakeya-128:
+choose 128 intercepts so the union of 128 thin triangles has the smallest area. Lower area is better.
+
+Below are the last {count} versions of one lineage, oldest first. Each newer version was written by the small model
+from the one before it. For each you see the area it reached, the grader's feedback, and the program.
+
+{versions}
+
+The small model will now write 32 new programs starting from the NEWEST version. Write the guidance it should read
+first. Base it on what actually changed between these versions and what that did to the area: say what helped, what
+stopped helping, and the one or two most promising concrete changes to try next. Be specific to this program; do not
+give general optimisation advice. At most 150 words, plain text, no code."""
+
+
+def advisor_url():
+    return os.environ.get('SELFOPT_ADVISOR_URL', '').strip().rstrip('/')
+
+
+def lineage(state, by_id, k):
+    """The state and up to k-1 of its nearest ancestors still in the archive, oldest first."""
+    chain = [state]
+    for p in (state.parents or []):
+        if len(chain) >= k:
+            break
+        parent = by_id.get(str(p.get('id')))
+        if parent is not None:
+            chain.append(parent)
+    return chain[::-1]
+
+
+def advisor_prompt(chain, template=None, budget=None):
+    """Whole programs when they fit the character budget; otherwise older versions are cut from the end first."""
+    budget = int(budget or os.environ.get('SELFOPT_ADVISOR_BUDGET_CHARS', 60000))
+    per = max(2000, budget // max(len(chain), 1))
+    parts = []
+    for j, s in enumerate(chain):
+        newest = j == len(chain) - 1
+        code = s.code or ''
+        if not newest and len(code) > per:
+            code = code[:per] + '\n# ... (cut)'
+        feedback = (getattr(s, 'observation', '') or '')[:1500]
+        value = 'unknown' if s.value is None else f'{-float(s.value):.7f}'
+        label = 'NEWEST version' if newest else f'Version {j + 1}'
+        parts.append(f'### {label}: area {value} (created at step {s.timestep})\nGrader feedback:\n{feedback}\n'
+                     f'Program:\n```python\n{code}\n```')
+    return (template or ADVISOR_PROMPT).format(count=len(chain), versions='\n\n'.join(parts))
+
+
+def ask_advisor(prompt, timeout=None):
+    """One chat completion. Returns (text, error)."""
+    import urllib.request
+    body = dict(model=os.environ.get('SELFOPT_ADVISOR_MODEL', ''), messages=[dict(role='user', content=prompt)],
+                max_tokens=int(os.environ.get('SELFOPT_ADVISOR_MAX_TOKENS', 600)))
+    extra = os.environ.get('SELFOPT_ADVISOR_EXTRA', '').strip()
+    if extra:
+        body.update(json.loads(extra))
+    request = urllib.request.Request(advisor_url() + '/chat/completions', data=json.dumps(body).encode(),
+                                     headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(request, timeout=float(timeout or os.environ.get('SELFOPT_ADVISOR_TIMEOUT_S', 300))) as r:
+            text = json.loads(r.read())['choices'][0]['message'].get('content') or ''
+    except Exception as e:
+        return '', repr(e)[:300]
+    if '</think>' in text:
+        text = text.split('</think>', 1)[1]
+    return text.strip(), ''
+
+
+def advise(sampler, picked):
+    """Fill the suffix for each picked parent from the advisor (parallel calls). A failed call leaves that parent
+    without guidance and is logged; it never blocks the step."""
+    from concurrent.futures import ThreadPoolExecutor
+    by_id = {s.id: s for s in sampler._states}
+    k = int(os.environ.get('SELFOPT_ADVISOR_K', 3))
+    limit = int(os.environ.get('SELFOPT_SUFFIX_CHARS', SUFFIX_CHARS))
+    path = os.environ.get('SELFOPT_ADVISOR_PROMPT', '').strip()
+    template = open(path).read() if path else None
+    parents = list({s.id: s for s in picked}.values())
+
+    def one(state):
+        started = time.time()
+        chain = lineage(state, by_id, k)
+        prompt = advisor_prompt(chain, template)
+        text, error = ask_advisor(prompt)
+        return state, dict(step=sampler._current_step, state=state.id, versions=len(chain), prompt_chars=len(prompt),
+                           seconds=round(time.time() - started, 1), ok=bool(text), error=error, guidance=text[:limit])
+
+    with ThreadPoolExecutor(max(1, len(parents))) as pool:
+        results = list(pool.map(one, parents))
+    log_path = os.environ.get('SELFOPT_ADVISOR_LOG', '').strip()
+    for state, row in results:
+        if row['ok']:
+            _suffix[state.id] = 'Guidance from a reviewer who read the last versions of this program:\n' + row['guidance']
+        else:
+            _suffix.pop(state.id, None)
+        print(f'selfopt_advisor {json.dumps({k: v for k, v in row.items() if k != "guidance"})}', flush=True)
+        if log_path:
+            with open(log_path, 'a') as f:
+                f.write(json.dumps(row) + '\n')
+    return results
 
 
 def summarize(G, top=12, max_chars=6000):

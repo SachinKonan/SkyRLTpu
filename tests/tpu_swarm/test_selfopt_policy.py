@@ -79,3 +79,47 @@ def test_broken_candidate_fails_and_sampler_falls_back(tmp_path, monkeypatch, so
     monkeypatch.setenv('SELFOPT_POLICY_LOG', str(log))
     assert sp.policy_sample(sampler, 4) is None
     assert needle in log.read_text() and '"ok": false' in log.read_text()
+
+
+def test_advisor_reads_lineage_and_sets_guidance(tmp_path, monkeypatch):
+    import http.server, json, threading
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            seen.append(body['messages'][0]['content'])
+            reply = json.dumps(dict(choices=[dict(message=dict(content='think</think> try smaller steps ' + 'x' * 5000))])).encode()
+            self.send_response(200); self.send_header('Content-Length', str(len(reply))); self.end_headers(); self.wfile.write(reply)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    sampler = grown(tmp_path)
+    monkeypatch.setenv('SELFOPT_ADVISOR_URL', f'http://127.0.0.1:{server.server_port}/v1')
+    monkeypatch.setenv('SELFOPT_ADVISOR_K', '3')
+    monkeypatch.setenv('SELFOPT_SUFFIX_CHARS', '200')
+    log = tmp_path / 'advisor.jsonl'
+    monkeypatch.setenv('SELFOPT_ADVISOR_LOG', str(log))
+    deep = max(sampler._states, key=lambda s: len(s.parents or []))
+    rows = sp.advise(sampler, [deep, deep])
+    server.shutdown()
+    assert len(rows) == 1 and rows[0][1]['ok'] and rows[0][1]['versions'] == 3
+    prompt = seen[0]
+    chain = sp.lineage(deep, {s.id: s for s in sampler._states}, 3)
+    assert [prompt.index(s.code) for s in chain] == sorted(prompt.index(s.code) for s in chain)   # oldest first
+    assert 'NEWEST version' in prompt and chain[-1].id == deep.id
+    text = sp.suffix_for(deep.id)
+    assert 'try smaller steps' in text and 'think' not in text.split('\n', 1)[1][:5] and len(text) < 300
+    assert json.loads(log.read_text().splitlines()[0])['guidance'].startswith('try smaller steps')
+
+
+def test_advisor_failure_leaves_no_guidance(tmp_path, monkeypatch):
+    sampler = grown(tmp_path)
+    monkeypatch.setenv('SELFOPT_ADVISOR_URL', 'http://127.0.0.1:9/v1')
+    monkeypatch.setenv('SELFOPT_ADVISOR_TIMEOUT_S', '2')
+    state = sampler._states[-1]
+    rows = sp.advise(sampler, [state])
+    assert not rows[0][1]['ok'] and sp.suffix_for(state.id) == ''
