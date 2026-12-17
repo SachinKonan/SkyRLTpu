@@ -43,8 +43,11 @@ def reward(candidate_rows, baseline_rows, metric='top_gain'):
     return mean(candidate_rows) - mean(baseline_rows)
 
 
-def meta_prompt(tree_summaries, baseline_source, steps, n, history=''):
+def meta_prompt(tree_summaries, baseline_source, steps, n, history='', programs=''):
     """The single-shot prompt the meta-model answers with one python code block (the candidate file)."""
+    current = ('The current rule, as a candidate:\n```python\n' + baseline_source.strip() + '\n```\n' if baseline_source
+               else 'The current rule scores each state by its value plus an exploration bonus that shrinks with visits, '
+                    'and picks the top scores, at most one state per lineage.\n')
     trees = '\n\n'.join(f'Tree {k + 1}:\n{text}' for k, text in enumerate(tree_summaries))
     return f"""You are improving a search procedure. A small language model is searching for better programs for a
 hard optimization problem (Kakeya-128: minimize the area of a union of thin triangles; value = -area, so higher is
@@ -66,11 +69,7 @@ Summaries of the trees it will start from (ids are positions in the archive; val
 
 {trees}
 
-The current rule, as a candidate:
-```python
-{baseline_source.strip()}
-```
-{history}
+{programs}{current}{history}
 Think about what the current rule gets wrong on these trees (for example which states it over- or under-visits, and
 whether stalled lineages need different guidance), then answer with ONE python code block containing the full
 candidate file."""
