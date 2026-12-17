@@ -43,6 +43,18 @@ def tree_payload(states, initial_ids, n, m, T, step):
     return dict(nodes=nodes, T=int(T), step=int(step))
 
 
+def payload_from_store(store):
+    """The same plain-data tree, from a saved puct_sampler_step_*.json (offline dry runs and prompts)."""
+    initial = {s['id'] for s in store.get('initial_states', [])}
+    n, m = store.get('puct_n') or {}, store.get('puct_m') or {}
+    nodes = [dict(id=s['id'], order=order, value=None if s.get('value') is None else float(s['value']),
+                  step=int(s['timestep']), initial=s['id'] in initial, visits=int(n.get(s['id'], 0)),
+                  best_child=m.get(s['id']), code=s.get('code') or '', feedback=s.get('observation') or '',
+                  ancestors=[str(p['id']) for p in (s.get('parents') or []) if p.get('id')])
+             for order, s in enumerate(store['states'])]
+    return dict(nodes=nodes, T=int(store.get('puct_T') or 0), step=int(store.get('step') or 0))
+
+
 def build_graph(payload):
     import networkx as nx
     G = nx.DiGraph(T=payload['T'], step=payload['step'])
