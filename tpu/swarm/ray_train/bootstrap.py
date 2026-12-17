@@ -270,7 +270,7 @@ UV_ARCHIVE_SHA256 = os.environ.get("SKYRL_UV_ARCHIVE_SHA256",
                                    "c5c2f83bafdafa8ee4933be6787d712ec542530706720803886a2f322a34b553")
 
 
-def ensure_uv(home=None, run=subprocess.run):
+def ensure_uv(home=None, run=subprocess.run, archive=None):
     """Return a usable uv, installing uv 0.13.12 into ~/.local/bin from same-region GCS when it is missing.
 
     Flex grants nobody adopted never get pool setup, so uv is absent and every farm died at bootstrap
@@ -286,16 +286,17 @@ def ensure_uv(home=None, run=subprocess.run):
     if found:
         return found
     local.mkdir(parents=True, exist_ok=True)
+    source = archive or UV_ARCHIVE
     with tempfile.TemporaryDirectory() as tmp:
         archive = Path(tmp) / "uv.tgz"
-        for tool in (["gcloud", "storage", "cp", "-q", UV_ARCHIVE, str(archive)], ["gsutil", "-q", "cp", UV_ARCHIVE, str(archive)]):
+        for tool in (["gcloud", "storage", "cp", "-q", source, str(archive)], ["gsutil", "-q", "cp", source, str(archive)]):
             try:
                 if run(tool, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0 and archive.exists():
                     break
             except FileNotFoundError:
                 continue
         if not archive.exists():
-            raise RuntimeError(f"uv missing and {UV_ARCHIVE} could not be fetched")
+            raise RuntimeError(f"uv missing and {source} could not be fetched")
         if hashlib.sha256(archive.read_bytes()).hexdigest() != UV_ARCHIVE_SHA256:
             raise RuntimeError("uv archive sha256 mismatch")
         with tarfile.open(archive) as tar:
@@ -351,8 +352,14 @@ def main():
     parser.add_argument("config")
     parser.add_argument("--runtime-ready", action="store_true")
     args = parser.parse_args()
-    ensure_uv()   # before any bare "uv" call (controller env, trainer/serving venvs): self-heal unadopted flex hosts
     config = Config.load(args.config)
+    # Region guard before ANY download (uv, caches, bundle data): profile zone == this VM's region (GCE metadata) and
+    # every gs:// path of the job in it, else the unit stops here (region_guard.py).
+    from .region_guard import enforce_on_host, uv_archive
+    enforce_on_host(config)
+    # before any bare "uv" call (controller env, trainer/serving venvs): self-heal unadopted flex hosts, from the job's
+    # own (region-checked) bucket
+    ensure_uv(archive=uv_archive(config.bucket))
     host_sized = config.grading_host_sized
     if host_sized:
         # Grading sized by this host (e.g. a della CPU worker): slots follow its CPUs and job memory.

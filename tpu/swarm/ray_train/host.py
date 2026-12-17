@@ -706,15 +706,29 @@ class Host:
             # rsync uploads only new or changed files. `cp --recursive` re-wrote every file each sync: JS v4 runs keep
             # 3.6-6.3k files in client/tinker_log, which cost ~17M GCS writes (~$86) on 2026-12-14. No deletes, so
             # nothing written to the bucket by other means is removed.
-            gcs.transfer(["rsync", "--recursive", str(client), self.config.run_gcs + "/client"], "client-writeback",
-                         timeout=300)
+            # rsync's object count is only known afterwards: run it while the hour has budget left, then charge
+            # what it reported copying.
+            budget = _writeback_budget(self)
+            if budget.remaining() <= 0:
+                budget.allow(1, "client-writeback")
+                _writeback_capped(self, gcs, "client-writeback")
+            else:
+                from .writeback_cap import copied_objects
+                log = Path(getattr(gcs, "logs", self.run)) / "client-writeback.log"
+                offset = log.stat().st_size if log.exists() else 0
+                gcs.transfer(["rsync", "--recursive", str(client), self.config.run_gcs + "/client"], "client-writeback",
+                             timeout=300)
+                budget.charge(copied_objects(log, offset))
+                if not budget.allow(0, "client-writeback"):   # this rsync took the host over the cap
+                    _writeback_capped(self, gcs, "client-writeback")
             from .checkpoint_retention import PLAN, checkpoint_plan, reclaim_completed_checkpoints
             plan = None
             try:
                 # Publish the ledger's verdict for ranks that hold archives but not the ledger.
                 plan = checkpoint_plan(self.run)
                 (self.run / PLAN).write_text(json.dumps(plan))
-                gcs.transfer(["cp", str(self.run / PLAN), self.config.run_gcs + "/" + PLAN], "checkpoint-plan", timeout=60)
+                _writeback(self, gcs, ["cp", str(self.run / PLAN), self.config.run_gcs + "/" + PLAN], "checkpoint-plan", 1,
+                                timeout=60)
             except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
                 emit(self.log, "checkpoint_plan_skipped", reason=str(exc))
             if plan is not None:
@@ -733,7 +747,8 @@ class Host:
         if self.rank == self.trainer_leader and db.exists():
             backup = self.run / "tinker-backup.db"
             create_snapshot(db, backup)
-            gcs.transfer(["cp", str(backup), self.config.run_gcs + "/tinker-backup.db"], "database-writeback", timeout=120)
+            _writeback(self, gcs, ["cp", str(backup), self.config.run_gcs + "/tinker-backup.db"], "database-writeback", 1,
+                            timeout=120)
         # Every write is a billed Class A operation, and most log files are unchanged between syncs:
         # upload only files whose size or mtime moved since their last successful writeback.
         signatures = getattr(self, "log_signatures", None)
@@ -753,8 +768,8 @@ class Host:
             destination = self.config.run_gcs + "/logs/"
             if self.rank != 0:
                 destination += f"host-{self.rank}/"
-            gcs.transfer(["cp", *changed, destination], "logs-writeback", timeout=300)
-            signatures.update(changed)
+            if _writeback(self, gcs, ["cp", *changed, destination], "logs-writeback", len(changed), timeout=300):
+                signatures.update(changed)
 
     def stop(self):
         self.stopping.set()
@@ -776,3 +791,42 @@ class Host:
         for process in processes:
             if process:
                 process.stop()
+
+
+def _writeback_budget(host):
+    from .writeback_cap import WritebackBudget
+    budget = getattr(host, "writeback_budget", None)
+    if budget is None:
+        budget = host.writeback_budget = WritebackBudget(getattr(host.config, "writeback_cap_per_hour", 2000))
+    return budget
+
+
+def _writeback(host, gcs, args, label, objects, timeout):
+    """One writeback transfer of `objects` GCS objects, if the host's hourly cap allows it (writeback_cap.py)."""
+    if not _writeback_budget(host).allow(objects, label):
+        _writeback_capped(host, gcs, label, objects)
+        return False
+    gcs.transfer(args, label, timeout=timeout)
+    return True
+
+
+def _writeback_capped(host, gcs, label, objects=None):
+    """Skip a writeback above the cap: log loudly every time; raise the flag (local file + one GCS marker) once."""
+    from .writeback_cap import FLAG_NAME, flag_uri
+    import sys
+    budget = _writeback_budget(host)
+    fields = dict(transfer=label, objects=objects, used_last_hour=budget.used(), cap=budget.cap, rank=host.rank,
+                  run_id=getattr(host.config, "run_id", ""))
+    emit(host.log, "writeback_capped", **fields)
+    print("!!! WRITEBACK CAPPED: %s" % json.dumps(fields), file=sys.stderr, flush=True)
+    if getattr(host, "writeback_flagged", False):
+        return
+    host.writeback_flagged = True
+    flag = host.run / FLAG_NAME
+    flag.write_text(json.dumps(dict(fields, first=budget.capped, time=time.time()), indent=1) + "\n")
+    bucket = getattr(host.config, "bucket", None) or host.config.run_gcs.split("/ray-training/")[0]
+    try:   # one object, once per process: outside the budget so the alarm always sees it
+        gcs.transfer(["cp", str(flag), flag_uri(bucket, fields["run_id"], host.rank)], "writeback-capped-flag",
+                     timeout=60)
+    except Exception as exc:
+        emit(host.log, "writeback_capped_flag_failed", reason=str(exc)[-300:])

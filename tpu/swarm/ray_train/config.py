@@ -553,6 +553,15 @@ class Config:
     # When true, every storage path must live inside `bucket`, and that bucket
     # must be in the job's own region: no cross-region reads or writes.
     single_bucket: bool = False
+    # Region guard (region_guard.py, always on): bucket -> GCS location for buckets outside
+    # region_guard.BUCKET_LOCATIONS, e.g. {"gs://my-bucket": "us-east5"} or a dual-region "nam4".
+    bucket_locations: dict = field(default_factory=dict)
+    # Datasets the launch seeds onto the host from a copy in the host's region instead of their fixed home bucket
+    # (only "janestreet"); bootstrap refuses to start if the seeded copy is missing on the host.
+    region_seeded: list = field(default_factory=list)
+    # host.py writeback: GCS objects one host may write per rolling hour; above it writeback stops, an event is
+    # logged and the WRITEBACK_CAPPED flag is raised (run dir + gs://<bucket>/writeback-capped/).
+    writeback_cap_per_hour: int = 2000
     resume_min_checkpoint_step: int = 0
     # Explicit host scheduler capacity; zero preserves workload-specific defaults.
     ray_cpu_capacity: int = 0
@@ -1009,7 +1018,41 @@ class Config:
         # Same rule for inference.cancel_inflight_on_commit (engine_version / contract hashes of existing runs).
         if not raw["inference"].get("cancel_inflight_on_commit"):
             raw["inference"].pop("cancel_inflight_on_commit", None)
+        # Same rule for the region guard / writeback cap fields: absent while at their defaults.
+        for key, default in (("bucket_locations", {}), ("region_seeded", []), ("writeback_cap_per_hour", 2000)):
+            if raw.get(key) == default:
+                raw.pop(key, None)
         return raw
+
+    def region_uris(self):
+        """Every gs:// path this job reads or writes: the whole profile (bucket, base bundle, caches, client_env,
+        grading settings...), the run's writeback prefix, the uv archive bootstrap may fetch, and the Jane Street
+        data a JS grading host stages unless the launch seeds it from a region copy."""
+        from . import region_guard
+        uris = list(region_guard.storage_uris(self.to_dict()))
+        uris.append(self.run_gcs)
+        uris.append(region_guard.uv_archive(self.bucket))
+        if "janestreet" in (self.grading.families or {}) and "janestreet" not in self.region_seeded:
+            uris.append(region_guard.JANESTREET_BUCKET)
+        return uris
+
+    def _validate_regions(self):
+        """No gs:// path outside the job's region (region_guard.py). The region is the profile zone's; on the host
+        bootstrap also checks it against GCE metadata before anything is downloaded."""
+        from . import region_guard
+        if not isinstance(self.bucket_locations, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in self.bucket_locations.items()):
+            raise ValueError("bucket_locations must map bucket names to GCS location strings")
+        if not isinstance(self.region_seeded, list) or not set(self.region_seeded) <= {"janestreet"}:
+            raise ValueError("region_seeded may only list 'janestreet'")
+        if type(self.writeback_cap_per_hour) is not int or not 1 <= self.writeback_cap_per_hour <= 100000:
+            raise ValueError("writeback_cap_per_hour must be an integer in [1, 100000]")
+        if self.accelerator == "cpu":
+            # della CPU grading hosts are off GCP: none of their reads is a GCP cross-region transfer (every one is
+            # internet egress, whatever the bucket), so there is no host region to hold them to.
+            return
+        region = region_guard.zone_region(self.effective_zone)
+        region_guard.check(self.region_uris(), region, self.bucket_locations, what=f"{self.accelerator} job")
 
     def _validate_single_bucket(self):
         """Every storage path stays in `bucket`, and `bucket` is in the job's region.
@@ -1823,6 +1866,8 @@ class Config:
                     not isinstance(process.get("created"), (float, int)) or process["created"] <= 0 or
                     not re.fullmatch(r"[a-f0-9]{64}", process.get("command_sha256", ""))):
                     raise ValueError("retired processes require exact PID, start time and command hash")
+        # Last, so every other field error is reported first; always on (region_guard.py).
+        self._validate_regions()
 
     def for_inference_rank(self, rank):
         if not self.arena_models or rank not in self.inference_only_ranks:
