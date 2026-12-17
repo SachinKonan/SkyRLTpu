@@ -713,12 +713,17 @@ class Host:
                 budget.allow(1, "client-writeback")
                 _writeback_capped(self, gcs, "client-writeback")
             else:
-                from .writeback_cap import copied_objects
+                from .writeback_cap import changed_since, copied_objects
                 log = Path(getattr(gcs, "logs", self.run)) / "client-writeback.log"
                 offset = log.stat().st_size if log.exists() else 0
+                started = time.time()
+                since = getattr(self, "client_synced_at", 0.0)
                 gcs.transfer(["rsync", "--recursive", str(client), self.config.run_gcs + "/client"], "client-writeback",
                              timeout=300)
-                budget.charge(copied_objects(log, offset))
+                # Charge what rsync reported copying, but never less than the files changed since the last sync: a
+                # quieter or different gcloud that prints no "Copying" lines must not leave client/ uncharged.
+                budget.charge(max(copied_objects(log, offset), changed_since(client, since)))
+                self.client_synced_at = started
                 if not budget.allow(0, "client-writeback"):   # this rsync took the host over the cap
                     _writeback_capped(self, gcs, "client-writeback")
             from .checkpoint_retention import PLAN, checkpoint_plan, reclaim_completed_checkpoints
@@ -768,8 +773,17 @@ class Host:
             destination = self.config.run_gcs + "/logs/"
             if self.rank != 0:
                 destination += f"host-{self.rank}/"
-            if _writeback(self, gcs, ["cp", *changed, destination], "logs-writeback", len(changed), timeout=300):
-                signatures.update(changed)
+            # Within the hour's remaining budget, oldest changes first; the rest wait for the next hour (a first sync
+            # with more changed files than the cap still drains, a chunk per hour), and the flag is raised.
+            budget = _writeback_budget(self)
+            room = budget.remaining()
+            order = sorted(changed, key=lambda path: changed[path][1])
+            batch = {path: changed[path] for path in order[:room]}
+            if batch and _writeback(self, gcs, ["cp", *batch, destination], "logs-writeback", len(batch), timeout=300):
+                signatures.update(batch)
+            if len(batch) < len(changed):
+                budget.allow(len(changed) - len(batch), "logs-writeback")   # records the refusal
+                _writeback_capped(self, gcs, "logs-writeback", len(changed) - len(batch))
 
     def stop(self):
         self.stopping.set()

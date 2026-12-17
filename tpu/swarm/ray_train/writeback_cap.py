@@ -61,3 +61,17 @@ def copied_objects(log_path, offset):
     except OSError:
         return 0
     return sum(1 for line in text.splitlines() if line.lstrip().startswith("Copying "))
+
+
+def changed_since(root, since):
+    """Files under `root` modified after `since` (epoch seconds; 0 = every file): the floor for an rsync's charge."""
+    import os
+    count = 0
+    for dirpath, _, names in os.walk(root):
+        for name in names:
+            try:
+                if os.stat(os.path.join(dirpath, name)).st_mtime > since:
+                    count += 1
+            except OSError:
+                pass
+    return count
