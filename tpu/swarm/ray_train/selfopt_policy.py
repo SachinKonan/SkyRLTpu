@@ -188,6 +188,78 @@ stopped helping, and the one or two most promising concrete changes to try next.
 give general optimisation advice. At most 150 words, plain text, no code."""
 
 
+ADVISOR_PROMPT_V2 = """You are advising a smaller model that is improving a program step by step. The task is Kakeya-128:
+choose 128 intercepts so the union of 128 thin triangles has the smallest area. Lower area is better. Each program
+gets 300 seconds on one CPU core; a program that crashes, does not compile or runs out of time scores nothing.
+
+Below are the last {count} versions of one lineage, oldest first. Each newer version was written by the small model
+from the one before it. For each you see the area it reached, the grader's feedback, and the program.
+
+{versions}
+
+{failures}
+
+The small model will now write 32 new programs starting from the NEWEST version. More than half of its programs
+usually fail to run, so your guidance has two jobs. First, say exactly what to avoid so the next program compiles,
+does not crash and finishes in time, based on the failures listed above. Second, say what changed between these
+versions, what helped, and the one or two most promising concrete changes to try next. Be specific to this program;
+do not give general optimisation advice. At most 180 words, plain text, no code."""
+
+_traj_cache = {}
+
+
+def _trajectory_rows(sampler):
+    """Per-child rows (parent_id, message, correctness, step) from this run's trajectory files and any extra dirs in
+    SELFOPT_TRAJ_DIRS (for a forked run: the source run's files). Cached per file."""
+    import glob
+    import gzip
+    roots = [os.path.join(os.path.dirname(sampler.file_path), 'member_*', 'trajectories')]
+    roots += [d for d in os.environ.get('SELFOPT_TRAJ_DIRS', '').split(':') if d]
+    rows = []
+    for root in roots:
+        for path in sorted(glob.glob(os.path.join(root, '*_step_*.jsonl.gz'))):
+            key = (path, os.path.getsize(path))
+            if key not in _traj_cache:
+                try:
+                    with gzip.open(path, 'rt') as f:
+                        _traj_cache[key] = [dict(parent_id=r.get('parent_id'), step=r.get('step'),
+                                                 ok=bool(r.get('correctness')), message=str(r.get('message') or ''))
+                                            for r in map(json.loads, f)]
+                except Exception:
+                    _traj_cache[key] = []
+            rows += _traj_cache[key]
+    return rows
+
+
+def failure_report(rows, label):
+    """One paragraph: how a batch of children ended and its most common error texts."""
+    import collections
+    import re
+    if not rows:
+        return ''
+    kinds = collections.Counter('valid' if r['ok'] else r['message'].split(':', 1)[0].strip()[:20] for r in rows)
+    errors = collections.Counter()
+    for r in rows:
+        if not r['ok'] and ':' in r['message'] and not r['message'].startswith('timeout'):
+            text = re.sub(r'\s+', ' ', r['message'].split(':', 1)[1]).strip()
+            text = re.sub(r'line \d+', 'line N', text)[:160]
+            errors[r['message'].split(':', 1)[0].strip() + ': ' + text] += 1
+    counts = ', '.join(f'{n} {k}' for k, n in kinds.most_common())
+    lines = [f'{label} ({len(rows)} programs): {counts}.']
+    lines += [f'  {n}x {text}' for text, n in errors.most_common(5)]
+    return '\n'.join(lines)
+
+
+def failures_for(state, rows):
+    """What happened to the batch that produced this state, and to its own children if it was expanded before."""
+    parent_id = state.parents[0]['id'] if state.parents else None
+    batch = [r for r in rows if parent_id and r['parent_id'] == parent_id and r['step'] == state.timestep]
+    own = [r for r in rows if r['parent_id'] == state.id]
+    parts = [failure_report(batch, 'The batch written from the previous version, which produced the NEWEST version'),
+             failure_report(own, 'Programs already written from the NEWEST version in earlier steps')]
+    return '\n\n'.join(p for p in parts if p) or 'No record of earlier batches for this lineage.'
+
+
 def advisor_url():
     return os.environ.get('SELFOPT_ADVISOR_URL', '').strip().rstrip('/')
 
@@ -204,7 +276,7 @@ def lineage(state, by_id, k):
     return chain[::-1]
 
 
-def advisor_prompt(chain, template=None, budget=None):
+def advisor_prompt(chain, template=None, budget=None, failures=None):
     """Whole programs when they fit the character budget; otherwise older versions are cut from the end first."""
     budget = int(budget or os.environ.get('SELFOPT_ADVISOR_BUDGET_CHARS', 60000))
     per = max(2000, budget // max(len(chain), 1))
@@ -219,7 +291,9 @@ def advisor_prompt(chain, template=None, budget=None):
         label = 'NEWEST version' if newest else f'Version {j + 1}'
         parts.append(f'### {label}: area {value} (created at step {s.timestep})\nGrader feedback:\n{feedback}\n'
                      f'Program:\n```python\n{code}\n```')
-    return (template or ADVISOR_PROMPT).format(count=len(chain), versions='\n\n'.join(parts))
+    if template is None:
+        template = ADVISOR_PROMPT if failures is None else ADVISOR_PROMPT_V2
+    return template.format(count=len(chain), versions='\n\n'.join(parts), failures=failures or '')
 
 
 def ask_advisor(prompt, timeout=None):
@@ -252,11 +326,12 @@ def advise(sampler, picked):
     path = os.environ.get('SELFOPT_ADVISOR_PROMPT', '').strip()
     template = open(path).read() if path else None
     parents = list({s.id: s for s in picked}.values())
+    rows = _trajectory_rows(sampler) if os.environ.get('SELFOPT_ADVISOR_FAILURES', '').strip() == '1' else None
 
     def one(state):
         started = time.time()
         chain = lineage(state, by_id, k)
-        prompt = advisor_prompt(chain, template)
+        prompt = advisor_prompt(chain, template, failures=None if rows is None else failures_for(state, rows))
         text, error = ask_advisor(prompt)
         return state, dict(step=sampler._current_step, state=state.id, versions=len(chain), prompt_chars=len(prompt),
                            seconds=round(time.time() - started, 1), ok=bool(text), error=error, guidance=text[:limit])
