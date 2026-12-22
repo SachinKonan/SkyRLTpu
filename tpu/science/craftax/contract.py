@@ -25,7 +25,7 @@ MODULE_NAMES = {"os", "sys", "subprocess", "socket", "pickle", "shutil", "pathli
 # Attribute names that are also ordinary names (list.extend, self.core = nn.GRUCell(...), self.config, self.io): banned only on
 # a chain rooted at an imported module or a name bound to one (jax.config, jax.extend, jax.core, flax.core, ...).
 # (mirrors ZAP 109c4b79; file/IO, callback and frame attributes stay banned everywhere, incl. ndarray.dump)
-MODULE_ONLY_ATTRS = {"extend", "core", "config", "experimental", "lib", "io", "training", "sleep", "tracing", "testing"}
+MODULE_ONLY_ATTRS = {"extend", "core", "config", "experimental", "lib", "io", "sleep", "tracing", "testing"}
 # NamedTuple methods: the only private attributes a program may use.
 PUBLIC_UNDERSCORE_ATTRS = {"_replace", "_asdict", "_fields"}
 BANNED_ATTRS = {"pure_callback", "io_callback", "callback", "host_callback", "debug", "experimental",
@@ -33,7 +33,7 @@ BANNED_ATTRS = {"pure_callback", "io_callback", "callback", "host_callback", "de
                 "interpreters", "extend", "lib", "core", "profiler", "distributed", "dlpack", "load", "save", "savez",
                 "savez_compressed", "fromfile", "tofile", "memmap", "loadtxt", "savetxt", "genfromtxt", "ctypeslib",
                 "fromregex", "open_memmap", "read_array", "npyio", "checkpoints", "serialization", "GFile", "dump",
-                "io", "training", "sleep", "testing",
+                "io", "sleep", "testing",
                 "DataSource", "tracing", "monitoring", "sharding", "export", "stages", "set_printoptions", "seterr",
                 # module objects reachable as attributes of allowed modules (e.g. dataclasses.sys), frame/introspection
                 "sys", "os", "builtins", "importlib", "modules", "subprocess", "inspect", "ctypes", "gc", "weakref",

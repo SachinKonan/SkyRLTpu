@@ -317,6 +317,7 @@ SWEEP_OK = {  # 12-22 Fable sweep: ordinary programs the contract wrongly reject
     'namedtuple_methods': 'from typing import NamedTuple\nclass S(NamedTuple):\n    a: int\n'
                           'S2 = S(1)._replace(a=2)\nD = S2._asdict()\nF = S._fields',
     'list_extend': 'PARTS = []\nPARTS.extend([1, 2])',
+    'flax_train_state': 'from flax.training import train_state\nTS = train_state.TrainState',
     'self_io_training_lib': 'class Q:\n    def __init__(self):\n        self.io, self.training, self.lib, self.testing = 1, 2, 3, 4\n'
                             '        self.experimental, self.tracing, self.sleep = 5, 6, 7',
     'self_core_config': 'class G(nn.Module):\n    def setup(self):\n        self.core = nn.GRUCell(8)\n'
@@ -338,7 +339,7 @@ SWEEP_STILL_BLOCKED = {
     'fstring_dunder': 'X = f"__{1}"', 'ndarray_dump': 'import numpy as np\nnp.ones(2).dump("f")',
     'np_lib_anywhere_io': 'def f(m):\n    return m.npyio\nX = f(jnp.ones(1))', 'jax_experimental': 'X = jax.experimental',
     'np_testing': 'import numpy as np\nX = np.testing', 'read_array': 'X = jnp.ones(1).read_array', 'gfile': 'X = jnp.GFile',
-    'checkpoints': 'X = jnp.checkpoints', 'serialization': 'X = jnp.serialization', 'eval': 'X = eval("1")', 'vars': 'X = vars()', 'globals': 'X = globals()',
+    'checkpoints': 'X = jnp.checkpoints', 'flax_checkpoints': 'from flax.training import checkpoints', 'serialization': 'X = jnp.serialization', 'eval': 'X = eval("1")', 'vars': 'X = vars()', 'globals': 'X = globals()',
 }
 
 
