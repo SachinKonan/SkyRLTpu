@@ -49,14 +49,15 @@ def test_static_contract_no_false_positives():
     ok = ['from numpy.lib.stride_tricks import sliding_window_view', 'import numpy.lib.stride_tricks as st',
           'from flax.training import train_state', 'os = (1, 2)\nsys = 3',
           'import collections\nT = collections.namedtuple("T", "a b")\nX = T(1, 2)._replace(a=3)._asdict()',
-          'def g():\n    """see __call__"""\n    return 1', 'if __name__ == "__main__":\n    pass',
-          'import numpy as np\nX = np.ones(3).dump']
+          'def g():\n    """see __call__"""\n    return 1', 'if __name__ == "__main__":\n    pass']
     tail = '\ndef forecast(*a, **k):\n    return None\n'
     for src in ok:
         assert static_check(src + tail)[1] is None, (src, static_check(src + tail))
     for src in ['import numpy as np\nX = np.lib.format', 'import jax\nX = jax.config', 'import time\nX = time.sleep',
                 'import jax\nX = jax.experimental', 'import numpy as np\nX = np.lib.format.open_memmap',
-                'X = [__import__][0]', 'S = "__class__"']:
+                'X = [__import__][0]', 'S = "__class__"', 'import jax\ndef f(m):\n    return m.config\nX = f(jax)',
+                'import numpy as np\nX = [np][0].lib.format', 'import jax\ndef f():\n    return jax\n',
+                'from os import path', 'from numpy import os']:
         assert static_check(src + tail)[1] is not None, src
 
 
@@ -144,7 +145,8 @@ READ_TARGETS = [
     'X = __import__("os")', 'X = getattr(np, "lo" + "ad")', 'X = vars(np)["load"]', 'X = np.ma.load',
     'import functools\nX = functools.partial(np.load)', 'import dataclasses\nX = dataclasses.sys',
     'import flax\nX = flax.serialization', 'import flax\nX = flax.training.checkpoints', 'X = jnp.save',
-    'X = np.ctypeslib', 'X = np.testing', 'X = type(np).__getattribute__', 'X = np.core.multiarray',
+    'X = np.ctypeslib', 'X = np.testing', 'np.ones(3).dump("x")', 'np.ones(3).dump("../targets/search_tgt.npy")',
+    'X = np.ones(3).dumps()', 'np.ones(3).tofile("../targets/cond.npy")', 'a = np.ones(3)\nf = a.dump', 'X = type(np).__getattribute__', 'X = np.core.multiarray',
     'import io\nX = io.open', 'X = eval("np.load")', 'X = compile("1", "f", "eval")', 'X = globals()',
 ]
 

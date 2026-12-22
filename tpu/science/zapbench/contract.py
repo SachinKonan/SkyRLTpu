@@ -22,16 +22,19 @@ BANNED_ATTRS = {'pure_callback', 'io_callback', 'callback', 'host_callback', 'in
                 'dlpack', 'profiler', 'monitoring', 'export', 'stages',
                 'load', 'save', 'savez', 'savez_compressed', 'fromfile', 'tofile', 'memmap', 'loadtxt', 'savetxt',
                 'genfromtxt', 'fromregex', 'DataSource', 'ctypeslib', 'f2py', 'distutils', 'open_memmap', 'read_array',
-                'npyio', 'GFile', 'gfile', 'checkpoints', 'serialization',
+                'npyio', 'GFile', 'gfile', 'checkpoints', 'serialization', 'dump', 'dumps',   # ndarray.dump writes a pickle FILE
                 'sys', 'os', 'builtins', 'importlib', 'modules', 'subprocess', 'inspect', 'ctypes', 'gc', 'weakref',
                 'attrgetter', 'methodcaller', 'get_type_hints', 'update_wrapper', 'f_globals', 'f_back', 'f_locals',
                 'tb_frame', 'gi_frame', 'cr_frame', 'f_code', 'co_code'}
 # Attributes banned only when the chain starts at an imported module (np.lib.format, jax.experimental, time.sleep,
 # jax.config); legitimate uses hang off other objects or deeper paths (np.lib.stride_tricks is reached through a
 # from-import, flax.training.train_state likewise). Every file path below them is in BANNED_ATTRS.
-MODULE_ROOTED_ATTRS = {'experimental', 'lib', 'io', 'training', 'dump', 'dumps', 'sleep', 'config', 'tracing',
+MODULE_ROOTED_ATTRS = {'experimental', 'lib', 'io', 'training', 'sleep', 'config', 'tracing',
                        'set_printoptions', 'seterr', 'core', 'testing'}
 PRIVATE_OK = {'_replace', '_asdict', '_fields', '_make'}      # namedtuple API
+# Never from-imported under these names (`from x import os`); as plain variable names they are fine.
+MODULE_NAMES = {'os', 'sys', 'subprocess', 'socket', 'pickle', 'shutil', 'pathlib', 'importlib', 'builtins', 'harness',
+                'input', 'gc', 'inspect', 'ctypes', 'threading', 'multiprocessing', 'signal', 'resource'}
 SAFE_BUILTINS = ('abs all any bool bytes callable chr dict divmod enumerate filter float format frozenset hash int '
                  'isinstance issubclass iter len list map max min next object ord pow print property range repr '
                  'reversed round set slice sorted staticmethod classmethod str sum super tuple type zip complex '
@@ -99,7 +102,8 @@ def static_check(src: str):
                     return None, f"line {ln}: '{n}' is not allowed"
             if isinstance(node, ast.ImportFrom):
                 for a in node.names:
-                    if a.name in BANNED_ATTRS or a.name in BANNED_NAMES or a.name.startswith('_') or a.name == '*':
+                    if (a.name in BANNED_ATTRS or a.name in BANNED_NAMES or a.name in MODULE_NAMES
+                            or a.name.startswith('_') or a.name == '*'):
                         return None, f"line {ln}: importing '{a.name}' is not allowed"
         elif isinstance(node, ast.Name) and node.id in BANNED_NAMES:
             return None, f"line {ln}: '{node.id}' is not allowed"
@@ -107,8 +111,8 @@ def static_check(src: str):
             a = node.attr
             if a.startswith('__') or a in BANNED_ATTRS:
                 return None, f"line {ln}: '.{a}' is not allowed"
-            if a in MODULE_ROOTED_ATTRS and isinstance(node.value, ast.Name) and node.value.id in imported:
-                return None, f"line {ln}: '{node.value.id}.{a}' is not allowed"
+            if a in MODULE_ROOTED_ATTRS and root(node) in imported:
+                return None, f"line {ln}: '{root(node)}...{a}' is not allowed"
             if a.startswith('_') and a not in PRIVATE_OK and not (
                     isinstance(node.value, ast.Name) and node.value.id in ('self', 'cls')):
                 return None, f"line {ln}: private attribute '.{a}' is not allowed"
@@ -117,6 +121,22 @@ def static_check(src: str):
             return None, f"line {ln}: strings containing '__' are not allowed"
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             return None, f'line {ln}: global/nonlocal statements are not allowed'
+    # A module object may only be used as `module.attr` or aliased by plain assignment, never passed around (f(jax),
+    # [jax], return jax): otherwise `def f(m): return m.config` would dodge the module-rooted rule (as Craftax bb6af83f).
+    modules = {(a.asname or a.name).split('.')[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    for _ in range(3):
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id in modules:
+                modules |= {t.id for t in n.targets if isinstance(t, ast.Name)}
+    ok_bare = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
+            ok_bare.add(id(n.value))
+        elif isinstance(n, ast.Assign) and isinstance(n.value, ast.Name):
+            ok_bare.add(id(n.value))
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in modules and id(n) not in ok_bare:
+            return None, f"line {n.lineno}: the module '{n.id}' can only be used as {n.id}.<name>"
     defs = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
     missing = [r for r in REQUIRED if r not in defs]
     if missing:
