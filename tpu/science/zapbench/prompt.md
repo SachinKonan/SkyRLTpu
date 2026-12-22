@@ -7,7 +7,7 @@ The score is the mean absolute error (MAE) of the 32ND future frame only (32 ste
 held-out windows, with the 8 stimulus conditions weighted equally. LOWER IS BETTER. This is the benchmark's standard
 "32 steps ahead" number. Frames 1-31 of your output are reported but do not count towards the score, so spend the
 model's capacity on frame 32.
-Reference (frame-32 MAE on the held-out windows): repeat the last frame 0.0354; the starting program about {BASELINE_SCORE}.
+Reference (frame-32 MAE on the held-out windows): repeat the last frame 0.0421; the starting program {BASELINE_SCORE}.
 
 ## Contract
 Write ONE Python file that defines:
