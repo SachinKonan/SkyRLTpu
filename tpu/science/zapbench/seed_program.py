@@ -4,7 +4,8 @@
 Faithful to the original: raw context + 8 rolling stats + global state (Dense F->64 averaged over C) + 64-d neuron
 embedding -> BatchNorm -> Linear 256 + ReLU -> 4 x [Dense -> BatchNorm -> Dropout 0.25 -> +skip -> ReLU] -> Linear 32.
 L1 loss, Adam 1e-3 with L2 1e-5, windows per step 4, up to 4000 training windows, 10% random internal validation
-(leaky, as in the original), early stopping patience 8, training stops at 60% of the time budget.
+(leaky, as in the original), early stopping patience 8, training stops at 85% of the time budget (the original
+stops at 60%; user 12-22: 240 of 262 pilot programs only raised this).
 """
 import time
 import numpy as np
@@ -101,7 +102,7 @@ def forecast(X_train, predict_inputs, X_train_condition_lengths=None, random_sta
         return jnp.transpose(pred, (0, 2, 1))
 
     key = jax.random.PRNGKey(rs + 1); best, best_state, patience, epochs, steps = np.inf, None, 0, 0, 0
-    time_left = lambda: time.time() - t_start < 0.6 * budget
+    time_left = lambda: time.time() - t_start < 0.85 * budget
     vb = (len(val) // WB) * WB
     while time_left():
         perm = rng.permutation(tr)

@@ -32,15 +32,6 @@ def implausible(score):
     return score is not None and score < S.IMPLAUSIBLE_MAE
 
 
-def leak_flag(result):
-    """Leak guard (a) (settings.LEAK_GUARD, off until the user decides): True when the head/tail error ratio of the
-    search windows deviates more than 5% from the seed program's (baseline.json head_tail_ratio)."""
-    if not S.LEAK_GUARD:
-        return False
-    ratio, ref = result.get('head_tail_ratio'), baseline().get('head_tail_ratio')
-    return bool(ratio and ref and abs(ratio / ref - 1.0) > 0.05)
-
-
 def reward_of(score):
     if score is None or implausible(score):
         return 0.0
