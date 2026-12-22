@@ -1,0 +1,12 @@
+{
+ "program": "seed_program.py",
+ "provisional": true,
+ "note": "12-21 pilot ablation (v6e spot, standalone runner, same split): seed 0 frame-32 MAE 0.02932, seed 1 0.02924; replaced by the farm smoke measurement before launch",
+ "device_kind": "TPU v6 lite",
+ "jax": "0.4.38",
+ "seed": 0,
+ "mae_h32": 0.02932,
+ "mae_h1": 0.0200,
+ "steps": 22354,
+ "tolerance_h32": 0.0015
+}

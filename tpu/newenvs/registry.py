@@ -138,6 +138,28 @@ PROBLEMS = {
         # The step-0 prompt embeds the farm-graded seed feedback: no offline sha.
         prompt_sha256="",
     ),
+    # ZAPBench whole-brain forecasting (frame-32 MAE, SimpleTES forecast() contract): graded on TPU v6e grading-only
+    # farms (one child process per chip, 1200 s per program; every cap, the venv and the data in
+    # tpu/science/zapbench/settings.py). Same schedule as Craftax: 8x32 per step, train 0->10, frozen 10->20.
+    "zapbench": Problem(
+        name="zapbench", title="ZAPBench whole-brain activity forecasting (32 frames ahead, frame-32 MAE)",
+        ttd_env="zapbench_forecast", ttd_problem_type="", grader_family="zapbench", language="python",
+        prompt_source="tpu/science/zapbench/prompt.md + env.render_prompt parent history/feedback",
+        extraction="ttt_discover answer_only_code (last ```python block after the family's answer boundary)",
+        answer_cue=DEFAULT_ANSWER_CUE, code_char_cap=16000, budget_s=1200, grade_time_cap_s=2700,
+        num_cpus_per_task=1,
+        # TTD_GRADE_WAIT_TIMEOUT 172800 (the JS/Craftax value): grading is the bottleneck; a wait timeout would score
+        # queued grades 0 and corrupt the advantage (JS b2, 12-16).
+        env={"GROUPS_PER_BATCH": "8", "NUM_EPOCHS": "20", "TTD_EVAL_BACKEND": "farm", "TTD_GRADE_WAIT_TIMEOUT": "172800",
+             "TTD_SAFE_GRADE_MAX_WORKERS": "256",       # a whole 8x32 step in flight at once (grades ~5-22 min)
+             "SKYRL_GRADER_HASH_FILES": ",".join(SLIM_GRADER_FILES)},
+        inkling_extra_rule=(
+            "Answer length: your final Python program must be at most 16,000 characters (about 400 lines, roughly "
+            "6,000 tokens); a longer program is rejected and scores nothing, so keep it compact and do not let it "
+            "grow from one version to the next."),
+        # The step-0 prompt embeds the farm-graded seed feedback: no offline sha.
+        prompt_sha256="",
+    ),
 }
 
 
@@ -312,6 +334,12 @@ def craftax_farm_family(slots_per_host: int = 4) -> dict:
     return {"craftax": {"slots_per_host": slots_per_host}}
 
 
+def zapbench_farm_family(slots_per_host: int = 4) -> dict:
+    """The ZAPBench family a ZAPBench grading-only farm declares: one slot per TPU v6e chip (4 per v6e-128 host, 8 on
+    a v6e-8)."""
+    return {"zapbench": {"slots_per_host": slots_per_host}}
+
+
 def ahc_farm_family() -> dict:
     """The AHC family every AHC farm declares (one 32-wide box per host)."""
     return {"ahc": {"slots_per_host": 1, "cpus": AHC_BOX["cpus"], "memory_gib": AHC_BOX["memory_gib"]}}
@@ -334,6 +362,9 @@ def profile_fields(problem: str, model: str) -> dict:
     elif p.grader_family == "craftax":
         # TPU grading only on the Craftax farms; the trainer host grades nothing.
         grading = dict(families=craftax_farm_family(), farm_transport=True, farm_only=True)
+    elif p.grader_family == "zapbench":
+        # TPU grading only on the ZAPBench farms; the trainer host grades nothing.
+        grading = dict(families=zapbench_farm_family(), farm_transport=True, farm_only=True)
     else:
         # The family only routes grades (farm_only: no local slots, no box on the trainer host).
         grading = dict(families=ahc_farm_family(), farm_transport=True, farm_only=True)
@@ -393,7 +424,8 @@ def export() -> dict:
         models={k: asdict(v) for k, v in MODELS.items()},
         client_env={f"{p}/{m}": client_env(p, m) for p in PROBLEMS for m in MODELS},
         grading=dict(kakeya=kakeya_grading(), ahc_farm_family=ahc_farm_family(),
-                     janestreet_farm_family=janestreet_farm_family(), craftax_farm_family=craftax_farm_family()),
+                     janestreet_farm_family=janestreet_farm_family(), craftax_farm_family=craftax_farm_family(),
+                     zapbench_farm_family=zapbench_farm_family()),
         phases={k: dict(v, runs=run_list(k)) for k, v in PHASES.items()},
     )
 
