@@ -24,6 +24,7 @@ TASKS = {
     'science_ahc': ('tpu.science.training_env', 'AHCTrainingEnv'),
     'kakeya_thin_triangles': ('tpu.science.kakeya_env', 'KakeyaEnv'),
     'janestreet_online_update': ('tpu.science.janestreet.env', 'JaneStreetEnv'),
+    'zapbench_forecast': ('tpu.science.zapbench.env', 'ZapbenchEnv'),
     'recurrent_gemma': ('pallas_arena.rl.env', 'RecurrentGemmaEnv'),
 }
 

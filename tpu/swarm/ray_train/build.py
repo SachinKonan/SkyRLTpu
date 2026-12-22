@@ -114,6 +114,13 @@ def build(profile, output, *, _executor_only=False, direct=False):
                     bundle.add(path, arcname=str(path.relative_to(repo)), recursive=False)
                 for name in ("baseline.json",):
                     bundle.add(repo / "tpu/science/craftax" / name, arcname=f"tpu/science/craftax/{name}", recursive=False)
+            if "zapbench" in config.grading_families:
+                # The ZAPBench family package (harness, child, Ray task, data prep, settings, seed program and its
+                # baseline). Its own subpackage, so grader_sha256 and the other families' hashes do not move.
+                for path in janestreet_files(repo, "zapbench"):
+                    bundle.add(path, arcname=str(path.relative_to(repo)), recursive=False)
+                for name in ("baseline.json",):
+                    bundle.add(repo / "tpu/science/zapbench" / name, arcname=f"tpu/science/zapbench/{name}", recursive=False)
         if config.placement_ranks:
             # Bootstrap/configuration must know chip resources before the
             # placement payload prepares candidate and grader dependencies.

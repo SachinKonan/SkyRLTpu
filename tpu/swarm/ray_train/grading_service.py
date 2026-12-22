@@ -234,6 +234,8 @@ class GradingService:
         extra = dict(janestreet_sha256=self.janestreet_sha256()) if 'janestreet' in self.families else {}
         if 'craftax' in self.families:
             extra['craftax_sha256'] = self.craftax_sha256()
+        if 'zapbench' in self.families:
+            extra['zapbench_sha256'] = self.zapbench_sha256()
         return dict(ready=self.ready and not self.draining, draining=self.draining, hosts=len(self.ips), families=families,
                     lease_id=lease['lease_id'] if lease else None, readiness=self.readiness,
                     open=True, grader_sha256=self.grader_sha256, **extra, **self.metadata)
@@ -280,6 +282,8 @@ class GradingService:
             return self.validate_janestreet(spec)
         if task == 'craftax':
             return self.validate_craftax(spec)
+        if task == 'zapbench':
+            return self.validate_zapbench(spec)
         source = spec.get('source')
         if not isinstance(source, str) or not source or len(source.encode()) > MAX_PROGRAM_BYTES:
             raise ValueError('source must be a nonempty string of at most 1 MiB')
@@ -399,6 +403,22 @@ class GradingService:
         return dict(source=source, pool=pool, seeds=seeds, admission_timeout_s=admission, label=label,
                     family_sha256=spec.get('family_sha256'))
 
+    def validate_zapbench(self, spec):
+        source = spec.get('source')
+        if not isinstance(source, str) or not source or len(source.encode()) > MAX_PROGRAM_BYTES:
+            raise ValueError('source must be a nonempty string of at most 1 MiB')
+        mode = spec.get('mode', 'search')
+        if mode not in ('search', 'isolated'):
+            raise ValueError("mode must be 'search' or 'isolated'")
+        admission = spec.get('admission_timeout_s', 3600)
+        if type(admission) is not int or admission < 1:
+            raise ValueError('admission_timeout_s must be a positive integer')
+        label = spec.get('label', '')
+        if not isinstance(label, str) or len(label) > 200:
+            raise ValueError('label must be a short string')
+        return dict(source=source, mode=mode, admission_timeout_s=admission, label=label,
+                    family_sha256=spec.get('family_sha256'))
+
     # -- dispatch (monkeypatchable seam) ---------------------------------
     def dispatch(self, task, spec):
         """Return a Ray ObjectRef (or any awaitable) for one candidate."""
@@ -434,6 +454,12 @@ class GradingService:
             from tpu.science.craftax.grade import grade_craftax
             return grade_craftax.options(resources={'grading_craftax': 1}, scheduling_strategy='SPREAD'
                                          ).remote(spec, self.families, root)
+        if task == 'zapbench':
+            # One token per TPU v6e chip (grading_zapbench): the task picks a free chip by flock, runs one child
+            # process there in the family's pinned venv, and scores its predictions against targets it keeps.
+            from tpu.science.zapbench.grade import grade_zapbench
+            return grade_zapbench.options(resources={'grading_zapbench': 1}, scheduling_strategy='SPREAD'
+                                          ).remote(spec, self.families, root)
         if task == 'routing':
             from tpu.science.ray_cpu import grade
             family = self.families['routing']
@@ -503,6 +529,12 @@ class GradingService:
                 return 409, dict(detail=f"grader version mismatch (craftax family): request "
                                         f"{str(spec.get('family_sha256'))[:16]}, farm {own[:16]}",
                                  grader_sha256=self.grader_sha256, family_sha256=own)
+        if task == 'zapbench':
+            own = self.zapbench_sha256()
+            if spec.get('family_sha256') != own:
+                return 409, dict(detail=f"grader version mismatch (zapbench family): request "
+                                        f"{str(spec.get('family_sha256'))[:16]}, farm {own[:16]}",
+                                 grader_sha256=self.grader_sha256, family_sha256=own)
         existing = self.entries.get(request_id)
         if existing is not None:
             if not self.owns(existing, lease):
@@ -537,6 +569,12 @@ class GradingService:
                     open=entry.lease_id is None)
         self._pump(task)
         return 202, entry.view()
+
+    def zapbench_sha256(self):
+        if getattr(self, '_zapbench_sha256', None) is None:
+            from tpu.science.zapbench.settings import family_sha256
+            self._zapbench_sha256 = family_sha256()
+        return self._zapbench_sha256
 
     def craftax_sha256(self):
         if getattr(self, '_craftax_sha256', None) is None:
@@ -604,7 +642,7 @@ class GradingService:
     async def _run(self, entry, spec):
         try:
             # Craftax: the wire request id reaches the grade (child log names, farm-side tracing).
-            entry.ref = self.dispatch(entry.task, dict(spec, request_id=entry.request_id) if entry.task == 'craftax'
+            entry.ref = self.dispatch(entry.task, dict(spec, request_id=entry.request_id) if entry.task in ('craftax', 'zapbench')
                                       else spec)
             entry.state = 'running'
             entry.started = time.monotonic()
@@ -878,6 +916,27 @@ class GradingService:
                                                                     family_sha256=self.craftax_sha256()),
                                                                self.families, self.worker_root)
                                 for i in range(self.families['craftax']['slots_per_host'])]
+                        problems = []
+                        for i, ref in enumerate(refs):
+                            try:
+                                problem = check_reference(await self.awaitable(ref))
+                            except Exception as exc:
+                                problem = f'{type(exc).__name__}: {str(exc)[:200]}'
+                            if problem:
+                                problems.append(f'grade {i}: {problem}')
+                        self.readiness[f'{name}@{ip}'] = 'ok' if not problems else '; '.join(problems)[:600]
+                    elif name == 'zapbench':
+                        # The seed program on EVERY chip of each host (one grade per token, concurrently; ~21 min):
+                        # venv, data, a v6e chip and the harness must reproduce the stored baseline within its
+                        # tolerance (not bitwise: the seed program stops training on the wall clock).
+                        from tpu.science.zapbench.grade import grade_zapbench, reference_program, check_reference
+                        refs = [grade_zapbench.options(resources={'grading_zapbench': 1}, scheduling_strategy=strategy
+                                                       ).remote(dict(source=reference_program(), mode='search',
+                                                                     admission_timeout_s=5400, label='readiness',
+                                                                     request_id=f'readiness-{ip}-{i}',
+                                                                     family_sha256=self.zapbench_sha256()),
+                                                                self.families, self.worker_root)
+                                for i in range(self.families['zapbench']['slots_per_host'])]
                         problems = []
                         for i, ref in enumerate(refs):
                             try:
