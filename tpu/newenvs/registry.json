@@ -459,7 +459,7 @@
       "TTD_M0_TRAIN_MAX_SEQ": "65536",
       "TTD_MIN_THINK_TOKENS": "0",
       "TTD_PROBLEM_TYPE": "",
-      "TTD_PROMPT_EXTRA_RULE": "Answer length: your final Python program must be at most 16,000 characters (about 400 lines, roughly 6,000 tokens); a longer program is rejected and scores nothing, so keep it compact and do not let it grow from one version to the next.",
+      "TTD_PROMPT_EXTRA_RULE": "Answer length: your final Python program must be at most 12,000 characters (about 300 lines, roughly 4,500 tokens); a longer program is rejected and scores nothing, so keep it compact and do not let it grow from one version to the next.",
       "TTD_REJECT_TRUNCATED": "0",
       "TTD_SAFE_GRADE_MAX_WORKERS": "256"
     },
@@ -2533,7 +2533,7 @@
     "zapbench": {
       "answer_cue": "Here is the final complete program:\n\n```python\n",
       "budget_s": 1200,
-      "code_char_cap": 16000,
+      "code_char_cap": 12000,
       "env": {
         "GROUPS_PER_BATCH": "8",
         "NUM_EPOCHS": "20",
@@ -2545,7 +2545,7 @@
       "extraction": "ttt_discover answer_only_code (last ```python block after the family's answer boundary)",
       "grade_time_cap_s": 2700,
       "grader_family": "zapbench",
-      "inkling_extra_rule": "Answer length: your final Python program must be at most 16,000 characters (about 400 lines, roughly 6,000 tokens); a longer program is rejected and scores nothing, so keep it compact and do not let it grow from one version to the next.",
+      "inkling_extra_rule": "Answer length: your final Python program must be at most 12,000 characters (about 300 lines, roughly 4,500 tokens); a longer program is rejected and scores nothing, so keep it compact and do not let it grow from one version to the next.",
       "language": "python",
       "name": "zapbench",
       "num_cpus_per_task": 1,
