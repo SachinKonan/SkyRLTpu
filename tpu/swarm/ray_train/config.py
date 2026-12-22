@@ -74,7 +74,7 @@ class Cache:
     sync_seconds: int = 60
 
 
-GRADING_FAMILIES = ('math', 'routing', 'placement', 'ahc', 'kakeya', 'janestreet', 'craftax')
+GRADING_FAMILIES = ('math', 'routing', 'placement', 'ahc', 'kakeya', 'janestreet', 'craftax', 'zapbench')
 # Older profiles and bundles call the math sandbox family 'ac2'.
 FAMILY_ALIASES = {'ac2': 'math'}
 # Default AHC box (tpu/science/ahc_resources.py): 64 one-core case slots plus a coordinator core.
@@ -87,7 +87,7 @@ SANDBOX_ENVS = ('ac_inequalities', 'erdos_min_overlap')
 # Construction tasks with their own grading family (sandboxed runner, bounded JSON results): TTD_ENV -> family.
 # Kept apart from SANDBOX_ENVS so the math family and its grader stay exactly as live Erdős runs use them.
 CONSTRUCTION_ENVS = {'kakeya_thin_triangles': 'kakeya', 'janestreet_online_update': 'janestreet',
-                     'craftax_learner': 'craftax'}
+                     'craftax_learner': 'craftax', 'zapbench_forecast': 'zapbench'}
 # Math programs reserve 4 GiB in the core pool but are killed only above 8 GiB.
 # The legacy grader enforced no memory limit at all (its Ray 1 GiB was only
 # bookkeeping), so the headroom preserves that unbounded behaviour for the rare
@@ -106,6 +106,9 @@ JANESTREET_SLOTS, JANESTREET_CPUS, JANESTREET_GIB = 4, 1, 1
 # Craftax grades on TPU chips too: one slot per chip; each grade is one child process (tpu.science.craftax.grade) that
 # trains the candidate on 8 seeds on its chip. The Ray task holds one CPU; the child's compile uses host cores freely.
 CRAFTAX_SLOTS, CRAFTAX_CPUS, CRAFTAX_GIB = 4, 1, 1
+# ZAPBench grades on TPU v6e chips: one slot per chip; each grade is one child process (tpu.science.zapbench.grade) that
+# trains the candidate forecaster for 1200 s. The Ray task holds one CPU and scores the predictions (~4 GiB).
+ZAPBENCH_SLOTS, ZAPBENCH_CPUS, ZAPBENCH_GIB = 4, 1, 4
 
 
 @dataclass(frozen=True)
@@ -671,6 +674,7 @@ class Config:
                            memory_max_gib=KAKEYA_KILL_GIB),
             'janestreet': dict(slots_per_host=JANESTREET_SLOTS, cpus=JANESTREET_CPUS, memory_gib=JANESTREET_GIB),
             'craftax': dict(slots_per_host=CRAFTAX_SLOTS, cpus=CRAFTAX_CPUS, memory_gib=CRAFTAX_GIB),
+            'zapbench': dict(slots_per_host=ZAPBENCH_SLOTS, cpus=ZAPBENCH_CPUS, memory_gib=ZAPBENCH_GIB),
         }
         declared = self.grading.families or {}
         if not declared and self.default_sandbox_grading:
@@ -758,6 +762,15 @@ class Config:
                 # Both families own TPU chips (JS persistent workers, Craftax child processes): never on one host.
                 # CPU families may share the host; pin Craftax compiles with CRAFTAX_CHIP_CPUS then.
                 raise ValueError('craftax and janestreet grading cannot share a host')
+        if 'zapbench' in families:
+            spec = families['zapbench']
+            if self.inference_only and not (self.grading_only and spec['slots_per_host'] == self.tpu_chips):
+                # Every chip of the host grades (one child process per chip): no engines on a ZAPBench farm.
+                raise ValueError(f'zapbench grading: a grading_only farm with one slot per chip ({self.tpu_chips})')
+            if 'janestreet' in families or 'craftax' in families:
+                # All three own TPU chips: never two of them on one host. CPU families may share the host; reserve
+                # ZAPBench's cores with ZAPBENCH_CPUS (and keep the CPU families' boxes off them).
+                raise ValueError('zapbench grading cannot share a host with janestreet or craftax grading')
         if 'kakeya' in families and not (families['kakeya']['slots_per_host'] <= 256 and families['kakeya']['cpus'] <= 4
                                          and families['kakeya']['memory_max_gib'] <= 16):
             raise ValueError('kakeya grading: at most 256 slots, 4 CPUs and 16 GiB per host')
@@ -1923,6 +1936,12 @@ class Config:
         # A CPU host has no chips: it serves no engines (a grading-only farm).
         if self.grading_only:
             return 0  # an assigned TPU host used only for grading: no engines, TPU devices never opened
+        return 8 if self.accelerator == "tpu-v6e-8" else 0 if self.accelerator == "cpu" else 4
+
+    @property
+    def tpu_chips(self):
+        """Physical TPU chips on one host of this accelerator, whatever the host is used for (chips_per_host is the
+        chips ENGINES use, 0 on a grading-only host): 8 on a v6e-8, 0 on a CPU host, else 4."""
         return 8 if self.accelerator == "tpu-v6e-8" else 0 if self.accelerator == "cpu" else 4
 
     @property
