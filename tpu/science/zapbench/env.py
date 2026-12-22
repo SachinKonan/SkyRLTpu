@@ -5,7 +5,7 @@ The model writes a whole forecaster (forecast(), see prompt.md). The client chec
 tpu.science.zapbench.grade), and turns the farm's raw result into value, reward and the feedback block (feedback.py):
 
     score  = frame-32 MAE on the search block (lower is better); the tree value is -score (higher is better)
-    reward = clip(0.5 + (seed-program MAE - score) / 0.008, 0.01, 1); failures and implausibly low scores 0
+    reward = clip(0.5 + (seed-program MAE - score) / 0.016, 0.01, 1); failures and implausibly low scores 0
 
 The gen-0 parent is the seed program (SimpleTES's init program, JAX port), graded once through the same farm path.
 Leak check: every new best program of this client process is re-graded once with its windows predicted in isolation
@@ -58,11 +58,10 @@ def render_prompt(code, feedback, parent_value, grandparent_value):
 def result_row(result, block, cache_key, hit=False):
     status = result.get('status')
     score = F.score_of(result)
-    ok = status == 'ok' and score is not None and not F.implausible(score) and not F.leak_flag(result)
+    ok = status == 'ok' and score is not None and not F.implausible(score)
     reward = F.reward_of(score) if ok else 0.0
     contract = dict(reward=reward, status=status, score=score, metric='mae_h32', baseline=F.baseline_score(),
-                    implausible=F.implausible(score), head_tail_ratio=result.get('head_tail_ratio'),
-                    leak_flag=F.leak_flag(result),
+                    implausible=F.implausible(score),
                     mae={f'h{s}': result.get(f'mae_h{s}') for s in S.REPORT_STEPS},
                     mae_h32_per_cond=result.get('mae_h32_per_cond'), phase=result.get('phase'),
                     message=(result.get('message') or '')[:400], program_info=result.get('program_info'),
