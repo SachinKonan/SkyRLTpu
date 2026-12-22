@@ -101,7 +101,8 @@ def test_check_reference():
     from tpu.science.craftax import grade, settings as S
     base = json.loads(S.BASELINE.read_text())
     seeds = list(range(8))
-    exact = dict(RESULT, return_pct_per_seed=[base['scores'][f'search:{s}'] for s in seeds])
+    exact = dict(RESULT, return_pct_per_seed=[base['scores'][f'search:{s}'] for s in seeds],
+                 success_pct_per_seed=[base['success_scores'][f'search:{s}'] for s in seeds])
     assert grade.check_reference(exact) is None
     off = dict(exact, return_pct_per_seed=[x + 0.5 for x in exact['return_pct_per_seed']])
     assert 'differs' in grade.check_reference(off)
