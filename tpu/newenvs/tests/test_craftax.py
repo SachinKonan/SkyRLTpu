@@ -225,3 +225,31 @@ def test_craftax_farm_cannot_share_host():
     from tpu.swarm.ray_train import config as C
     src = (ROOT / 'tpu/swarm/ray_train/config.py').read_text()
     assert "craftax and janestreet grading cannot share a host" in src
+
+
+@pytest.mark.parametrize('accelerator,slots,ok', [('tpu-v6e-128', 4, True), ('tpu-v5p-16', 4, True),
+                                                  ('tpu-v6e-8', 8, True), ('tpu-v6e-128', 8, False),
+                                                  ('tpu-v6e-8', 4, False)])
+def test_grading_only_farm_config_validates(accelerator, slots, ok):
+    """d95c84c6 regression: a real grading_only craftax farm config must pass Config.validate()
+    (chips_per_host is 0 on grading_only hosts, so the slot check uses the physical chip count)."""
+    pytest.importorskip('jax')
+    from tpu.newenvs import registry as R
+    from tpu.swarm.ray_train.config import Config
+    from tpu.swarm.ray_train.bootstrap import workload_resources
+    raw = dict(run_id='cfxfarm-t', accelerator=accelerator, hosts=1, grading_only=True,
+                                 trainer={'hosts': 0}, inference_only=True, inference_only_ranks=[0],
+                                 systemd_runtime=True, checkpoint_cleanup_timeout=0, bucket=R.CAMPAIGN['bucket'],
+                                 base_bundle=R.CAMPAIGN['bucket'] + '/code-bundles/x.tar.gz',
+                                 base_bundle_sha256='0' * 64, root='~/.cache/f', model_preset='qwen3.5-27b',
+                                 inference={'routing': 'ingress', 'require_lease': True, 'restart_limit': 0},
+                                 grading={'families': R.craftax_farm_family(slots), 'drain_seconds': 1500},
+                                 cache={'reserve_gib': 160}, zone='us-east5-b' if accelerator == 'tpu-v6e-8' else 'us-east5-a', assigned_host_ips=['10.0.0.1'],
+                                 physical_node='node', single_bucket=True)
+    if not ok:
+        with pytest.raises(ValueError, match='craftax grading: a grading_only TPU farm with one slot per chip'):
+            Config.from_dict(raw).validate()
+        return
+    farm = Config.from_dict(raw)
+    farm.validate()
+    assert workload_resources(farm, 0)['grading_craftax'] == slots

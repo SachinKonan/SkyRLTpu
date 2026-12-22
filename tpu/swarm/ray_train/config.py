@@ -749,9 +749,11 @@ class Config:
                 raise ValueError(f'janestreet grading: a grading_only farm with one slot per chip ({JANESTREET_SLOTS})')
         if 'craftax' in families:
             spec = families['craftax']
-            if self.inference_only and not (self.grading_only and spec['slots_per_host'] == self.chips_per_host):
+            # chips_per_host is 0 on a grading_only farm (it counts engine chips): use the host's physical chips.
+            chips = 8 if self.accelerator == 'tpu-v6e-8' else 0 if self.accelerator == 'cpu' else 4
+            if self.inference_only and not (self.grading_only and chips and spec['slots_per_host'] == chips):
                 # Every chip of the host grades (one child process per chip): no engines on a Craftax farm.
-                raise ValueError(f'craftax grading: a grading_only farm with one slot per chip ({self.chips_per_host})')
+                raise ValueError(f'craftax grading: a grading_only TPU farm with one slot per chip ({chips})')
             if 'janestreet' in families:
                 # Both families own TPU chips (JS persistent workers, Craftax child processes): never on one host.
                 # CPU families may share the host; pin Craftax compiles with CRAFTAX_CHIP_CPUS then.
