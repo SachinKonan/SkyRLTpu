@@ -148,6 +148,18 @@ def seed_material(pool, idxs):
 
 
 # ----------------------------------------------------------------------------- trainer
+def preflight():
+    """Trusted setup before any candidate code: speed patches, the Craftax pixel env and one reset."""
+    from . import fast_render, perf_patches
+    from craftax.craftax_env import make_craftax_env_from_name
+    fast_render.patch()
+    perf_patches.patch_choice()
+    env = make_craftax_env_from_name("Craftax-Classic-Pixels-v1", auto_reset=True)
+    obs, _ = env.reset(jax.random.PRNGKey(0), env.default_params)
+    if tuple(obs.shape) != (63, 63, 3):
+        raise RuntimeError(f"unexpected Craftax observation shape {obs.shape}")
+
+
 def build(prog, cfg, permute=True):
     from . import fast_render, perf_patches
     from craftax.craftax_env import make_craftax_env_from_name

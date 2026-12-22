@@ -1,7 +1,7 @@
 # Improve a reinforcement-learning agent that learns a 2D survival game from pixels in 1M steps
 
 ## The task
-You write the learning agent: its network, how it acts, and how it learns. The agent trains from scratch for exactly
+You write the learning agent: its network, how it acts, and how it learns. The agent trains from scratch for just under
 1,000,000 environment steps per training seed, then is scored. Your goal is a higher score than the parent program.
 You may change anything inside the interface: architecture, losses, optimizer, schedules, replay of past experience,
 auxiliary (self-supervised) losses, exploration, and how the agent uses memory.
@@ -37,7 +37,7 @@ seed (just under 1M steps), runs several training seeds in parallel (vmapped), a
 All four functions must be traceable by `jax.jit` and `jax.vmap` (no Python side effects, fixed shapes).
 
 ## Rules and limits
-- Imports: jax, flax, optax, chex, numpy, math, functools, typing, dataclasses, collections, itertools, operator.
+- Imports: jax, flax, optax, chex, numpy, math, functools, typing.
   No callbacks, no `lax.while_loop`/`fori_loop` (use `lax.scan`), no file/network/OS access, no private or
   double-underscore attributes, no getattr/eval/exec. Source at most 8,500 characters (longer programs score 0: keep it compact and do not let it grow); at most 1M elements of constant
   data (compute parameters from the key).
@@ -45,7 +45,7 @@ All four functions must be traceable by `jax.jit` and `jax.vmap` (no Python side
   from scratch.
 - Model-free: auxiliary prediction losses are allowed, but no planning with a learned model and no training the
   policy or value on imagined (model-generated) experience.
-- One TPU v6e chip runs 8 training seeds together. Limits: training time at most 4x the baseline's (~340 s per
+- One TPU v6e chip runs 8 training seeds together. Limits: training time at most 4x the baseline's (~326 s per
   seed; runs projected to exceed 1.25x that are stopped early), init + compile at most 600 s, memory must fit the
   chip (~31 GiB for all seeds). Exceeding a limit, an error, out-of-range actions, or NaN/Inf scores 0.
 

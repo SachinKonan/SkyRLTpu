@@ -15,8 +15,7 @@ MAX_SOURCE_CHARS = 8_500   # user 12-22: Jane Street-style program cap, raised f
 MAX_CONST_ELEMS = 1_000_000
 MAX_METRICS = 32
 REQUIRED = ("init", "actor_view", "act", "update")
-ALLOWED_IMPORTS = {"jax", "flax", "optax", "chex", "math", "functools", "typing", "numpy", "dataclasses",
-                   "collections", "itertools", "operator"}
+ALLOWED_IMPORTS = {"jax", "flax", "optax", "chex", "math", "functools", "typing", "numpy"}
 BANNED_NAMES = {"open", "exec", "eval", "compile", "__import__", "globals", "locals", "vars", "dir", "input",
                 "breakpoint", "getattr", "setattr", "delattr", "hasattr", "memoryview", "os", "sys", "subprocess",
                 "socket", "pickle", "shutil", "pathlib", "importlib", "builtins", "craftax", "gymnax", "harness"}
@@ -24,10 +23,13 @@ BANNED_ATTRS = {"pure_callback", "io_callback", "callback", "host_callback", "de
                 "custom_batching", "custom_vmap", "custom_transpose", "while_loop", "fori_loop", "config",
                 "interpreters", "extend", "lib", "core", "profiler", "distributed", "dlpack", "load", "save", "savez",
                 "savez_compressed", "fromfile", "tofile", "memmap", "loadtxt", "savetxt", "genfromtxt", "ctypeslib",
-                "DataSource", "tracing", "monitoring", "sharding", "export", "stages", "set_printoptions", "seterr"}
+                "DataSource", "tracing", "monitoring", "sharding", "export", "stages", "set_printoptions", "seterr",
+                # module objects reachable as attributes of allowed modules (e.g. dataclasses.sys), frame/introspection
+                "sys", "os", "builtins", "importlib", "modules", "subprocess", "inspect", "ctypes", "gc", "weakref",
+                "attrgetter", "methodcaller", "f_globals", "f_back", "f_locals", "tb_frame", "gi_frame", "cr_frame"}
 BANNED_PRIMITIVE_SUBSTR = ("callback", "custom_vmap", "debug", "infeed", "outfeed", "while", "io_", "print")
 SAFE_BUILTINS = ("abs all any bool bytes callable chr dict divmod enumerate filter float format frozenset hash int "
-                 "isinstance issubclass iter len list map max min next object ord pow print property range repr "
+                 "isinstance issubclass iter len list map max min next object ord pow property range repr "
                  "reversed round set slice sorted staticmethod classmethod str sum super tuple type zip complex "
                  "Exception ValueError TypeError KeyError IndexError AssertionError NotImplementedError "
                  "RuntimeError ArithmeticError ZeroDivisionError StopIteration AttributeError True False None "
@@ -51,8 +53,26 @@ def static_check(src: str):
         tree = ast.parse(src)
     except SyntaxError as e:
         return None, f"syntax error at line {e.lineno}: {e.msg}"
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {(a.asname or a.name).split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            imported |= {a.asname or a.name for a in node.names}
+
+    def root(n):
+        while isinstance(n, (ast.Attribute, ast.Subscript)):
+            n = n.value
+        return n.id if isinstance(n, ast.Name) else None
+
     for node in ast.walk(tree):
         ln = getattr(node, "lineno", "?")
+        targets = (node.targets if isinstance(node, ast.Assign) else [node.target]
+                   if isinstance(node, (ast.AugAssign, ast.AnnAssign)) else node.targets
+                   if isinstance(node, ast.Delete) else [])
+        for t in targets:
+            if isinstance(t, (ast.Attribute, ast.Subscript)) and root(t) in imported:
+                return None, f"line {ln}: modifying the imported module '{root(t)}' is not allowed"
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             if isinstance(node, ast.ImportFrom) and node.level:
                 return None, f"line {ln}: relative imports are not allowed"

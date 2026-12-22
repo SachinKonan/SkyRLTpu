@@ -71,12 +71,16 @@ def test_run_child_ok_timeout_and_infra(tmp_path, monkeypatch):
     ok = _fake_python(tmp_path, f"json.dump({json.dumps(RESULT)!r} and json.loads({json.dumps(json.dumps(RESULT))}), open(out, 'w'))\n")
     res = grade.run_child(ok, 0, ROOT, dict(source='x', pool='search', seeds=[0, 1], permute=True), 'r1')
     assert res['status'] == 'ok' and res['return_pct'] == 54.3
-    died = _fake_python(tmp_path, "raise SystemExit(3)\n")
+    cand = "open(out + '.phase', 'w').write('candidate')\n"
+    died = _fake_python(tmp_path, cand + "raise SystemExit(3)\n")
     assert grade.run_child(died, 0, ROOT, dict(source='x', pool='search', seeds=[0], permute=True), 'r2')['status'] == 'child_died'
-    oom = _fake_python(tmp_path, "print('RESOURCE_EXHAUSTED: out of memory'); raise SystemExit(1)\n")
+    early = _fake_python(tmp_path, "open(out + '.phase', 'w').write('preflight')\nraise SystemExit(3)\n")
+    with pytest.raises(grade.GradingInfrastructureFailure):   # died before candidate code ran: the farm's fault
+        grade.run_child(early, 0, ROOT, dict(source='x', pool='search', seeds=[0], permute=True), 'r2b')
+    oom = _fake_python(tmp_path, cand + "print('RESOURCE_EXHAUSTED: out of memory'); raise SystemExit(1)\n")
     assert grade.run_child(oom, 0, ROOT, dict(source='x', pool='search', seeds=[0], permute=True), 'r3')['status'] == 'resource_exceeded'
     monkeypatch.setattr(S, 'deadline_s', lambda n: 1)
-    slow = _fake_python(tmp_path, "import time; time.sleep(30)\n")
+    slow = _fake_python(tmp_path, cand + "import time; time.sleep(30)\n")
     assert grade.run_child(slow, 0, ROOT, dict(source='x', pool='search', seeds=[0], permute=True), 'r4')['status'] == 'timeout'
     monkeypatch.setattr(S, 'deadline_s', lambda n: 60)
     infra = _fake_python(tmp_path, "json.dump(dict(status='evaluator_error', message='boom'), open(out, 'w'))\n")
@@ -156,6 +160,7 @@ def test_prebuilt_venv_used_only_when_pins_match(tmp_path, monkeypatch):
     from tpu.science.craftax import grade, settings as S
     monkeypatch.setattr(S, 'STATE', tmp_path / 'state')
     want = {p.split('==')[0].split('[')[0]: p.split('==')[1] for p in S.VENV_PACKAGES}
+    want['jaxlib'] = want['jax']
     venv = tmp_path / 'venv'
     (venv / 'bin').mkdir(parents=True)
     py = venv / 'bin' / 'python'
@@ -165,8 +170,43 @@ def test_prebuilt_venv_used_only_when_pins_match(tmp_path, monkeypatch):
     assert grade.prebuilt_venv() == py
     wrong = dict(want, jax='0.4.38')
     py.write_text('#!' + sys.executable + '\nimport json\nprint(json.dumps(' + repr(wrong) + '))\n')
-    for m in (S.STATE).glob('prebuilt-ok-*'):
-        m.unlink()
     assert grade.prebuilt_venv() is None
     monkeypatch.delenv('CRAFTAX_VENV')
     assert grade.prebuilt_venv() is None
+
+
+def test_static_contract_blocks_module_escapes():
+    from tpu.science.craftax.contract import static_check
+    seed = (CX / 'seed_program.py').read_text()
+    for bad in ['import dataclasses\nX = dataclasses.sys.modules\n', 'import operator\n',
+                'jnp.zeros = None\n', 'nn.Dense.__call__ = None\n', 'del jax.random\n', 'X = jax.numpy.load\n',
+                'def f():\n    print(1)\n' if False else 'X = jax.config\n']:
+        cfg, err = static_check(seed + '\n' + bad)
+        assert cfg is None, bad
+    assert static_check(seed + '\nx = 1\nx += 2\n')[1] is None          # ordinary assignments still fine
+    assert static_check('x' * 8_501)[1] is not None and '8,500' in static_check('x' * 8_501)[1]
+
+
+def test_child_inherits_chip_lock(tmp_path, monkeypatch):
+    import fcntl
+    from tpu.science.craftax import grade, settings as S
+    monkeypatch.setattr(S, 'STATE', tmp_path)
+    (tmp_path / 'run').mkdir()
+    chip, lock = grade.acquire(1, __import__('time').monotonic() + 5)
+    # The child holds the inherited flock fd: while it runs, the lock cannot be taken even after the parent closes.
+    body = ("open(out + '.phase', 'w').write('candidate')\nimport time; time.sleep(3)\n"
+            "json.dump(dict(status='ok'), open(out, 'w'))\n")
+    fake = _fake_python(tmp_path, body)
+    import threading
+    res = {}
+    t = threading.Thread(target=lambda: res.update(r=grade.run_child(fake, chip, ROOT, dict(source='x', pool='search',
+                                                                       seeds=[0], permute=True), 'rl', lock)))
+    t.start()
+    __import__('time').sleep(1)
+    lock.close()                                   # the Ray worker side lets go...
+    probe = open(S.lock_path(chip), 'a')
+    with pytest.raises(BlockingIOError):           # ...but the child still owns the chip
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    t.join()
+    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)   # free once the child exited
+    assert res['r']['status'] == 'ok'

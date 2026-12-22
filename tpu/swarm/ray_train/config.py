@@ -749,9 +749,12 @@ class Config:
                 raise ValueError(f'janestreet grading: a grading_only farm with one slot per chip ({JANESTREET_SLOTS})')
         if 'craftax' in families:
             spec = families['craftax']
-            if self.inference_only and not (self.grading_only and spec['slots_per_host'] in (4, 8)):
+            if self.inference_only and not (self.grading_only and spec['slots_per_host'] == self.chips_per_host):
                 # Every chip of the host grades (one child process per chip): no engines on a Craftax farm.
-                raise ValueError('craftax grading: a grading_only farm with one slot per chip (4 or 8)')
+                raise ValueError(f'craftax grading: a grading_only farm with one slot per chip ({self.chips_per_host})')
+            if 'janestreet' in families:
+                # Both families own TPU chips (JS persistent workers, Craftax child processes): never on one host.
+                raise ValueError('craftax and janestreet grading cannot share a host')
         if 'kakeya' in families and not (families['kakeya']['slots_per_host'] <= 256 and families['kakeya']['cpus'] <= 4
                                          and families['kakeya']['memory_max_gib'] <= 16):
             raise ValueError('kakeya grading: at most 256 slots, 4 CPUs and 16 GiB per host')

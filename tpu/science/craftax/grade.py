@@ -49,9 +49,7 @@ def prebuilt_venv():
     if not python.is_file():
         return None
     want = {p.split('==')[0].split('[')[0]: p.split('==')[1] for p in S.VENV_PACKAGES}
-    marker = S.STATE / ('prebuilt-ok-' + hashlib.sha256(f'{python}|{sorted(want.items())}'.encode()).hexdigest()[:12])
-    if marker.is_file():
-        return python
+    want['jaxlib'] = want['jax']          # jax[tpu] pins jaxlib to the same version
     probe = ('import importlib.metadata as m, json; print(json.dumps({k: m.version(k) for k in %r}))'
              % sorted(want))
     try:
@@ -59,11 +57,7 @@ def prebuilt_venv():
                                         timeout=120).stdout)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
         return None
-    if got != want:
-        return None
-    S.STATE.mkdir(parents=True, exist_ok=True)
-    marker.write_text(json.dumps(got))
-    return python
+    return python if got == want else None   # probed on every grade (~2 s): an in-place change is caught
 
 
 def ensure_venv():
@@ -74,32 +68,45 @@ def ensure_venv():
         return pre
     path = S.venv_dir()
     python = path / 'bin' / 'python'
-    ok = path / '.complete'
-    if ok.is_file():
+    if (path / '.complete').is_file() and python.is_file():
         return python
     S.STATE.mkdir(parents=True, exist_ok=True)
     with open(S.STATE / 'venv.lock', 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if ok.is_file():
+        deadline = time.monotonic() + 2400
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise GradingInfrastructureFailure('craftax venv build lock held for over 40 min')
+                time.sleep(2)
+        if (path / '.complete').is_file() and python.is_file():
             return python
+        # Build into a fresh temp dir and rename it into place, so a builder killed mid-install (Ray cancel) never
+        # leaves a half-built venv at the final path.
+        tmp = path.with_name(path.name + f'.tmp-{os.getpid()}-{uuid.uuid4().hex[:6]}')
+        tpython = tmp / 'bin' / 'python'
         env = dict(os.environ, UV_CACHE_DIR=str(S.STATE / 'uv-cache'))
         uv = 'uv'
         for cand in (os.path.expanduser('~/.local/bin/uv'), '/usr/local/bin/uv'):
             if os.path.exists(cand):
                 uv = cand
         try:
-            subprocess.run([uv, 'venv', '--allow-existing', '--python', S.VENV_PYTHON, str(path)], check=True, env=env,
+            subprocess.run([uv, 'venv', '--python', S.VENV_PYTHON, str(tmp)], check=True, env=env,
                            capture_output=True, timeout=900)
-            subprocess.run([uv, 'pip', 'install', '--python', str(python), *S.VENV_PACKAGES, '-f', S.LIBTPU_INDEX],
+            subprocess.run([uv, 'pip', 'install', '--python', str(tpython), *S.VENV_PACKAGES, '-f', S.LIBTPU_INDEX],
                            check=True, env=env, capture_output=True, timeout=1800)
-            subprocess.run([str(python), '-c', 'import jax, craftax, flax, optax'], check=True, env=env,
+            subprocess.run([str(tpython), '-c', 'import jax, craftax, flax, optax'], check=True, env=env,
                            capture_output=True, timeout=300)
+            (tmp / '.complete').write_text(json.dumps(dict(packages=S.VENV_PACKAGES, built=time.time())))
+            subprocess.run(['rm', '-rf', str(path)], check=False)
+            os.rename(tmp, path)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
             err = getattr(exc, 'stderr', b'') or b''
             raise GradingInfrastructureFailure(f'craftax venv build failed: {exc}: {err[-800:]!r}') from exc
         finally:
-            subprocess.run(['rm', '-rf', str(S.STATE / 'uv-cache')], check=False)
-        ok.write_text(json.dumps(dict(packages=S.VENV_PACKAGES, built=time.time())))
+            subprocess.run(['rm', '-rf', str(S.STATE / 'uv-cache'), str(tmp)], check=False)
         return python
 
 
@@ -126,13 +133,35 @@ def chip_env(chip, root):
     return env
 
 
-def run_child(python, chip, root, spec, request_id):
+def tail(path, n=1500):
+    """Last n characters of a file, read with a bounded seek."""
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4 * n))
+            return f.read().decode(errors='replace')[-n:]
+    except OSError:
+        return ''
+
+
+def prune_logs(logs, keep=500):
+    files = sorted(logs.glob('*.log'), key=lambda p: p.stat().st_mtime)
+    for p in files[:-keep]:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+def run_child(python, chip, root, spec, request_id, lock=None):
     """The child's result dict (candidate verdict), or raise GradingInfrastructureFailure."""
     run = S.STATE / 'run'
     logs = S.STATE / 'logs'
     logs.mkdir(parents=True, exist_ok=True)
     tag = f"{time.strftime('%Y%m%dT%H%M%S')}-{(request_id or uuid.uuid4().hex)[:16]}-c{chip}"
     spec_path, out_path, log_path = run / f'{tag}.spec.json', run / f'{tag}.out.json', logs / f'{tag}.log'
+    phase_path = run / f'{tag}.out.json.phase'
+    prune_logs(logs)
     spec_path.write_text(json.dumps(spec))
     cmd = [str(python), '-m', 'tpu.science.craftax.child', str(spec_path), str(out_path)]
     if S.CHIP_CPUS > 0:
@@ -144,8 +173,10 @@ def run_child(python, chip, root, spec, request_id):
     deadline = S.deadline_s(len(spec['seeds']))
     killed = False
     with open(log_path, 'w') as logf:
+        # The child inherits the chip's flock fd, so the chip stays locked until the child itself exits, even if this
+        # Ray worker is killed (cancel) first; the child also dies with its parent (PR_SET_PDEATHSIG in child.py).
         proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=chip_env(chip, root), cwd=str(run),
-                                start_new_session=True)
+                                start_new_session=True, pass_fds=(lock.fileno(),) if lock else ())
         try:
             rc = proc.wait(timeout=deadline)
         except subprocess.TimeoutExpired:
@@ -159,15 +190,19 @@ def run_child(python, chip, root, spec, request_id):
                 raise GradingInfrastructureFailure(f"craftax harness failed on chip {chip}: {res.get('message')} "
                                                    f"{res.get('traceback', '')[-600:]}")
             return res
-        tail = log_path.read_text(errors='replace')[-1500:] if log_path.is_file() else ''
+        last = tail(log_path)
+        phase = phase_path.read_text().strip() if phase_path.is_file() else ''
         if killed:
             return dict(status='timeout', phase='watchdog', message=f'killed after {deadline:.0f}s (hard limit)')
-        if any(m in tail for m in OOM_MARKERS) or rc in (-9, 137):
-            return dict(status='resource_exceeded', phase='unknown',
-                        message=f'grader child exited with code {rc} (memory): {tail[-400:]}')
-        return dict(status='child_died', phase='unknown', message=f'grader child exited with code {rc}: {tail[-400:]}')
+        if phase in ('', 'preflight'):
+            # Died before any candidate code ran: the venv, TPU or environment is broken, not the program.
+            raise GradingInfrastructureFailure(f'craftax child died before the candidate ran (code {rc}): {last[-600:]}')
+        if any(m in last for m in OOM_MARKERS) or rc in (-9, 137):
+            return dict(status='resource_exceeded', phase=phase,
+                        message=f'grader child exited with code {rc} (memory): {last[-400:]}')
+        return dict(status='child_died', phase=phase, message=f'grader child exited with code {rc}: {last[-400:]}')
     finally:
-        for p in (spec_path, out_path):
+        for p in (spec_path, out_path, phase_path):
             try:
                 p.unlink()
             except OSError:
@@ -190,9 +225,12 @@ def grade_craftax_admitted(spec, families=None, root=None):
         started = time.monotonic()
         child_spec = dict(source=spec['source'], pool=spec.get('pool') or S.POOL,
                           seeds=list(spec.get('seeds') or S.SEEDS), permute=S.PERMUTE)
-        result = run_child(python, chip, root, child_spec, spec.get('request_id'))
+        result = run_child(python, chip, root, child_spec, spec.get('request_id'), lock)
         if result.get('status') not in CANDIDATE_STATUSES:
             result = dict(result, status='child_died')
+        # Shared result schema: 'msg' (transport disk-full rescue) and correctness (farm failure counters).
+        result['msg'] = result.get('message') or ''
+        result['correctness'] = 1.0 if result['status'] == 'ok' else 0.0
         result['metrics'] = dict(host=socket.gethostname(), chip=chip, contract=S.CONTRACT,
                                  admission_wait_seconds=round(waited, 3),
                                  grade_seconds=round(time.monotonic() - started, 3),
@@ -223,8 +261,16 @@ def check_reference(result):
     pairs = [(r, b) for r, b in pairs if b is not None]
     if not pairs:
         return 'no stored baseline for these seeds'
+    import math
+    vals = list(result.get('return_pct_per_seed') or []) + list(result.get('success_pct_per_seed') or [])
+    if len(result.get('return_pct_per_seed') or []) != len(result['seeds']) or not all(math.isfinite(v) for v in vals):
+        return 'seed program result is incomplete or not finite'
+    succ = base.get('success_scores', {})
+    spairs = [(r, succ.get(f"{result['pool']}:{s}")) for r, s in zip(result.get('success_pct_per_seed') or [],
+                                                                      result['seeds'])]
+    spairs = [(r, b) for r, b in spairs if b is not None]
     if result.get('device_kind') == base.get('device_kind', 'TPU v6 lite'):
-        worst = max(abs(r - b) for r, b in pairs)
+        worst = max(abs(r - b) for r, b in pairs + spairs)
         if worst > 1e-3:
             return f'seed program differs from the stored baseline by up to {worst:.4f} points on {result.get("device_kind")}'
     else:

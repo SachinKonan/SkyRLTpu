@@ -10,11 +10,36 @@ import time
 
 def main(argv=None):
     spec_path, out_path = (argv or sys.argv[1:])[:2]
+    try:  # die with the grading Ray worker (Linux)
+        import ctypes, signal
+        ctypes.CDLL('libc.so.6').prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+    phase_file = out_path + '.phase'
+
+    def phase(name):
+        with open(phase_file, 'w') as f:
+            f.write(name)
+
+    phase('preflight')
     spec = json.load(open(spec_path))
     t0 = time.time()
     try:
+        # Trusted preflight: TPU backend and the environment must work before any candidate code runs; a failure
+        # here is the farm's, never the program's.
+        import jax
+        jax.devices()
         from . import settings as S
         from . import harness
+        harness.preflight()
+    except Exception as exc:
+        import traceback
+        res = dict(status='evaluator_error', message=f'preflight: {type(exc).__name__}: {exc}'[:1500],
+                   traceback=traceback.format_exc()[-3000:])
+        json.dump(res, open(out_path, 'w'))
+        return
+    phase('candidate')
+    try:
         seeds = list(spec['seeds'])
         res = harness.run(spec['source'], pool=spec['pool'], seeds=seeds, permute=bool(spec.get('permute', True)),
                           compile_cap_s=S.COMPILE_CAP_S, run_cap_s=S.run_cap_s(len(seeds)),

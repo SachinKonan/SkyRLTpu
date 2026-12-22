@@ -71,7 +71,9 @@ def block(result, metric=None):
     L.append(f'status: ok | reward {reward_of(sc, metric)} | score {sc:.1f} '
              f'(score = {METRIC_LABEL[metric]}, episodes ending in the last 100k training steps; {K} training seeds)')
     if seeds:
-        L.append(f'seed spread: median {sorted(seeds)[K // 2]:.1f}, range {min(seeds):.1f}..{max(seeds):.1f}')
+        srt = sorted(seeds)
+        med = (srt[(K - 1) // 2] + srt[K // 2]) / 2
+        L.append(f'seed spread: median {med:.1f}, range {min(seeds):.1f}..{max(seeds):.1f}')
     L.append(f'vs baseline ({base:.1f}): {d:+.1f}, likely range {lo:+.1f} to {hi:+.1f}: {verdict(d, se_vs_base)}')
     other = 'return' if metric == 'success' else 'success'
     L.append(f"(for reference: {METRIC_LABEL[other]} = {score_of(result, other):.1f})")

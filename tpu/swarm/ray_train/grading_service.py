@@ -387,8 +387,8 @@ class GradingService:
         if pool not in ('search', 'val', 'test'):
             raise ValueError("pool must be 'search', 'val' or 'test'")
         seeds = spec.get('seeds', list(cx.SEEDS))
-        if (not isinstance(seeds, list) or not seeds or len(seeds) > cx.MAX_SEEDS or len(set(seeds)) != len(seeds)
-                or any(type(s) is not int or s < 0 or s >= 100_000 for s in seeds)):
+        if (not isinstance(seeds, list) or not seeds or len(seeds) > cx.MAX_SEEDS
+                or any(type(s) is not int or s < 0 or s >= 100_000 for s in seeds) or len(set(seeds)) != len(seeds)):
             raise ValueError(f'seeds must be 1..{cx.MAX_SEEDS} unique integers in [0, 100000)')
         admission = spec.get('admission_timeout_s', 3600)
         if type(admission) is not int or admission < 1:
@@ -433,7 +433,7 @@ class GradingService:
             # there in the family's pinned venv.
             from tpu.science.craftax.grade import grade_craftax
             return grade_craftax.options(resources={'grading_craftax': 1}, scheduling_strategy='SPREAD'
-                                         ).remote(dict(spec, request_id=spec.get('request_id', '')), self.families, root)
+                                         ).remote(spec, self.families, root)
         if task == 'routing':
             from tpu.science.ray_cpu import grade
             family = self.families['routing']
@@ -603,7 +603,9 @@ class GradingService:
 
     async def _run(self, entry, spec):
         try:
-            entry.ref = self.dispatch(entry.task, spec)
+            # Craftax: the wire request id reaches the grade (child log names, farm-side tracing).
+            entry.ref = self.dispatch(entry.task, dict(spec, request_id=entry.request_id) if entry.task == 'craftax'
+                                      else spec)
             entry.state = 'running'
             entry.started = time.monotonic()
             result = await self.awaitable(entry.ref)
@@ -864,21 +866,27 @@ class GradingService:
                                 problems.append(f'grade {i}: {problem}')
                         self.readiness[f'{name}@{ip}'] = 'ok' if not problems else '; '.join(problems)[:600]
                     elif name == 'craftax':
-                        # The seed program on one chip of each host (8 seeds, ~15 min): venv, TPU, harness and speed
-                        # patches must reproduce the stored baseline (exactly on v6e; within 4 points elsewhere).
+                        # The seed program on EVERY chip of each host (one grade per token, concurrently, so each takes
+                        # a different chip; 8 seeds, ~15 min): venv, TPU, harness and speed patches must reproduce the
+                        # stored baseline (exactly on v6e; within 4 points elsewhere).
                         from tpu.science.craftax import settings as cx
                         from tpu.science.craftax.grade import grade_craftax, reference_program, check_reference
-                        ref = grade_craftax.options(resources={'grading_craftax': 1}, scheduling_strategy=strategy
-                                                    ).remote(dict(source=reference_program(), pool=cx.POOL,
-                                                                  seeds=list(cx.SEEDS), admission_timeout_s=5400,
-                                                                  label='readiness', request_id=f'readiness-{ip}',
-                                                                  family_sha256=self.craftax_sha256()),
-                                                             self.families, self.worker_root)
-                        try:
-                            problem = check_reference(await self.awaitable(ref))
-                        except Exception as exc:
-                            problem = f'{type(exc).__name__}: {str(exc)[:200]}'
-                        self.readiness[f'{name}@{ip}'] = 'ok' if problem is None else problem[:600]
+                        refs = [grade_craftax.options(resources={'grading_craftax': 1}, scheduling_strategy=strategy
+                                                      ).remote(dict(source=reference_program(), pool=cx.POOL,
+                                                                    seeds=list(cx.SEEDS), admission_timeout_s=5400,
+                                                                    label='readiness', request_id=f'readiness-{ip}-{i}',
+                                                                    family_sha256=self.craftax_sha256()),
+                                                               self.families, self.worker_root)
+                                for i in range(self.families['craftax']['slots_per_host'])]
+                        problems = []
+                        for i, ref in enumerate(refs):
+                            try:
+                                problem = check_reference(await self.awaitable(ref))
+                            except Exception as exc:
+                                problem = f'{type(exc).__name__}: {str(exc)[:200]}'
+                            if problem:
+                                problems.append(f'grade {i}: {problem}')
+                        self.readiness[f'{name}@{ip}'] = 'ok' if not problems else '; '.join(problems)[:600]
                     elif name == 'placement':
                         from tpu.science.placement_runtime import validate_runtime, REFERENCE_SOURCE, check_reference
                         from tpu.science.placement_resources import contract, ray_options
