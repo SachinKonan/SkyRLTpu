@@ -99,6 +99,23 @@ def test_targets_are_not_in_the_inputs_and_scoring_is_exact(tmp_path):
     assert len(sc['per_window_h32']) == n and len(sc['mae_h32_per_cond']) == 3
 
 
+def test_numpy_lazy_internal_imports_work_under_restricted_builtins(tmp_path):
+    """ndarray.all()/mean() import numpy._core._methods lazily through the CALLING frame's builtins (the smoke 12-22
+    failure: every seed grade died at `np.isfinite(out).all()` after 15 min of training)."""
+    import subprocess
+    from tpu.science.zapbench import harness
+    small_data(tmp_path)
+    src = ('import numpy as np\ndef forecast(X, P, *a, **k):\n    out = np.repeat(P[:, -1:], 32, axis=1)\n'
+           '    assert np.isfinite(out).all() and float(np.mean(out)) == float(out.mean()) and out.std() >= 0\n'
+           '    assert np.isfinite(np.asarray([1.0, 2.0])).any() and np.median(out[:2]) == np.median(out[:2])\n'
+           '    return out\n')
+    # a fresh interpreter, so numpy's lazy imports have not happened yet in this process
+    code = ('import sys, json; sys.path.insert(0, %r)\nfrom tpu.science.zapbench import harness\n'
+            'print(json.dumps(harness.run(%r, %r, %r)))') % (str(ROOT), src, str(tmp_path / 'inputs'), str(tmp_path / 'p.npy'))
+    r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=120)
+    assert json.loads(r.stdout.strip().splitlines()[-1])['status'] == 'ok', r.stdout[-800:] + r.stderr[-800:]
+
+
 def test_harness_failure_classes(tmp_path):
     from tpu.science.zapbench import harness
     small_data(tmp_path)
