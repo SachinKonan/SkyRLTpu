@@ -142,8 +142,15 @@ def run(src, inputs_dir, out_path, windows=None, log=print):
     np.save(out_path, Yr)
     info = getattr(mod, 'LAST_INFO', None)
     if isinstance(info, dict):
-        info = {str(k)[:40]: v for k, v in list(info.items())[:32]
-                if isinstance(v, (int, float, str, bool)) and (not isinstance(v, str) or len(v) <= 200)}
+        def plain(v):            # np.float32 / jax scalars -> float (feedback only)
+            if isinstance(v, (bool, int, float, str)):
+                return v
+            try:
+                return float(v)
+            except Exception:
+                return None
+        info = {str(k)[:40]: plain(v) for k, v in list(info.items())[:32]}
+        info = {k: v for k, v in info.items() if v is not None and (not isinstance(v, str) or len(v) <= 200)}
     else:
         info = None
     return dict(status='ok', phase='done', harness='zapbench-harness-v1', n_windows=n,
