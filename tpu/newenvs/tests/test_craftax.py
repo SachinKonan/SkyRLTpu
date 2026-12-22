@@ -253,3 +253,18 @@ def test_grading_only_farm_config_validates(accelerator, slots, ok):
     farm = Config.from_dict(raw)
     farm.validate()
     assert workload_resources(farm, 0)['grading_craftax'] == slots
+
+
+@pytest.mark.parametrize('name', ['cfxfarm-v6e128cl3p-h04', 'cfx-gemma-s1'])
+def test_generated_launch_profiles_validate(name):
+    """Real generated launch profiles (copied from the executor's gen_cfx_farms.py / gen_craftax.py output, 12-22):
+    the grading_only v6e-128 farm (chips_per_host 0) and a v6e-128 trainer must load and validate."""
+    pytest.importorskip('jax')
+    from tpu.swarm.ray_train.config import Config
+    from tpu.swarm.ray_train.bootstrap import workload_resources
+    config = Config.from_dict(json.loads((ROOT / f'tpu/newenvs/tests/data/{name}.json').read_text()))
+    config.validate()
+    if config.grading_only:
+        assert config.chips_per_host == 0 and workload_resources(config, 0)['grading_craftax'] == 4
+    else:
+        assert config.client_env['TTD_ENV'] == 'craftax_learner'

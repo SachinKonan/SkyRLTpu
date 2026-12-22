@@ -1,0 +1,48 @@
+{
+  "run_id": "cfxfarm-v6e128cl3p-h04",
+  "accelerator": "tpu-v6e-128",
+  "hosts": 1,
+  "grading_only": true,
+  "trainer": {
+    "hosts": 0
+  },
+  "inference_only": true,
+  "inference_only_ranks": [
+    0
+  ],
+  "systemd_runtime": true,
+  "checkpoint_cleanup_timeout": 0,
+  "max_restarts_on_errors": 3,
+  "single_bucket": true,
+  "bucket": "gs://sk7524-tinker-tpu-us-east5",
+  "base_bundle": "gs://sk7524-tinker-tpu-us-east5/code-bundles/tpuswarm-skyrl-newenvs-phase1-d95c84c6.tar.gz",
+  "base_bundle_sha256": "7885fe26a80e87c6567a45a43b7ce1f57cf2b752b33c2e7d60ca2925b317554e",
+  "root": "~/.cache/cfxfarm-v6e128cl3p-h04",
+  "model_preset": "qwen3.5-27b",
+  "inference": {
+    "routing": "ingress",
+    "require_lease": true,
+    "restart_limit": 0
+  },
+  "grading": {
+    "families": {
+      "craftax": {
+        "slots_per_host": 4
+      }
+    },
+    "drain_seconds": 1500,
+    "memory_gib": 256,
+    "max_requests": 16384,
+    "queue_factor": 4
+  },
+  "cache": {
+    "reserve_gib": 160,
+    "trainer_compile": "gs://sk7524-tinker-tpu-us-east5/newenvs/cfxfarm-v6e128cl3p-h04/unused-trainer-compile",
+    "inference_compile": "gs://sk7524-tinker-tpu-us-east5/newenvs/cfxfarm-v6e128cl3p-h04/unused-inference-compile"
+  },
+  "zone": "us-east5-a",
+  "assigned_host_ips": [
+    "10.202.1.40"
+  ],
+  "physical_node": "tpuswarm-v6e128-east5-cl3p-7bfcb694-head-9ipgeo5j-tpu"
+}
