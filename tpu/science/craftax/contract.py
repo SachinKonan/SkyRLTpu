@@ -11,7 +11,7 @@ MAX_REWARD = 22.0
 NUM_ACTIONS = 17
 E_MENU = (32, 48, 64)
 T_MENU = (32, 64, 96, 128)
-MAX_SOURCE_BYTES = 48_000
+MAX_SOURCE_CHARS = 8_500   # user 12-22: Jane Street-style program cap, raised from 8,000
 MAX_CONST_ELEMS = 1_000_000
 MAX_METRICS = 32
 REQUIRED = ("init", "actor_view", "act", "update")
@@ -45,9 +45,8 @@ class CandidateError(Exception):
 # ----------------------------------------------------------------------------- static checks
 def static_check(src: str):
     """(config, None) or (None, message). Pure AST: nothing from the candidate runs."""
-    nbytes = len(src.encode())
-    if nbytes > MAX_SOURCE_BYTES:
-        return None, f"source is {nbytes} bytes; the limit is {MAX_SOURCE_BYTES}"
+    if len(src) > MAX_SOURCE_CHARS:
+        return None, f"source is {len(src):,} characters; the limit is {MAX_SOURCE_CHARS:,}. Shorten the program"
     try:
         tree = ast.parse(src)
     except SyntaxError as e:
