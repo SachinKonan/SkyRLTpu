@@ -116,6 +116,43 @@ def test_numpy_lazy_internal_imports_work_under_restricted_builtins(tmp_path):
     assert json.loads(r.stdout.strip().splitlines()[-1])['status'] == 'ok', r.stdout[-800:] + r.stderr[-800:]
 
 
+READ_TARGETS = [
+    'X = np.load("../targets/search_tgt.npy")', 'X = np.fromfile("../targets/search_tgt.npy")',
+    'X = np.memmap("../targets/search_tgt.npy")', 'X = np.loadtxt("../targets/cond.npy")',
+    'X = np.genfromtxt("../targets/cond.npy")', 'X = np.lib.format.open_memmap("../targets/search_tgt.npy")',
+    'X = jnp.load("../targets/search_tgt.npy")', 'X = open("../targets/search_tgt.npy", "rb").read()',
+    'import pathlib\nX = pathlib.Path("../targets").read_bytes()', 'import os\nX = os.listdir("../targets")',
+    'import glob\nX = glob.glob("../targets/*")', 'X = np.rec.fromfile("../targets/cond.npy")',
+    'X = np.DataSource().open("../targets/cond.npy")', 'X = np.fromregex("../targets/cond.npy", "x", float)',
+    'X = __import__("os")', 'X = getattr(np, "lo" + "ad")', 'X = vars(np)["load"]', 'X = np.ma.load',
+    'import functools\nX = functools.partial(np.load)', 'import dataclasses\nX = dataclasses.sys',
+    'import flax\nX = flax.serialization', 'import flax\nX = flax.training.checkpoints', 'X = jnp.save',
+    'X = np.ctypeslib', 'X = np.testing', 'X = type(np).__getattribute__', 'X = np.core.multiarray',
+    'import io\nX = io.open', 'X = eval("np.load")', 'X = compile("1", "f", "eval")', 'X = globals()',
+]
+
+
+@pytest.mark.parametrize('attempt', READ_TARGETS)
+def test_candidate_cannot_read_targets(tmp_path, attempt):
+    """The child's inputs dir sits next to targets/: every way of reaching ../targets is rejected (statically, or
+    at run time with a non-ok status) and never yields a score."""
+    from tpu.science.zapbench import harness
+    from tpu.science.zapbench.contract import static_check
+    small_data(tmp_path)
+    src = ('import numpy as np\nimport jax.numpy as jnp\n' + attempt + '\n'
+           'def forecast(X_train, P, *a, **k):\n    return np.repeat(P[:, -1:], 32, axis=1)\n')
+    if static_check(src)[1] is not None:
+        return
+    import os
+    cwd = os.getcwd()
+    os.chdir(tmp_path / 'inputs')
+    try:
+        res = harness.run(src, tmp_path / 'inputs', str(tmp_path / 'p.npy'))
+    finally:
+        os.chdir(cwd)
+    assert res['status'] != 'ok', (attempt, res)
+
+
 def test_harness_failure_classes(tmp_path):
     from tpu.science.zapbench import harness
     small_data(tmp_path)
