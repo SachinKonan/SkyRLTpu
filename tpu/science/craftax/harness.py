@@ -36,8 +36,11 @@ from .contract import CandidateError, static_check, parse_seeds, SAFE_BUILTINS, 
 
 
 def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
-    if level or name.split(".")[0] not in ALLOWED_IMPORTS or any(p.startswith("_") or p in BANNED_ATTRS
-                                                                  for p in name.split(".")):
+    # Only the root package is checked here. numpy's C code imports its own internals (numpy._core._methods for
+    # ndarray.mean/.all/.sum, arrayprint for repr) through the CALLING frame's __import__, i.e. this one; rejecting
+    # private segments zeroed every program using ndarray methods (12-22, the ZAP guard bug). The program's own
+    # import statements are checked in full by contract.static_check (no private or banned segments).
+    if level or name.split(".")[0] not in ALLOWED_IMPORTS:
         raise ImportError(f"import of '{name}' is not allowed")
     return builtins.__import__(name, globals, locals, fromlist, level)
 

@@ -268,3 +268,46 @@ def test_generated_launch_profiles_validate(name):
         assert config.chips_per_host == 0 and workload_resources(config, 0)['grading_craftax'] == 4
     else:
         assert config.client_env['TTD_ENV'] == 'craftax_learner'
+
+
+GUARD_PROBE = r'''
+import sys, json
+from tpu.science.craftax.harness import load
+from tpu.science.craftax.contract import static_check
+SEED = open("tpu/science/craftax/seed_program.py").read()
+ok_src = """
+import numpy as np
+import jax.numpy as jnp
+a = np.arange(12.0).reshape(3, 4)
+R = [a.mean(), a.all(), a.any(), a.sum(), a.std(), a.max(), a.clip(0, 1), repr(a), f"{a.mean():.3f}",
+     np.linalg.norm(a), np.random.default_rng(0).normal(size=3), np.asarray(jnp.ones(3)).mean(), np.isfinite(a).all()]
+"""
+load(ok_src, "probe_ok")
+blocked = {}
+for name, src in {"import_glob": "import glob", "import_os": "import os", "import_private": "import numpy._core._methods",
+                  "from_private": "from numpy._core import _methods", "np_load": "import numpy as np\nx = np.load('s.npy')",
+                  "np_fromfile": "import numpy as np\nx = np.fromfile('s')", "np_memmap": "import numpy as np\nx = np.memmap('s')",
+                  "np_loadtxt": "import numpy as np\nx = np.loadtxt('s')", "open": "x = open('s')", "pathlib": "import pathlib",
+                  "dunder_import": "m = __import__('os')", "getattr": "import numpy as np\nf = getattr(np, 'load')"}.items():
+    cfg, err = static_check(SEED + "\n" + src + "\n")
+    blocked[name] = "static" if cfg is None and err else "static-pass"
+for name, src in {"rt_glob": "import glob", "rt_os": "import os"}.items():
+    try:
+        load(src, "probe_" + name); blocked[name] = "loaded"
+    except ImportError:
+        blocked[name] = "runtime"
+print(json.dumps(blocked))
+'''
+
+
+def test_numpy_methods_load_in_fresh_interpreter_and_file_access_stays_blocked():
+    """12-22 (the ZAP guard bug): numpy's C code imports numpy._core._methods through the candidate's __import__;
+    the runtime guard rejected the private segment and every program using ndarray.mean/.all/repr scored 0.
+    Fresh interpreter so numpy's internal import caches are cold (as in a grade's child process)."""
+    import subprocess
+    pytest.importorskip('jax')
+    r = subprocess.run([sys.executable, '-c', GUARD_PROBE], capture_output=True, text=True, cwd=ROOT,
+                       env={**__import__('os').environ, 'JAX_PLATFORMS': 'cpu', 'PYTHONPATH': str(ROOT)}, timeout=300)
+    assert r.returncode == 0, r.stderr[-2000:]
+    blocked = json.loads(r.stdout.strip().splitlines()[-1])
+    assert all(v in ('static', 'runtime') for v in blocked.values()), blocked
