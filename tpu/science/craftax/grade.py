@@ -13,12 +13,14 @@ transport regrades elsewhere.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import socket
 import subprocess
 import time
 import uuid
+from pathlib import Path
 
 from . import settings as S
 
@@ -37,8 +39,39 @@ SINGLE_CHIP_UNSET = ('CLOUD_TPU_TASK_ID', 'TPU_PROCESS_ADDRESSES', 'JAX_COORDINA
 OOM_MARKERS = ('RESOURCE_EXHAUSTED', 'Out of memory', 'out of memory', 'MemoryError')
 
 
+def prebuilt_venv():
+    """A prebuilt venv named by CRAFTAX_VENV (farm image, e.g. ~/craftax-farm-venv), if its pinned versions match
+    VENV_PACKAGES' jax/craftax/flax/optax (checked once per host, cached in STATE); else None."""
+    path = os.environ.get('CRAFTAX_VENV')
+    if not path:
+        return None
+    python = Path(os.path.expanduser(path)) / 'bin' / 'python'
+    if not python.is_file():
+        return None
+    want = {p.split('==')[0].split('[')[0]: p.split('==')[1] for p in S.VENV_PACKAGES}
+    marker = S.STATE / ('prebuilt-ok-' + hashlib.sha256(f'{python}|{sorted(want.items())}'.encode()).hexdigest()[:12])
+    if marker.is_file():
+        return python
+    probe = ('import importlib.metadata as m, json; print(json.dumps({k: m.version(k) for k in %r}))'
+             % sorted(want))
+    try:
+        got = json.loads(subprocess.run([str(python), '-c', probe], check=True, capture_output=True, text=True,
+                                        timeout=120).stdout)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
+        return None
+    if got != want:
+        return None
+    S.STATE.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps(got))
+    return python
+
+
 def ensure_venv():
-    """Python of the pinned craftax venv, building it once per host (flock; ~5 min with uv)."""
+    """Python of the pinned craftax venv: a matching prebuilt one (CRAFTAX_VENV), else built once per host (flock;
+    ~5 min with uv)."""
+    pre = prebuilt_venv()
+    if pre is not None:
+        return pre
     path = S.venv_dir()
     python = path / 'bin' / 'python'
     ok = path / '.complete'

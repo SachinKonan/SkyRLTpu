@@ -150,3 +150,23 @@ def test_registry_and_config_wiring():
     assert R.craftax_farm_family(8) == {'craftax': {'slots_per_host': 8}}
     src = (ROOT / 'tpu/run_ttd_ensemble.py').read_text()
     assert '"craftax_learner": ("tpu.science.craftax.env", "CraftaxEnv")' in src
+
+
+def test_prebuilt_venv_used_only_when_pins_match(tmp_path, monkeypatch):
+    from tpu.science.craftax import grade, settings as S
+    monkeypatch.setattr(S, 'STATE', tmp_path / 'state')
+    want = {p.split('==')[0].split('[')[0]: p.split('==')[1] for p in S.VENV_PACKAGES}
+    venv = tmp_path / 'venv'
+    (venv / 'bin').mkdir(parents=True)
+    py = venv / 'bin' / 'python'
+    py.write_text('#!' + sys.executable + '\nimport json\nprint(json.dumps(' + repr(want) + '))\n')
+    py.chmod(0o755)
+    monkeypatch.setenv('CRAFTAX_VENV', str(venv))
+    assert grade.prebuilt_venv() == py
+    wrong = dict(want, jax='0.4.38')
+    py.write_text('#!' + sys.executable + '\nimport json\nprint(json.dumps(' + repr(wrong) + '))\n')
+    for m in (S.STATE).glob('prebuilt-ok-*'):
+        m.unlink()
+    assert grade.prebuilt_venv() is None
+    monkeypatch.delenv('CRAFTAX_VENV')
+    assert grade.prebuilt_venv() is None
