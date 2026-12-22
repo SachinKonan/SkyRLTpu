@@ -40,7 +40,7 @@ def test_static_contract_accepts_seed_and_rejects_escapes():
                         ('jnp.zeros = None\n', 'modifying'), ('def g():\n    global LAST_INFO\n', 'global')]:
         assert static_check(seed + '\n' + bad)[1] is not None and needle in static_check(seed + '\n' + bad)[1], bad
     assert 'forecast' in static_check('x = 1\n')[1]
-    assert '16,000' in static_check('x' * 16_001)[1]
+    assert '12,000' in static_check('x' * 12_001)[1]
 
 
 def test_contract_and_settings_have_no_heavy_imports():
@@ -312,7 +312,7 @@ def test_registry_and_config_wiring():
     from tpu.swarm.ray_train import config as C
     assert 'zapbench' in C.GRADING_FAMILIES and C.CONSTRUCTION_ENVS['zapbench_forecast'] == 'zapbench'
     p = R.PROBLEMS['zapbench']
-    assert p.ttd_env == 'zapbench_forecast' and p.grader_family == 'zapbench' and p.code_char_cap == 16000
+    assert p.ttd_env == 'zapbench_forecast' and p.grader_family == 'zapbench' and p.code_char_cap == 12000
     assert R.zapbench_farm_family(8) == {'zapbench': {'slots_per_host': 8}}
     src = (ROOT / 'tpu/run_ttd_ensemble.py').read_text()
     assert '"zapbench_forecast": ("tpu.science.zapbench.env", "ZapbenchEnv")' in src
