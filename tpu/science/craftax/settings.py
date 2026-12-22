@@ -55,12 +55,13 @@ CLIENT_ONLY = frozenset({'env.py', 'feedback.py'})
 def family_files(root=HERE):
     root = Path(root)
     return sorted(p for p in root.rglob('*') if p.is_file() and '__pycache__' not in p.parts
-                  and p.suffix in ('.py', '.sh') and p.relative_to(root).as_posix() not in CLIENT_ONLY)
+                  and (p.suffix in ('.py', '.sh') or p.name == 'baseline.json')
+                  and p.relative_to(root).as_posix() not in CLIENT_ONLY)
 
 
 def family_sha256(root=HERE):
-    """Hash of everything a craftax grade depends on in code: harness, speed patches, child, Ray task, settings and
-    the seed program (the readiness reference). Not the client env/feedback/prompt."""
+    """Hash of everything a craftax grade depends on: harness, speed patches, child, Ray task, settings, the seed
+    program and its baseline.json (the readiness reference). Not the client env/feedback/prompt."""
     root = Path(root)
     digest = hashlib.sha256()
     for path in family_files(root):
