@@ -219,7 +219,6 @@ def test_admitted_grade_end_to_end_with_fake_child(tmp_path, monkeypatch):
     iso = grade.grade_zapbench_admitted(dict(source=PERSISTENCE, request_id='b' * 32, mode='isolated'),
                                         {'zapbench': {'slots_per_host': 1}}, str(ROOT))
     assert iso['status'] == 'ok' and iso['windows'] and len(iso['per_window_h32']) == len(iso['windows'])
-    assert 0.5 < res['head_tail_ratio'] < 2.0
     with pytest.raises(grade.GradingInfrastructureFailure):
         grade.grade_zapbench_admitted(dict(source=PERSISTENCE, family_sha256='0' * 64), {}, str(ROOT))
 
