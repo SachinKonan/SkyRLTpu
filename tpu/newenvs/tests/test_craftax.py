@@ -311,3 +311,60 @@ def test_numpy_methods_load_in_fresh_interpreter_and_file_access_stays_blocked()
     assert r.returncode == 0, r.stderr[-2000:]
     blocked = json.loads(r.stdout.strip().splitlines()[-1])
     assert all(v in ('static', 'runtime') for v in blocked.values()), blocked
+
+
+SWEEP_OK = {  # 12-22 Fable sweep: ordinary programs the contract wrongly rejected (each fails on baedf996)
+    'namedtuple_methods': 'from typing import NamedTuple\nclass S(NamedTuple):\n    a: int\n'
+                          'S2 = S(1)._replace(a=2)\nD = S2._asdict()\nF = S._fields',
+    'list_extend': 'PARTS = []\nPARTS.extend([1, 2])',
+    'self_io_training_lib': 'class Q:\n    def __init__(self):\n        self.io, self.training, self.lib, self.testing = 1, 2, 3, 4\n'
+                            '        self.experimental, self.tracing, self.sleep = 5, 6, 7',
+    'self_core_config': 'class G(nn.Module):\n    def setup(self):\n        self.core = nn.GRUCell(8)\n'
+                        '        self.config = dict(a=1)\n    def __call__(self, x):\n        return self.core(x, x)',
+    'module_named_variables': 'def g(x):\n    upd, os = x, x\n    sys, pickle, harness, input = 1, 2, 3, 4\n'
+                              '    return upd, os, sys, pickle, harness, input',
+    'dunder_docstring': 'def h():\n    """Calls Agent.__call__ twice."""\n    return 1',
+    'main_guard': 'if __name__ == "__main__":\n    pass',
+}
+SWEEP_STILL_BLOCKED = {
+    'jax_config': 'jax.config.update("jax_enable_x64", True)', 'jax_extend': 'X = jax.extend',
+    'aliased_config': 'j = jax\nj.config.update("a", 1)', 'module_as_argument': 'def f(m):\n    return m.config\nX = f(jax)',
+    'module_in_list': 'M = [jax]', 'module_returned': 'def f():\n    return jax', 'flax_core': 'import flax\nX = flax.core',
+    'from_jax_config': 'from jax import config', 'from_x_import_os': 'from jax import os', 'private': 'X = jnp._src',
+    'dunder_string': 'X = "__class__"', 'dunder_string_arg': 'X = str("__dict__")', 'np_load': 'import numpy as np\nX = np.load',
+    'np_fromfile': 'import numpy as np\nX = np.fromfile("s")', 'np_memmap': 'import numpy as np\nX = np.memmap("s")',
+    'open': 'X = open("f")', 'getattr': 'X = getattr(jnp, "ones")', 'import_os': 'import os', 'import_glob': 'import glob',
+    'import_pathlib': 'import pathlib', '__import__': 'X = __import__("os")', 'other_dunder_compare': 'if __name__ == "__x__":\n    pass',
+    'fstring_dunder': 'X = f"__{1}"', 'ndarray_dump': 'import numpy as np\nnp.ones(2).dump("f")',
+    'np_lib_anywhere_io': 'def f(m):\n    return m.npyio\nX = f(jnp.ones(1))', 'jax_experimental': 'X = jax.experimental',
+    'np_testing': 'import numpy as np\nX = np.testing', 'read_array': 'X = jnp.ones(1).read_array', 'gfile': 'X = jnp.GFile',
+    'checkpoints': 'X = jnp.checkpoints', 'serialization': 'X = jnp.serialization', 'eval': 'X = eval("1")', 'vars': 'X = vars()', 'globals': 'X = globals()',
+}
+
+
+@pytest.mark.parametrize('name', sorted(SWEEP_OK))
+def test_sweep_false_positives_now_pass(name):
+    from tpu.science.craftax.contract import static_check
+    cfg, err = static_check((CX / 'seed_program.py').read_text() + '\n' + SWEEP_OK[name] + '\n')
+    assert err is None, err
+
+
+@pytest.mark.parametrize('name', sorted(SWEEP_STILL_BLOCKED))
+def test_sweep_relaxations_keep_escapes_blocked(name):
+    from tpu.science.craftax.contract import static_check
+    cfg, err = static_check((CX / 'seed_program.py').read_text() + '\n' + SWEEP_STILL_BLOCKED[name] + '\n')
+    assert cfg is None and err, name
+
+
+def test_python_float_metric_is_not_a_compile_error():
+    """12-22 sweep: metrics["lr"] = LR (a Python float) made the trainer's finite() raise AttributeError (compile_error)."""
+    pytest.importorskip('jax')
+    import jax.numpy as jnp
+    from tpu.science.craftax import harness as H
+    from tpu.science.craftax.contract import static_check
+    assert bool(H.finite({'lr': 4.5e-4, 'n': 3, 'x': jnp.ones(())})) and not bool(H.finite({'lr': float('nan')}))
+    src = (CX / 'seed_program.py').read_text().replace(
+        '{k: v.mean() for k, v in mets.items()}', 'dict({k: v.mean() for k, v in mets.items()}, lr=LR)')
+    cfg, err = static_check(src)
+    assert err is None, err
+    H.validate_program(H.load(src, 'float_metric'), cfg)

@@ -151,6 +151,12 @@ def seed_material(pool, idxs):
 
 
 # ----------------------------------------------------------------------------- trainer
+def finite(tree):
+    """True iff every float leaf is finite. Leaves may be Python numbers (e.g. metrics["lr"] = LR in update())."""
+    ls = [jnp.all(jnp.isfinite(l)) for l in map(jnp.asarray, jax.tree.leaves(tree)) if jnp.issubdtype(l.dtype, jnp.inexact)]
+    return jnp.all(jnp.stack(ls)) if ls else jnp.bool_(True)
+
+
 def preflight():
     """Trusted setup before any candidate code: speed patches, the Craftax pixel env and one reset."""
     from . import fast_render, perf_patches
@@ -177,10 +183,6 @@ def build(prog, cfg, permute=True):
     steps_run = n_iters * E * T
     win_start = steps_run - WINDOW
     ach_keys = [f"Achievements/{a.name.lower()}" for a in Achievement]
-
-    def finite(tree):
-        ls = [jnp.all(jnp.isfinite(l)) for l in jax.tree.leaves(tree) if jnp.issubdtype(l.dtype, jnp.inexact)]
-        return jnp.all(jnp.stack(ls)) if ls else jnp.bool_(True)
 
     def init_seed(key, pa, pc):
         k_env, k_agent, k_loop = jax.random.split(key, 3)

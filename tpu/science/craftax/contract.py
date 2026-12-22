@@ -16,13 +16,24 @@ MAX_CONST_ELEMS = 1_000_000
 MAX_METRICS = 32
 REQUIRED = ("init", "actor_view", "act", "update")
 ALLOWED_IMPORTS = {"jax", "flax", "optax", "chex", "math", "functools", "typing", "numpy"}
-BANNED_NAMES = {"open", "exec", "eval", "compile", "__import__", "globals", "locals", "vars", "dir", "input",
-                "breakpoint", "getattr", "setattr", "delattr", "hasattr", "memoryview", "os", "sys", "subprocess",
-                "socket", "pickle", "shutil", "pathlib", "importlib", "builtins", "craftax", "gymnax", "harness"}
+# Builtins a program may never name. Module names are NOT here (12-22 sweep: `upd, os = TX.update(...)` is an ordinary
+# variable); the import check blocks the modules themselves, and MODULE_NAMES still blocks `from x import os`.
+BANNED_NAMES = {"open", "exec", "eval", "compile", "__import__", "globals", "locals", "vars", "dir",
+                "breakpoint", "getattr", "setattr", "delattr", "hasattr", "memoryview"}
+MODULE_NAMES = {"os", "sys", "subprocess", "socket", "pickle", "shutil", "pathlib", "importlib", "builtins", "craftax",
+                "gymnax", "harness", "input"}
+# Attribute names that are also ordinary names (list.extend, self.core = nn.GRUCell(...), self.config, self.io): banned only on
+# a chain rooted at an imported module or a name bound to one (jax.config, jax.extend, jax.core, flax.core, ...).
+# (mirrors ZAP 109c4b79; file/IO, callback and frame attributes stay banned everywhere, incl. ndarray.dump)
+MODULE_ONLY_ATTRS = {"extend", "core", "config", "experimental", "lib", "io", "training", "sleep", "tracing", "testing"}
+# NamedTuple methods: the only private attributes a program may use.
+PUBLIC_UNDERSCORE_ATTRS = {"_replace", "_asdict", "_fields"}
 BANNED_ATTRS = {"pure_callback", "io_callback", "callback", "host_callback", "debug", "experimental",
                 "custom_batching", "custom_vmap", "custom_transpose", "while_loop", "fori_loop", "config",
                 "interpreters", "extend", "lib", "core", "profiler", "distributed", "dlpack", "load", "save", "savez",
                 "savez_compressed", "fromfile", "tofile", "memmap", "loadtxt", "savetxt", "genfromtxt", "ctypeslib",
+                "fromregex", "open_memmap", "read_array", "npyio", "checkpoints", "serialization", "GFile", "dump",
+                "io", "training", "sleep", "testing",
                 "DataSource", "tracing", "monitoring", "sharding", "export", "stages", "set_printoptions", "seterr",
                 # module objects reachable as attributes of allowed modules (e.g. dataclasses.sys), frame/introspection
                 "sys", "os", "builtins", "importlib", "modules", "subprocess", "inspect", "ctypes", "gc", "weakref",
@@ -74,6 +85,17 @@ def static_check(src: str):
             n = n.value
         return n.id if isinstance(n, ast.Name) else None
 
+    # Strings that cannot reach code: docstrings / bare string statements, and "__main__" in `__name__ == "__main__"`
+    # (the module is loaded under another name, so that block never runs).
+    inert = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            inert.add(id(node.value))
+        elif (isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "__name__"
+              and len(node.comparators) == 1 and isinstance(node.comparators[0], ast.Constant)
+              and node.comparators[0].value == "__main__"):
+            inert.add(id(node.comparators[0]))
+
     for node in ast.walk(tree):
         ln = getattr(node, "lineno", "?")
         targets = (node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -94,20 +116,39 @@ def static_check(src: str):
                     return None, f"line {ln}: '{n}' is not allowed"
             if isinstance(node, ast.ImportFrom):
                 for a in node.names:
-                    if a.name in BANNED_ATTRS or a.name in BANNED_NAMES or a.name.startswith("_") or a.name == "*":
+                    if (a.name in BANNED_ATTRS or a.name in BANNED_NAMES or a.name in MODULE_NAMES
+                            or a.name.startswith("_") or a.name == "*"):
                         return None, f"line {ln}: importing '{a.name}' is not allowed"
         elif isinstance(node, ast.Name) and node.id in BANNED_NAMES:
             return None, f"line {ln}: '{node.id}' is not allowed"
         elif isinstance(node, ast.Attribute):
             a = node.attr
-            if a.startswith("__") or a in BANNED_ATTRS:
+            if a.startswith("__") or (a in BANNED_ATTRS and (a not in MODULE_ONLY_ATTRS or root(node) in imported)):
                 return None, f"line {ln}: '.{a}' is not allowed"
-            if a.startswith("_") and not (isinstance(node.value, ast.Name) and node.value.id in ("self", "cls")):
+            if (a.startswith("_") and a not in PUBLIC_UNDERSCORE_ATTRS
+                    and not (isinstance(node.value, ast.Name) and node.value.id in ("self", "cls"))):
                 return None, f"line {ln}: private attribute '.{a}' is not allowed"
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "__" in node.value:
+        elif (isinstance(node, ast.Constant) and isinstance(node.value, str) and "__" in node.value
+              and id(node) not in inert):
             return None, f"line {ln}: strings containing '__' are not allowed"
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             return None, f"line {ln}: global/nonlocal statements are not allowed"
+    # A module object may only be used as `module.attr` or aliased by plain assignment (tracked above), never passed
+    # around (f(jax), [jax], return jax): otherwise `def f(m): m.config...` would dodge the MODULE_ONLY_ATTRS rule.
+    modules = {(a.asname or a.name).split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    for _ in range(3):
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id in modules:
+                modules |= {t.id for t in n.targets if isinstance(t, ast.Name)}
+    ok_bare = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
+            ok_bare.add(id(n.value))
+        elif isinstance(n, ast.Assign) and isinstance(n.value, ast.Name):
+            ok_bare.add(id(n.value))
+    for n in ast.walk(tree):
+        if (isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in modules and id(n) not in ok_bare):
+            return None, f"line {n.lineno}: the module '{n.id}' can only be used as {n.id}.<name>"
     defs = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
     missing = [r for r in REQUIRED if r not in defs]
     if missing:
