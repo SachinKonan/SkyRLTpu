@@ -52,7 +52,7 @@ TIME_BUDGET_S = 1200.0                # forecast() wall budget (compile, trainin
 OVERRUN_GRACE_S = 30.0                # forecast() may overrun the budget by this much (else 'timeout')
 LOAD_SLACK_S = 300.0                  # venv start, jax init, input loading, writing predictions
 GRADE_MARGIN_S = 900                  # client cap on top of the farm deadline (queueing, venv/data on a fresh host)
-MAX_SOURCE_CHARS = 16_000
+MAX_SOURCE_CHARS = 12_000             # user 12-22 (Gemma's 24,576-token context)
 
 ADMISSION_TIMEOUT_S = 14400          # client: a grade may queue this long for a chip (deep step queues)
 STEPS_TOLERANCE = 0.07                # readiness: the seed program's step count within +-7% of baseline.json's

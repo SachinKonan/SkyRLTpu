@@ -31,7 +31,7 @@ Write ONE Python file that defines:
   No file, network, process or interpreter access (no open, os, sys, getattr, pickle, callbacks); only the
   arguments are your data. No double-underscore or private attributes, no global/nonlocal statements, and no
   assigning to attributes of imported modules. Any of these scores 0.
-- Source at most 16,000 characters (longer programs score 0: keep it compact and do not let it grow).
+- Source at most 12,000 characters (longer programs score 0: keep it compact and do not let it grow).
 - Total wall-clock limit: time_budget_s (1200 seconds) for the WHOLE call: compiling, training and predicting.
   A call that runs past the limit scores as a failure. Leave a margin and check the clock (time.time()).
 - JAX compile time counts. Pass large arrays (X_train, batches) to jitted functions as ARGUMENTS.
