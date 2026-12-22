@@ -23,8 +23,11 @@ from .contract import ALLOWED_IMPORTS, BANNED_ATTRS, SAFE_BUILTINS, CandidateErr
 
 
 def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
-    if level or name.split('.')[0] not in ALLOWED_IMPORTS or any(p.startswith('_') or p in BANNED_ATTRS
-                                                                  for p in name.split('.')):
+    """__import__ for the candidate's frames. Only the top-level package is checked here: numpy/jax C code imports
+    its own private submodules lazily THROUGH the calling frame's builtins (e.g. ndarray.all() -> numpy._core._methods,
+    smoke 12-22), so a private-part check here breaks ordinary numpy calls. Literal imports of private or banned
+    submodules are rejected statically (contract.static_check), and the candidate cannot call __import__ itself."""
+    if level or name.split('.')[0] not in ALLOWED_IMPORTS:
         raise ImportError(f"import of '{name}' is not allowed")
     return builtins.__import__(name, globals, locals, fromlist, level)
 
