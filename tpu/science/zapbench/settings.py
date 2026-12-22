@@ -57,11 +57,10 @@ MAX_SOURCE_CHARS = 16_000
 ADMISSION_TIMEOUT_S = 14400          # client: a grade may queue this long for a chip (deep step queues)
 STEPS_TOLERANCE = 0.07                # readiness: the seed program's step count within +-7% of baseline.json's
 LOG_CAP_BYTES = 200_000               # candidate print() output kept per grade (the rest is dropped)
-LEAK_GUARD = os.environ.get('ZAPBENCH_LEAK_GUARD', '0') == '1'   # head/tail ratio guard (user decision pending)
 
 # Reward (client side): reward = clip(0.5 + (seed-program frame-32 MAE - MAE) / REWARD_SCALE, 0.01, 1); failures 0.
-# 0.008: the SimpleTES record level (0.0259 test) is ~ +0.0034 below the seed program -> reward ~0.92.
-REWARD_SCALE = 0.008
+# 0.016 (user 12-22, Fable review: 0.008 saturated at MAE 0.0253): a 0.002 gain earns +0.125.
+REWARD_SCALE = 0.016
 IMPLAUSIBLE_MAE = 0.018               # frame-32 MAE below this is flagged (copying future frames scores ~0)
 
 # Per-host state (venv, data, chip locks, logs). One ZAPBench farm per host.
