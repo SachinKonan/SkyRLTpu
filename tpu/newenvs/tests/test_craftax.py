@@ -210,3 +210,17 @@ def test_child_inherits_chip_lock(tmp_path, monkeypatch):
     t.join()
     fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)   # free once the child exited
     assert res['r']['status'] == 'ok'
+
+
+def test_static_contract_blocks_review_gadgets():
+    from tpu.science.craftax.contract import static_check
+    seed = (CX / 'seed_program.py').read_text()
+    for bad in ['import typing\nX = typing.get_type_hints\n', 'import functools\nX = functools.update_wrapper\n',
+                'import functools\nX = functools.wraps\n', 'm = jnp\nm.zeros = None\n', 'm = jax.random\nm.split = None\n']:
+        assert static_check(seed + '\n' + bad)[0] is None, bad
+
+
+def test_craftax_farm_cannot_share_host():
+    from tpu.swarm.ray_train import config as C
+    src = (ROOT / 'tpu/swarm/ray_train/config.py').read_text()
+    assert "craftax grading cannot share a host" in src

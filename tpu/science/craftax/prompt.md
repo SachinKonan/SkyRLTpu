@@ -39,7 +39,9 @@ All four functions must be traceable by `jax.jit` and `jax.vmap` (no Python side
 ## Rules and limits
 - Imports: jax, flax, optax, chex, numpy, math, functools, typing.
   No callbacks, no `lax.while_loop`/`fori_loop` (use `lax.scan`), no file/network/OS access, no private or
-  double-underscore attributes, no getattr/eval/exec. Source at most 8,500 characters (longer programs score 0: keep it compact and do not let it grow); at most 1M elements of constant
+  double-underscore attributes, no getattr/hasattr/setattr/dir/vars/eval/exec/print, no `jax.debug`,
+  `jax.config`, `jax.experimental`, `.load`/`.save`, `functools.wraps`, and no assigning to attributes of imported
+  modules. Any of these scores 0. Source at most 8,500 characters (longer programs score 0: keep it compact and do not let it grow); at most 1M elements of constant
   data (compute parameters from the key).
 - Learn only from this run's own experience. No pretrained weights or external data. Each training seed starts
   from scratch.

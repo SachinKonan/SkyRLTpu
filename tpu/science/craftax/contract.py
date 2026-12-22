@@ -26,7 +26,7 @@ BANNED_ATTRS = {"pure_callback", "io_callback", "callback", "host_callback", "de
                 "DataSource", "tracing", "monitoring", "sharding", "export", "stages", "set_printoptions", "seterr",
                 # module objects reachable as attributes of allowed modules (e.g. dataclasses.sys), frame/introspection
                 "sys", "os", "builtins", "importlib", "modules", "subprocess", "inspect", "ctypes", "gc", "weakref",
-                "attrgetter", "methodcaller", "f_globals", "f_back", "f_locals", "tb_frame", "gi_frame", "cr_frame"}
+                "attrgetter", "methodcaller", "get_type_hints", "update_wrapper", "wraps", "WRAPPER_ASSIGNMENTS", "f_globals", "f_back", "f_locals", "tb_frame", "gi_frame", "cr_frame"}
 BANNED_PRIMITIVE_SUBSTR = ("callback", "custom_vmap", "debug", "infeed", "outfeed", "while", "io_", "print")
 SAFE_BUILTINS = ("abs all any bool bytes callable chr dict divmod enumerate filter float format frozenset hash int "
                  "isinstance issubclass iter len list map max min next object ord pow property range repr "
@@ -59,6 +59,15 @@ def static_check(src: str):
             imported |= {(a.asname or a.name).split(".")[0] for a in node.names}
         elif isinstance(node, ast.ImportFrom):
             imported |= {a.asname or a.name for a in node.names}
+
+    for _ in range(3):   # names bound to a module (x = jnp, y = x.numpy) count as the module
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                r = node.value
+                while isinstance(r, (ast.Attribute, ast.Subscript)):
+                    r = r.value
+                if isinstance(r, ast.Name) and r.id in imported:
+                    imported |= {t.id for t in node.targets if isinstance(t, ast.Name)}
 
     def root(n):
         while isinstance(n, (ast.Attribute, ast.Subscript)):

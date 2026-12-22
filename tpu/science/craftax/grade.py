@@ -83,6 +83,8 @@ def ensure_venv():
                 time.sleep(2)
         if (path / '.complete').is_file() and python.is_file():
             return python
+        for stale in path.parent.glob(path.name + '.tmp-*'):     # left by builders killed mid-install
+            subprocess.run(['rm', '-rf', str(stale)], check=False)
         # Build into a fresh temp dir and rename it into place, so a builder killed mid-install (Ray cancel) never
         # leaves a half-built venv at the final path.
         tmp = path.with_name(path.name + f'.tmp-{os.getpid()}-{uuid.uuid4().hex[:6]}')
@@ -102,6 +104,8 @@ def ensure_venv():
             (tmp / '.complete').write_text(json.dumps(dict(packages=S.VENV_PACKAGES, built=time.time())))
             subprocess.run(['rm', '-rf', str(path)], check=False)
             os.rename(tmp, path)
+            subprocess.run([str(python), '-c', 'import jax, craftax, flax, optax'], check=True, env=env,
+                           capture_output=True, timeout=300)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
             err = getattr(exc, 'stderr', b'') or b''
             raise GradingInfrastructureFailure(f'craftax venv build failed: {exc}: {err[-800:]!r}') from exc
@@ -145,7 +149,12 @@ def tail(path, n=1500):
 
 
 def prune_logs(logs, keep=500):
-    files = sorted(logs.glob('*.log'), key=lambda p: p.stat().st_mtime)
+    def mtime(p):
+        try:
+            return p.stat().st_mtime
+        except OSError:            # pruned by another chip's grade meanwhile
+            return 0.0
+    files = sorted(logs.glob('*.log'), key=mtime)
     for p in files[:-keep]:
         try:
             p.unlink()
@@ -183,6 +192,13 @@ def run_child(python, chip, root, spec, request_id, lock=None):
             killed = True
             os.killpg(proc.pid, 9)
             rc = proc.wait()
+        finally:
+            if proc.poll() is None:        # any other exit path (e.g. the Ray worker interrupted): never leave it
+                try:
+                    os.killpg(proc.pid, 9)
+                except OSError:
+                    pass
+                proc.wait()
     try:
         if out_path.is_file():
             res = json.loads(out_path.read_text())
@@ -209,6 +225,21 @@ def run_child(python, chip, root, spec, request_id, lock=None):
                 pass
 
 
+def probe_chip(python, chip, root):
+    """Trusted ~30 s check of a chip (TPU init, env reset, a small jit) after a candidate failed in a way a bad chip
+    could cause; raises GradingInfrastructureFailure if the chip itself is unhealthy."""
+    cmd = [str(python), '-m', 'tpu.science.craftax.child', '--probe']
+    try:
+        p = subprocess.run(cmd, env=chip_env(chip, root), cwd=str(S.STATE / 'run'), capture_output=True, text=True,
+                           timeout=600, start_new_session=True)
+        ok = p.returncode == 0 and 'PROBE_OK' in p.stdout
+    except subprocess.TimeoutExpired:
+        ok, p = False, None
+    if not ok:
+        raise GradingInfrastructureFailure(f'craftax chip {chip} failed its health probe after a candidate failure: '
+                                           f"{(p.stdout + p.stderr)[-600:] if p else 'timeout'}")
+
+
 def grade_craftax_admitted(spec, families=None, root=None):
     """spec: source, pool, seeds, request_id, admission_timeout_s, family_sha256, label."""
     wanted = spec.get('family_sha256')
@@ -228,6 +259,9 @@ def grade_craftax_admitted(spec, families=None, root=None):
         result = run_child(python, chip, root, child_spec, spec.get('request_id'), lock)
         if result.get('status') not in CANDIDATE_STATUSES:
             result = dict(result, status='child_died')
+        if result['status'] in ('runtime_error', 'child_died', 'resource_exceeded'):
+            # Could be the chip, not the program: a trusted probe on the same chip decides (raises if the chip is bad).
+            probe_chip(python, chip, root)
         # Shared result schema: 'msg' (transport disk-full rescue) and correctness (farm failure counters).
         result['msg'] = result.get('message') or ''
         result['correctness'] = 1.0 if result['status'] == 'ok' else 0.0

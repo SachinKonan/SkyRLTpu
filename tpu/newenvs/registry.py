@@ -126,9 +126,10 @@ PROBLEMS = {
         answer_cue=DEFAULT_ANSWER_CUE, code_char_cap=8500, budget_s=2700, grade_time_cap_s=5400,
         num_cpus_per_task=1,
         # 20 steps: RL training 0->10, then frozen generation 10->20 (user; handoff at step 10 like the abl chain).
-        # TTD_GRADE_WAIT_TIMEOUT: a grade's child deadline is ~4.3k s plus admission; the discover default (8000 s)
-        # would zero queued grades, so wait up to 4 h.
-        env={"GROUPS_PER_BATCH": "8", "NUM_EPOCHS": "20", "TTD_EVAL_BACKEND": "farm", "TTD_GRADE_WAIT_TIMEOUT": "14400",
+        # TTD_GRADE_WAIT_TIMEOUT 172800 (the JS value): grading is the bottleneck and queues run hours deep; a wait
+        # timeout would score queued grades 0 and corrupt the advantage (JS b2, 12-16).
+        env={"GROUPS_PER_BATCH": "8", "NUM_EPOCHS": "20", "TTD_EVAL_BACKEND": "farm", "TTD_GRADE_WAIT_TIMEOUT": "172800",
+             "TTD_SAFE_GRADE_MAX_WORKERS": "256",       # a whole 8x32 step in flight at once (grades are 12-70 min)
              "SKYRL_GRADER_HASH_FILES": ",".join(SLIM_GRADER_FILES)},
         inkling_extra_rule=(
             "Answer length: your final program must be at most 8,500 characters (about 210 lines, roughly 3,400 "

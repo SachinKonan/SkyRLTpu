@@ -92,9 +92,11 @@ def result_row(result, block, cache_key, hit=False):
 
 
 def cache_key(code, replica=None):
+    """Per run (SKYRL_RUN_ID): runs on different grading tokens never collide on one request id (e.g. the seed
+    program graded by every run at startup)."""
     from tpu.science.grading_transport import stable_request_id
     return stable_request_id(FAMILY, CONTRACT, S.family_sha256(), S.POOL, ','.join(map(str, S.SEEDS)),
-                             hashlib.sha256(code.encode()).hexdigest(), replica or '')
+                             hashlib.sha256(code.encode()).hexdigest(), replica or os.environ.get('SKYRL_RUN_ID', ''))
 
 
 def grade_farm(code, request_id, label=''):

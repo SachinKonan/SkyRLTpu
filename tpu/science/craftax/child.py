@@ -8,8 +8,23 @@ import sys
 import time
 
 
+def probe():
+    """Trusted chip health check: TPU init, the Craftax env, a small jitted matmul."""
+    import jax
+    import jax.numpy as jnp
+    from . import harness
+    jax.devices()
+    harness.preflight()
+    x = jnp.ones((256, 256))
+    assert float(jax.jit(lambda a: (a @ a).sum())(x)) == 256.0 ** 3
+    print('PROBE_OK', flush=True)
+
+
 def main(argv=None):
-    spec_path, out_path = (argv or sys.argv[1:])[:2]
+    argv = argv or sys.argv[1:]
+    if argv and argv[0] == '--probe':
+        return probe()
+    spec_path, out_path = argv[:2]
     try:  # die with the grading Ray worker (Linux)
         import ctypes, signal
         ctypes.CDLL('libc.so.6').prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
