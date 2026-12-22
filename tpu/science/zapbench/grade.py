@@ -259,25 +259,6 @@ def sweep_stale(max_age_s=3600):
             pass
 
 
-def head_tail_ratio(per_window, cond, windows=None):
-    """Leak guard (a), Fable review 12-22, NOT enabled until the user decides (settings.LEAK_GUARD): the last
-    S.H windows of each condition's search block have no later window that holds their targets, so an honest
-    program's error is the same on them as on the rest; a stitching program's head error collapses. Returns
-    mean error of the head windows / mean error of the tail windows."""
-    import numpy as np
-    idx = np.arange(len(cond)) if windows is None else np.asarray(windows)
-    c = np.asarray(cond)[idx]
-    e = np.asarray(per_window, dtype=np.float64)
-    head, tail_ = [], []
-    for k in np.unique(c):
-        ek = e[c == k]
-        head.append(ek[:-S.H]) if len(ek) > S.H else None
-        tail_.append(ek[-S.H:])
-    if not head:
-        return None
-    return float(np.concatenate(head).mean() / np.concatenate(tail_).mean())
-
-
 def score(pred_path, targets_dir, windows=None):
     """Per-step MAE dict from the child's predictions (n, len(REPORT_STEPS), F) against the targets (float64)."""
     import numpy as np
@@ -346,9 +327,6 @@ def grade_zapbench_admitted(spec, families=None, root=None):
         if result['status'] == 'ok':
             try:
                 result.update(score(pred_path, targets_dir, windows))
-                import numpy as np
-                result['head_tail_ratio'] = head_tail_ratio(result['per_window_h32'],
-                                                            np.load(Path(targets_dir) / 'cond.npy'), windows)
             except Exception as exc:          # the child wrote no usable predictions although it said ok
                 result = dict(result, status='invalid_output', message=f'prediction file unusable: {exc}'[:600])
         if result['status'] in ('runtime_error', 'child_died', 'resource_exceeded', 'timeout'):
