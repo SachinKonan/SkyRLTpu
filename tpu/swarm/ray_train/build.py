@@ -119,7 +119,7 @@ def build(profile, output, *, _executor_only=False, direct=False):
                 # baseline). Its own subpackage, so grader_sha256 and the other families' hashes do not move.
                 for path in janestreet_files(repo, "zapbench"):
                     bundle.add(path, arcname=str(path.relative_to(repo)), recursive=False)
-                for name in ("baseline.json",):
+                for name in ("baseline.json", "prompt.md"):
                     bundle.add(repo / "tpu/science/zapbench" / name, arcname=f"tpu/science/zapbench/{name}", recursive=False)
         if config.placement_ranks:
             # Bootstrap/configuration must know chip resources before the
