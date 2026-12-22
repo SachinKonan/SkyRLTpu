@@ -223,4 +223,4 @@ def test_static_contract_blocks_review_gadgets():
 def test_craftax_farm_cannot_share_host():
     from tpu.swarm.ray_train import config as C
     src = (ROOT / 'tpu/swarm/ray_train/config.py').read_text()
-    assert "craftax grading cannot share a host" in src
+    assert "craftax and janestreet grading cannot share a host" in src
