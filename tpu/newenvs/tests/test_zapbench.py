@@ -43,6 +43,23 @@ def test_static_contract_accepts_seed_and_rejects_escapes():
     assert '12,000' in static_check('x' * 12_001)[1]
 
 
+def test_static_contract_no_false_positives():
+    """Fable sweep 12-22: legitimate code the first contract rejected."""
+    from tpu.science.zapbench.contract import static_check
+    ok = ['from numpy.lib.stride_tricks import sliding_window_view', 'import numpy.lib.stride_tricks as st',
+          'from flax.training import train_state', 'os = (1, 2)\nsys = 3',
+          'import collections\nT = collections.namedtuple("T", "a b")\nX = T(1, 2)._replace(a=3)._asdict()',
+          'def g():\n    """see __call__"""\n    return 1', 'if __name__ == "__main__":\n    pass',
+          'import numpy as np\nX = np.ones(3).dump']
+    tail = '\ndef forecast(*a, **k):\n    return None\n'
+    for src in ok:
+        assert static_check(src + tail)[1] is None, (src, static_check(src + tail))
+    for src in ['import numpy as np\nX = np.lib.format', 'import jax\nX = jax.config', 'import time\nX = time.sleep',
+                'import jax\nX = jax.experimental', 'import numpy as np\nX = np.lib.format.open_memmap',
+                'X = [__import__][0]', 'S = "__class__"']:
+        assert static_check(src + tail)[1] is not None, src
+
+
 def test_contract_and_settings_have_no_heavy_imports():
     for name in ('contract.py', 'settings.py'):
         src = (ZB / name).read_text()
@@ -168,6 +185,9 @@ def test_harness_failure_classes(tmp_path):
     loud = ('import numpy as np\ndef forecast(X, P, *a, **k):\n    for i in range(100000):\n        print("x" * 100)\n'
             '    return np.repeat(P[:, -1:], 32, axis=1)\n')
     assert run(loud)['status'] == 'ok'                  # print is bounded, not fatal
+    info = ('import numpy as np\nLAST_INFO = {}\ndef forecast(X, P, *a, **k):\n'
+            '    LAST_INFO.update(v=np.float32(0.5), n=np.int64(3), s="x")\n    return np.repeat(P[:, -1:], 32, axis=1)\n')
+    assert run(info)['program_info'] == {'v': 0.5, 'n': 3.0, 's': 'x'}     # numpy scalars coerced, not dropped
     slow_import = ('import time\nt = time.time()\nwhile time.time() - t < 2:\n    pass\n'
                    'import numpy as np\ndef forecast(X, P, *a, **k):\n    return np.repeat(P[:, -1:], 32, axis=1)\n')
     assert run(slow_import)['forecast_s'] >= 2.0         # module-load time counts against the budget
