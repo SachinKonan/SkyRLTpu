@@ -28,8 +28,9 @@ BANNED_ATTRS = {'pure_callback', 'io_callback', 'callback', 'host_callback', 'in
                 'tb_frame', 'gi_frame', 'cr_frame', 'f_code', 'co_code'}
 # Attributes banned only when the chain starts at an imported module (np.lib.format, jax.experimental, time.sleep,
 # jax.config); legitimate uses hang off other objects or deeper paths (np.lib.stride_tricks is reached through a
-# from-import, flax.training.train_state likewise). Every file path below them is in BANNED_ATTRS.
-MODULE_ROOTED_ATTRS = {'experimental', 'lib', 'io', 'training', 'sleep', 'config', 'tracing',
+# from-import). 'training' is NOT here (flax.training.train_state on any root; flax.training.checkpoints is banned via
+# 'checkpoints'). Every file path below them is in BANNED_ATTRS.
+MODULE_ROOTED_ATTRS = {'experimental', 'lib', 'io', 'sleep', 'config', 'tracing',
                        'set_printoptions', 'seterr', 'core', 'testing'}
 PRIVATE_OK = {'_replace', '_asdict', '_fields', '_make'}      # namedtuple API
 # Never from-imported under these names (`from x import os`); as plain variable names they are fine.
@@ -98,7 +99,7 @@ def static_check(src: str):
                 if parts[0] not in ALLOWED_IMPORTS:
                     return None, f"line {ln}: import of '{n}' is not allowed (allowed: {sorted(ALLOWED_IMPORTS)})"
                 if any(p in BANNED_ATTRS or p.startswith('_') for p in parts) or (
-                        len(parts) > 1 and parts[1] in MODULE_ROOTED_ATTRS and parts[1] not in ('lib', 'training')):
+                        len(parts) > 1 and parts[1] in MODULE_ROOTED_ATTRS and parts[1] != 'lib'):
                     return None, f"line {ln}: '{n}' is not allowed"
             if isinstance(node, ast.ImportFrom):
                 for a in node.names:

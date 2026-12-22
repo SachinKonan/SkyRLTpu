@@ -47,7 +47,8 @@ def test_static_contract_no_false_positives():
     """Fable sweep 12-22: legitimate code the first contract rejected."""
     from tpu.science.zapbench.contract import static_check
     ok = ['from numpy.lib.stride_tricks import sliding_window_view', 'import numpy.lib.stride_tricks as st',
-          'from flax.training import train_state', 'os = (1, 2)\nsys = 3',
+          'from flax.training import train_state', 'import flax\nX = flax.training.train_state.TrainState',
+          'import flax.training.train_state as ts', 'os = (1, 2)\nsys = 3',
           'import collections\nT = collections.namedtuple("T", "a b")\nX = T(1, 2)._replace(a=3)._asdict()',
           'def g():\n    """see __call__"""\n    return 1', 'if __name__ == "__main__":\n    pass']
     tail = '\ndef forecast(*a, **k):\n    return None\n'
@@ -144,7 +145,8 @@ READ_TARGETS = [
     'X = np.DataSource().open("../targets/cond.npy")', 'X = np.fromregex("../targets/cond.npy", "x", float)',
     'X = __import__("os")', 'X = getattr(np, "lo" + "ad")', 'X = vars(np)["load"]', 'X = np.ma.load',
     'import functools\nX = functools.partial(np.load)', 'import dataclasses\nX = dataclasses.sys',
-    'import flax\nX = flax.serialization', 'import flax\nX = flax.training.checkpoints', 'X = jnp.save',
+    'import flax\nX = flax.serialization', 'import flax\nX = flax.training.checkpoints',
+    'from flax.training import checkpoints', 'import flax.training.checkpoints', 'X = jnp.save',
     'X = np.ctypeslib', 'X = np.testing', 'np.ones(3).dump("x")', 'np.ones(3).dump("../targets/search_tgt.npy")',
     'X = np.ones(3).dumps()', 'np.ones(3).tofile("../targets/cond.npy")', 'a = np.ones(3)\nf = a.dump', 'X = type(np).__getattribute__', 'X = np.core.multiarray',
     'import io\nX = io.open', 'X = eval("np.load")', 'X = compile("1", "f", "eval")', 'X = globals()',
