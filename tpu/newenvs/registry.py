@@ -125,7 +125,8 @@ PROBLEMS = {
         extraction="ttt_discover answer_only_code (last ```python block after the family's answer boundary)",
         answer_cue=DEFAULT_ANSWER_CUE, code_char_cap=48000, budget_s=2700, grade_time_cap_s=5400,
         num_cpus_per_task=1,
-        env={"GROUPS_PER_BATCH": "8", "TTD_EVAL_BACKEND": "farm",
+        # 20 steps: RL training 0->10, then frozen generation 10->20 (user; handoff at step 10 like the abl chain).
+        env={"GROUPS_PER_BATCH": "8", "NUM_EPOCHS": "20", "TTD_EVAL_BACKEND": "farm",
              "SKYRL_GRADER_HASH_FILES": ",".join(SLIM_GRADER_FILES)},
         inkling_extra_rule=(
             "Answer length: your final program must be at most 48,000 characters; keep it compact and do not let it grow "

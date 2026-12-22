@@ -58,7 +58,8 @@ def test_campaign_shape(problem):
     for model in ALL_MODELS:
         env = R.client_env(problem, model)
         groups = "8" if problem in ("janestreet", "craftax") else "16"     # Jane Street, Craftax: 8 x 32 per step (user)
-        assert (env["GROUPS_PER_BATCH"], env["GROUP_SIZE"], env["NUM_EPOCHS"]) == (groups, "32", "25")
+        epochs = "20" if problem == "craftax" else "25"     # Craftax: 20 steps (train 0->10, frozen 10->20)
+        assert (env["GROUPS_PER_BATCH"], env["GROUP_SIZE"], env["NUM_EPOCHS"]) == (groups, "32", epochs)
         assert env["TTD_LOSS_FN"] == "importance_sampling" and env["TTD_ANSWER_ONLY_CODE"] == "1"
         assert env["TTD_ANSWER_MODEL_FAMILY"] == R.MODELS[model].answer_family
 
