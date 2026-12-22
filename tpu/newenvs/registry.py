@@ -146,7 +146,7 @@ PROBLEMS = {
         ttd_env="zapbench_forecast", ttd_problem_type="", grader_family="zapbench", language="python",
         prompt_source="tpu/science/zapbench/prompt.md + env.render_prompt parent history/feedback",
         extraction="ttt_discover answer_only_code (last ```python block after the family's answer boundary)",
-        answer_cue=DEFAULT_ANSWER_CUE, code_char_cap=16000, budget_s=1200, grade_time_cap_s=2700,
+        answer_cue=DEFAULT_ANSWER_CUE, code_char_cap=12000, budget_s=1200, grade_time_cap_s=2700,
         num_cpus_per_task=1,
         # TTD_GRADE_WAIT_TIMEOUT 172800 (the JS/Craftax value): grading is the bottleneck; a wait timeout would score
         # queued grades 0 and corrupt the advantage (JS b2, 12-16).
@@ -154,8 +154,8 @@ PROBLEMS = {
              "TTD_SAFE_GRADE_MAX_WORKERS": "256",       # a whole 8x32 step in flight at once (grades ~5-22 min)
              "SKYRL_GRADER_HASH_FILES": ",".join(SLIM_GRADER_FILES)},
         inkling_extra_rule=(
-            "Answer length: your final Python program must be at most 16,000 characters (about 400 lines, roughly "
-            "6,000 tokens); a longer program is rejected and scores nothing, so keep it compact and do not let it "
+            "Answer length: your final Python program must be at most 12,000 characters (about 300 lines, roughly "
+            "4,500 tokens); a longer program is rejected and scores nothing, so keep it compact and do not let it "
             "grow from one version to the next."),
         # The step-0 prompt embeds the farm-graded seed feedback: no offline sha.
         prompt_sha256="",
