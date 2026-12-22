@@ -232,6 +232,8 @@ class GradingService:
             if lanes:
                 families[name]['lanes'] = lanes
         extra = dict(janestreet_sha256=self.janestreet_sha256()) if 'janestreet' in self.families else {}
+        if 'craftax' in self.families:
+            extra['craftax_sha256'] = self.craftax_sha256()
         return dict(ready=self.ready and not self.draining, draining=self.draining, hosts=len(self.ips), families=families,
                     lease_id=lease['lease_id'] if lease else None, readiness=self.readiness,
                     open=True, grader_sha256=self.grader_sha256, **extra, **self.metadata)
@@ -276,6 +278,8 @@ class GradingService:
             return self.validate_kakeya(spec, limit)
         if task == 'janestreet':
             return self.validate_janestreet(spec)
+        if task == 'craftax':
+            return self.validate_craftax(spec)
         source = spec.get('source')
         if not isinstance(source, str) or not source or len(source.encode()) > MAX_PROGRAM_BYTES:
             raise ValueError('source must be a nonempty string of at most 1 MiB')
@@ -374,6 +378,27 @@ class GradingService:
         return dict(source=source, window=window, admission_timeout_s=admission, label=label,
                     family_sha256=spec.get('family_sha256'), diagnostics=diagnostics)
 
+    def validate_craftax(self, spec):
+        from tpu.science.craftax import settings as cx
+        source = spec.get('source')
+        if not isinstance(source, str) or not source or len(source.encode()) > MAX_PROGRAM_BYTES:
+            raise ValueError('source must be a nonempty string of at most 1 MiB')
+        pool = spec.get('pool', cx.POOL)
+        if pool not in ('search', 'val', 'test'):
+            raise ValueError("pool must be 'search', 'val' or 'test'")
+        seeds = spec.get('seeds', list(cx.SEEDS))
+        if (not isinstance(seeds, list) or not seeds or len(seeds) > cx.MAX_SEEDS or len(set(seeds)) != len(seeds)
+                or any(type(s) is not int or s < 0 or s >= 100_000 for s in seeds)):
+            raise ValueError(f'seeds must be 1..{cx.MAX_SEEDS} unique integers in [0, 100000)')
+        admission = spec.get('admission_timeout_s', 3600)
+        if type(admission) is not int or admission < 1:
+            raise ValueError('admission_timeout_s must be a positive integer')
+        label = spec.get('label', '')
+        if not isinstance(label, str) or len(label) > 200:
+            raise ValueError('label must be a short string')
+        return dict(source=source, pool=pool, seeds=seeds, admission_timeout_s=admission, label=label,
+                    family_sha256=spec.get('family_sha256'))
+
     # -- dispatch (monkeypatchable seam) ---------------------------------
     def dispatch(self, task, spec):
         """Return a Ray ObjectRef (or any awaitable) for one candidate."""
@@ -403,6 +428,12 @@ class GradingService:
             from tpu.science.janestreet.grade import grade_janestreet
             return grade_janestreet.options(resources={janestreet_token(spec['window']): 1},
                                             scheduling_strategy='SPREAD').remote(spec, self.families, root)
+        if task == 'craftax':
+            # One token per TPU chip (grading_craftax): the task picks a free chip by flock and runs one child process
+            # there in the family's pinned venv.
+            from tpu.science.craftax.grade import grade_craftax
+            return grade_craftax.options(resources={'grading_craftax': 1}, scheduling_strategy='SPREAD'
+                                         ).remote(dict(spec, request_id=spec.get('request_id', '')), self.families, root)
         if task == 'routing':
             from tpu.science.ray_cpu import grade
             family = self.families['routing']
@@ -466,6 +497,12 @@ class GradingService:
                 return 409, dict(detail=f"grader version mismatch (janestreet family): request "
                                         f"{str(spec.get('family_sha256'))[:16]}, farm {own[:16]}",
                                  grader_sha256=self.grader_sha256, family_sha256=own)
+        if task == 'craftax':
+            own = self.craftax_sha256()
+            if spec.get('family_sha256') != own:
+                return 409, dict(detail=f"grader version mismatch (craftax family): request "
+                                        f"{str(spec.get('family_sha256'))[:16]}, farm {own[:16]}",
+                                 grader_sha256=self.grader_sha256, family_sha256=own)
         existing = self.entries.get(request_id)
         if existing is not None:
             if not self.owns(existing, lease):
@@ -500,6 +537,12 @@ class GradingService:
                     open=entry.lease_id is None)
         self._pump(task)
         return 202, entry.view()
+
+    def craftax_sha256(self):
+        if getattr(self, '_craftax_sha256', None) is None:
+            from tpu.science.craftax.settings import family_sha256
+            self._craftax_sha256 = family_sha256()
+        return self._craftax_sha256
 
     def janestreet_sha256(self):
         if getattr(self, '_janestreet_sha256', None) is None:
@@ -820,6 +863,22 @@ class GradingService:
                             if problem:
                                 problems.append(f'grade {i}: {problem}')
                         self.readiness[f'{name}@{ip}'] = 'ok' if not problems else '; '.join(problems)[:600]
+                    elif name == 'craftax':
+                        # The seed program on one chip of each host (8 seeds, ~15 min): venv, TPU, harness and speed
+                        # patches must reproduce the stored baseline (exactly on v6e; within 4 points elsewhere).
+                        from tpu.science.craftax import settings as cx
+                        from tpu.science.craftax.grade import grade_craftax, reference_program, check_reference
+                        ref = grade_craftax.options(resources={'grading_craftax': 1}, scheduling_strategy=strategy
+                                                    ).remote(dict(source=reference_program(), pool=cx.POOL,
+                                                                  seeds=list(cx.SEEDS), admission_timeout_s=5400,
+                                                                  label='readiness', request_id=f'readiness-{ip}',
+                                                                  family_sha256=self.craftax_sha256()),
+                                                             self.families, self.worker_root)
+                        try:
+                            problem = check_reference(await self.awaitable(ref))
+                        except Exception as exc:
+                            problem = f'{type(exc).__name__}: {str(exc)[:200]}'
+                        self.readiness[f'{name}@{ip}'] = 'ok' if problem is None else problem[:600]
                     elif name == 'placement':
                         from tpu.science.placement_runtime import validate_runtime, REFERENCE_SOURCE, check_reference
                         from tpu.science.placement_resources import contract, ray_options

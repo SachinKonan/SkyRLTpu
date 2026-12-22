@@ -25,8 +25,8 @@ GRADING_BUNDLE_FILES = ("__init__.py", "math_grade.py", "math_runner.py", "farm_
                         "cpu_class.py")
 
 
-def janestreet_files(repo):
-    folder = Path(repo) / "tpu/science/janestreet"
+def janestreet_files(repo, package="janestreet"):
+    folder = Path(repo) / "tpu/science" / package
     return sorted(p for p in folder.rglob("*") if p.is_file() and "__pycache__" not in p.parts
                   and p.suffix in (".py", ".sh"))
 
@@ -107,6 +107,13 @@ def build(profile, output, *, _executor_only=False, direct=False):
                 # grader_sha256 (top-level tpu/science/*.py) and every other family's hash stay as they were.
                 for path in janestreet_files(repo):
                     bundle.add(path, arcname=str(path.relative_to(repo)), recursive=False)
+            if "craftax" in config.grading_families:
+                # The Craftax family package (harness, speed patches, child, Ray task, settings, seed program and
+                # its baseline). Its own subpackage, so grader_sha256 and the other families' hashes do not move.
+                for path in janestreet_files(repo, "craftax"):
+                    bundle.add(path, arcname=str(path.relative_to(repo)), recursive=False)
+                for name in ("baseline.json",):
+                    bundle.add(repo / "tpu/science/craftax" / name, arcname=f"tpu/science/craftax/{name}", recursive=False)
         if config.placement_ranks:
             # Bootstrap/configuration must know chip resources before the
             # placement payload prepares candidate and grader dependencies.

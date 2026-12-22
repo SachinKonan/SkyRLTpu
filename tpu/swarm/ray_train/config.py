@@ -74,7 +74,7 @@ class Cache:
     sync_seconds: int = 60
 
 
-GRADING_FAMILIES = ('math', 'routing', 'placement', 'ahc', 'kakeya', 'janestreet')
+GRADING_FAMILIES = ('math', 'routing', 'placement', 'ahc', 'kakeya', 'janestreet', 'craftax')
 # Older profiles and bundles call the math sandbox family 'ac2'.
 FAMILY_ALIASES = {'ac2': 'math'}
 # Default AHC box (tpu/science/ahc_resources.py): 64 one-core case slots plus a coordinator core.
@@ -86,7 +86,8 @@ AHC_BOX = dict(program_cpus=AHC_SLOTS + 1, program_memory_gib=AHC_SLOTS + 4)
 SANDBOX_ENVS = ('ac_inequalities', 'erdos_min_overlap')
 # Construction tasks with their own grading family (sandboxed runner, bounded JSON results): TTD_ENV -> family.
 # Kept apart from SANDBOX_ENVS so the math family and its grader stay exactly as live Erdős runs use them.
-CONSTRUCTION_ENVS = {'kakeya_thin_triangles': 'kakeya', 'janestreet_online_update': 'janestreet'}
+CONSTRUCTION_ENVS = {'kakeya_thin_triangles': 'kakeya', 'janestreet_online_update': 'janestreet',
+                     'craftax_learner': 'craftax'}
 # Math programs reserve 4 GiB in the core pool but are killed only above 8 GiB.
 # The legacy grader enforced no memory limit at all (its Ray 1 GiB was only
 # bookkeeping), so the headroom preserves that unbounded behaviour for the rare
@@ -102,6 +103,9 @@ PHYSICAL_CORE_FAMILIES = ('kakeya', 'ahc')
 # Jane Street grades on TPU chips, not host cores: one slot per chip (tpu.science.janestreet: a persistent worker per
 # chip, supervised by the farm bootstrap). The Ray task only relays the source to the chip's worker socket.
 JANESTREET_SLOTS, JANESTREET_CPUS, JANESTREET_GIB = 4, 1, 1
+# Craftax grades on TPU chips too: one slot per chip; each grade is one child process (tpu.science.craftax.grade) that
+# trains the candidate on 8 seeds on its chip. The Ray task holds one CPU; the child's compile uses host cores freely.
+CRAFTAX_SLOTS, CRAFTAX_CPUS, CRAFTAX_GIB = 4, 1, 1
 
 
 @dataclass(frozen=True)
@@ -666,6 +670,7 @@ class Config:
             'kakeya': dict(slots_per_host=16, cpus=KAKEYA_CPUS, memory_gib=KAKEYA_RESERVED_GIB,
                            memory_max_gib=KAKEYA_KILL_GIB),
             'janestreet': dict(slots_per_host=JANESTREET_SLOTS, cpus=JANESTREET_CPUS, memory_gib=JANESTREET_GIB),
+            'craftax': dict(slots_per_host=CRAFTAX_SLOTS, cpus=CRAFTAX_CPUS, memory_gib=CRAFTAX_GIB),
         }
         declared = self.grading.families or {}
         if not declared and self.default_sandbox_grading:
@@ -742,6 +747,11 @@ class Config:
             if self.inference_only and not (self.grading_only and spec['slots_per_host'] == JANESTREET_SLOTS):
                 # Every chip runs a grading worker (tpu.science.janestreet.settings.CHIP_WINDOWS): no engines.
                 raise ValueError(f'janestreet grading: a grading_only farm with one slot per chip ({JANESTREET_SLOTS})')
+        if 'craftax' in families:
+            spec = families['craftax']
+            if self.inference_only and not (self.grading_only and spec['slots_per_host'] in (4, 8)):
+                # Every chip of the host grades (one child process per chip): no engines on a Craftax farm.
+                raise ValueError('craftax grading: a grading_only farm with one slot per chip (4 or 8)')
         if 'kakeya' in families and not (families['kakeya']['slots_per_host'] <= 256 and families['kakeya']['cpus'] <= 4
                                          and families['kakeya']['memory_max_gib'] <= 16):
             raise ValueError('kakeya grading: at most 256 slots, 4 CPUs and 16 GiB per host')

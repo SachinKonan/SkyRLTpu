@@ -1,0 +1,208 @@
+"""Craftax candidate grading as a Ray task (grading family ``craftax``): one grade = one child process on one chip.
+
+The task takes the host's ``grading_craftax`` Ray token (one per chip), an exclusive flock on a free chip, makes sure
+the pinned jax venv exists (built once per host, under a lock), and runs ``python -m tpu.science.craftax.child`` in
+that venv with the single-chip TPU environment and a hard deadline. The child (harness.run) checks, trains and
+scores the candidate and writes its verdict as JSON.
+
+Candidate failures (invalid, compile_error, runtime_error, invalid_output, nan, timeout, resource_exceeded,
+child_died) come back as results; the client scores them 0. Infrastructure failures (no free chip before the
+admission deadline, venv build failure, the harness's own exceptions) raise GradingInfrastructureFailure so the
+transport regrades elsewhere.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import socket
+import subprocess
+import time
+import uuid
+
+from . import settings as S
+
+try:
+    from tpu.science.math_grade import GradingInfrastructureFailure
+except Exception:                                  # tests without the grading package
+    class GradingInfrastructureFailure(RuntimeError):
+        pass
+
+CANDIDATE_STATUSES = ('ok', 'invalid', 'compile_error', 'runtime_error', 'invalid_output', 'nan', 'timeout',
+                      'resource_exceeded', 'child_died')
+SINGLE_CHIP_UNSET = ('CLOUD_TPU_TASK_ID', 'TPU_PROCESS_ADDRESSES', 'JAX_COORDINATOR_ADDRESS', 'TPU_PROCESS_PORT',
+                     'TPU_WORKER_ID', 'TPU_WORKER_HOSTNAMES', 'TPU_ACCELERATOR_TYPE', 'TPU_TOPOLOGY',
+                     'TPU_TOPOLOGY_WRAP', 'TPU_TOPOLOGY_ALT', 'MEGASCALE_COORDINATOR_ADDRESS',
+                     'JAX_COMPILATION_CACHE_DIR', 'JAX_PLATFORMS')
+OOM_MARKERS = ('RESOURCE_EXHAUSTED', 'Out of memory', 'out of memory', 'MemoryError')
+
+
+def ensure_venv():
+    """Python of the pinned craftax venv, building it once per host (flock; ~5 min with uv)."""
+    path = S.venv_dir()
+    python = path / 'bin' / 'python'
+    ok = path / '.complete'
+    if ok.is_file():
+        return python
+    S.STATE.mkdir(parents=True, exist_ok=True)
+    with open(S.STATE / 'venv.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if ok.is_file():
+            return python
+        env = dict(os.environ, UV_CACHE_DIR=str(S.STATE / 'uv-cache'))
+        uv = 'uv'
+        for cand in (os.path.expanduser('~/.local/bin/uv'), '/usr/local/bin/uv'):
+            if os.path.exists(cand):
+                uv = cand
+        try:
+            subprocess.run([uv, 'venv', '--allow-existing', '--python', S.VENV_PYTHON, str(path)], check=True, env=env,
+                           capture_output=True, timeout=900)
+            subprocess.run([uv, 'pip', 'install', '--python', str(python), *S.VENV_PACKAGES, '-f', S.LIBTPU_INDEX],
+                           check=True, env=env, capture_output=True, timeout=1800)
+            subprocess.run([str(python), '-c', 'import jax, craftax, flax, optax'], check=True, env=env,
+                           capture_output=True, timeout=300)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+            err = getattr(exc, 'stderr', b'') or b''
+            raise GradingInfrastructureFailure(f'craftax venv build failed: {exc}: {err[-800:]!r}') from exc
+        finally:
+            subprocess.run(['rm', '-rf', str(S.STATE / 'uv-cache')], check=False)
+        ok.write_text(json.dumps(dict(packages=S.VENV_PACKAGES, built=time.time())))
+        return python
+
+
+def acquire(chips, deadline):
+    """(chip, open lock file) of a free chip; waits until ``deadline`` (monotonic)."""
+    (S.STATE / 'run').mkdir(parents=True, exist_ok=True)
+    while True:
+        for chip in range(chips):
+            lock = open(S.lock_path(chip), 'a')
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return chip, lock
+            except BlockingIOError:
+                lock.close()
+        if time.monotonic() >= deadline:
+            raise GradingInfrastructureFailure(f'admission timed out: no free craftax chip on {socket.gethostname()}')
+        time.sleep(0.5)
+
+
+def chip_env(chip, root):
+    env = {k: v for k, v in os.environ.items() if k not in SINGLE_CHIP_UNSET}
+    env.update(TPU_VISIBLE_CHIPS=str(chip), TPU_PROCESS_BOUNDS='1,1,1', TPU_CHIPS_PER_PROCESS_BOUNDS='1,1,1',
+               ALLOW_MULTIPLE_LIBTPU_LOAD='true', PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE='1')
+    return env
+
+
+def run_child(python, chip, root, spec, request_id):
+    """The child's result dict (candidate verdict), or raise GradingInfrastructureFailure."""
+    run = S.STATE / 'run'
+    logs = S.STATE / 'logs'
+    logs.mkdir(parents=True, exist_ok=True)
+    tag = f"{time.strftime('%Y%m%dT%H%M%S')}-{(request_id or uuid.uuid4().hex)[:16]}-c{chip}"
+    spec_path, out_path, log_path = run / f'{tag}.spec.json', run / f'{tag}.out.json', logs / f'{tag}.log'
+    spec_path.write_text(json.dumps(spec))
+    cmd = [str(python), '-m', 'tpu.science.craftax.child', str(spec_path), str(out_path)]
+    if S.CHIP_CPUS > 0:
+        cpus = os.sched_getaffinity(0) if hasattr(os, 'sched_getaffinity') else set()
+        ordered = sorted(cpus)
+        mine = ordered[chip * S.CHIP_CPUS:(chip + 1) * S.CHIP_CPUS]
+        if mine:
+            cmd = ['taskset', '-c', ','.join(map(str, mine))] + cmd
+    deadline = S.deadline_s(len(spec['seeds']))
+    killed = False
+    with open(log_path, 'w') as logf:
+        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=chip_env(chip, root), cwd=str(run),
+                                start_new_session=True)
+        try:
+            rc = proc.wait(timeout=deadline)
+        except subprocess.TimeoutExpired:
+            killed = True
+            os.killpg(proc.pid, 9)
+            rc = proc.wait()
+    try:
+        if out_path.is_file():
+            res = json.loads(out_path.read_text())
+            if res.get('status') == 'evaluator_error':
+                raise GradingInfrastructureFailure(f"craftax harness failed on chip {chip}: {res.get('message')} "
+                                                   f"{res.get('traceback', '')[-600:]}")
+            return res
+        tail = log_path.read_text(errors='replace')[-1500:] if log_path.is_file() else ''
+        if killed:
+            return dict(status='timeout', phase='watchdog', message=f'killed after {deadline:.0f}s (hard limit)')
+        if any(m in tail for m in OOM_MARKERS) or rc in (-9, 137):
+            return dict(status='resource_exceeded', phase='unknown',
+                        message=f'grader child exited with code {rc} (memory): {tail[-400:]}')
+        return dict(status='child_died', phase='unknown', message=f'grader child exited with code {rc}: {tail[-400:]}')
+    finally:
+        for p in (spec_path, out_path):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def grade_craftax_admitted(spec, families=None, root=None):
+    """spec: source, pool, seeds, request_id, admission_timeout_s, family_sha256, label."""
+    wanted = spec.get('family_sha256')
+    own = S.family_sha256()
+    if wanted and wanted != own:
+        raise GradingInfrastructureFailure(f'craftax family hash mismatch: request {wanted[:16]}, host {own[:16]}')
+    chips = int(((families or {}).get('craftax') or {}).get('slots_per_host') or 4)
+    root = root or os.environ.get('SCIENCE_WORKER_ROOT') or str(S.HERE.parents[2])
+    queued = time.monotonic()
+    python = ensure_venv()
+    chip, lock = acquire(chips, queued + int(spec.get('admission_timeout_s') or 3600))
+    waited = time.monotonic() - queued
+    try:
+        started = time.monotonic()
+        child_spec = dict(source=spec['source'], pool=spec.get('pool') or S.POOL,
+                          seeds=list(spec.get('seeds') or S.SEEDS), permute=S.PERMUTE)
+        result = run_child(python, chip, root, child_spec, spec.get('request_id'))
+        if result.get('status') not in CANDIDATE_STATUSES:
+            result = dict(result, status='child_died')
+        result['metrics'] = dict(host=socket.gethostname(), chip=chip, contract=S.CONTRACT,
+                                 admission_wait_seconds=round(waited, 3),
+                                 grade_seconds=round(time.monotonic() - started, 3),
+                                 family_sha256=own, ray_executor=True)
+        try:
+            import ray
+            if ray.is_initialized():
+                result['metrics']['ray_node_id'] = ray.get_runtime_context().get_node_id()
+        except Exception:
+            pass
+        return result
+    finally:
+        lock.close()
+
+
+def reference_program():
+    """The seed program: the gen-0 parent and the readiness reference."""
+    return S.SEED_PROGRAM.read_text()
+
+
+def check_reference(result):
+    """None if the seed program graded ok and reproduces the stored baseline, else the problem."""
+    if not isinstance(result, dict) or result.get('status') != 'ok':
+        return f'seed program did not grade ok: {str(result)[:300]}'
+    base = json.loads(S.BASELINE.read_text())
+    scores = base.get('scores', {})
+    pairs = [(r, scores.get(f"{result['pool']}:{s}")) for r, s in zip(result['return_pct_per_seed'], result['seeds'])]
+    pairs = [(r, b) for r, b in pairs if b is not None]
+    if not pairs:
+        return 'no stored baseline for these seeds'
+    if result.get('device_kind') == base.get('device_kind', 'TPU v6 lite'):
+        worst = max(abs(r - b) for r, b in pairs)
+        if worst > 1e-3:
+            return f'seed program differs from the stored baseline by up to {worst:.4f} points on {result.get("device_kind")}'
+    else:
+        mean = sum(r - b for r, b in pairs) / len(pairs)
+        if abs(mean) > 4.0:
+            return f'seed program is {mean:+.2f} points from the stored baseline on {result.get("device_kind")}'
+    return None
+
+
+try:
+    import ray
+    grade_craftax = ray.remote(num_cpus=1, memory=1024 ** 3, max_retries=0)(grade_craftax_admitted)
+except ImportError:                                # client-only installs
+    grade_craftax = None

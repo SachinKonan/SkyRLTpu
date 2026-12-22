@@ -1,0 +1,152 @@
+"""The craftax grading family: static contract, family hash scope, the Ray task's child handling (fake venv python),
+readiness check, farm validation, client feedback/reward and env plumbing, and the registry/config wiring."""
+import json
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+CX = ROOT / 'tpu/science/craftax'
+
+RESULT = dict(
+    status='ok', harness='craftax-harness-v2', pool='search', seeds=list(range(8)), num_seeds=8,
+    return_pct_per_seed=[55.2, 54.7, 55.1, 54.6, 55.9, 54.8, 50.5, 53.8], return_pct=54.3, return_pct_se=0.6,
+    success_pct_per_seed=[59.0, 58.6, 59.2, 58.8, 60.1, 58.7, 55.0, 58.3], success_pct=58.5,
+    achievements={'collect_wood': 99.0, 'collect_coal': 47.0, 'collect_iron': 7.0, 'collect_diamond': 0.0},
+    curve_return_pct=[18.6, 33.3, 44.3, 52.0], mean_episode_length=232.0,
+    candidate_metrics_last10pct={'ent': 1.07, 'approx_kl': 0.019}, compile_s=95.0, run_s=650.0, s_per_seed=81.2,
+    peak_hbm_gib=10.0, device_kind='TPU v6 lite')
+
+
+def test_static_contract_accepts_seed_and_rejects_escapes():
+    from tpu.science.craftax.contract import static_check
+    cfg, err = static_check((CX / 'seed_program.py').read_text())
+    assert err is None and cfg == dict(num_envs=48, rollout_len=96)
+    seed = (CX / 'seed_program.py').read_text()
+    for bad, needle in [('import os\n', "'os'"), ('X = getattr(jnp, "ones")\n', 'getattr'),
+                        ('X = jnp.__dict__\n', '__dict__'), ('X = jax._src\n', 'private'),
+                        ('from jax.custom_batching import custom_vmap\n', 'custom_batching'),
+                        ('X = jax.debug\n', 'debug'), ('import numpy as np\nX = np.load\n', 'load')]:
+        cfg, err = static_check(seed + '\n' + bad)
+        assert cfg is None and needle in err, (bad, err)
+    cfg, err = static_check(seed.replace('CONFIG = dict(num_envs=48, rollout_len=96)',
+                                         'CONFIG = dict(num_envs=50, rollout_len=96)'))
+    assert cfg is None and 'num_envs' in err
+
+
+def test_contract_has_no_jax_import():
+    src = (CX / 'contract.py').read_text()
+    assert 'import jax' not in src and 'import numpy' not in src
+
+
+def test_family_hash_excludes_client_files(tmp_path):
+    import shutil
+    from tpu.science.craftax import settings as S
+    copy = tmp_path / 'craftax'
+    shutil.copytree(CX, copy, ignore=shutil.ignore_patterns('__pycache__'))
+    before = S.family_sha256(copy)
+    (copy / 'env.py').write_text((copy / 'env.py').read_text() + '\n# client only\n')
+    (copy / 'feedback.py').write_text((copy / 'feedback.py').read_text() + '\n# client only\n')
+    (copy / 'prompt.md').write_text('changed')
+    assert S.family_sha256(copy) == before
+    (copy / 'harness.py').write_text((copy / 'harness.py').read_text() + '\n# farm\n')
+    assert S.family_sha256(copy) != before
+
+
+def _fake_python(tmp_path, body):
+    """A stand-in for the venv python: runs `-m tpu.science.craftax.child SPEC OUT` by executing ``body``."""
+    script = tmp_path / 'fakepy'
+    script.write_text('#!' + sys.executable + '\nimport json, sys\nspec, out = sys.argv[3], sys.argv[4]\n'
+                      + textwrap.dedent(body))
+    script.chmod(0o755)
+    return script
+
+
+def test_run_child_ok_timeout_and_infra(tmp_path, monkeypatch):
+    from tpu.science.craftax import grade, settings as S
+    monkeypatch.setattr(S, 'STATE', tmp_path)
+    (tmp_path / 'run').mkdir()
+    ok = _fake_python(tmp_path, f"json.dump({json.dumps(RESULT)!r} and json.loads({json.dumps(json.dumps(RESULT))}), open(out, 'w'))\n")
+    res = grade.run_child(ok, 0, ROOT, dict(source='x', pool='search', seeds=[0, 1], permute=True), 'r1')
+    assert res['status'] == 'ok' and res['return_pct'] == 54.3
+    died = _fake_python(tmp_path, "raise SystemExit(3)\n")
+    assert grade.run_child(died, 0, ROOT, dict(source='x', pool='search', seeds=[0], permute=True), 'r2')['status'] == 'child_died'
+    oom = _fake_python(tmp_path, "print('RESOURCE_EXHAUSTED: out of memory'); raise SystemExit(1)\n")
+    assert grade.run_child(oom, 0, ROOT, dict(source='x', pool='search', seeds=[0], permute=True), 'r3')['status'] == 'resource_exceeded'
+    monkeypatch.setattr(S, 'deadline_s', lambda n: 1)
+    slow = _fake_python(tmp_path, "import time; time.sleep(30)\n")
+    assert grade.run_child(slow, 0, ROOT, dict(source='x', pool='search', seeds=[0], permute=True), 'r4')['status'] == 'timeout'
+    monkeypatch.setattr(S, 'deadline_s', lambda n: 60)
+    infra = _fake_python(tmp_path, "json.dump(dict(status='evaluator_error', message='boom'), open(out, 'w'))\n")
+    with pytest.raises(grade.GradingInfrastructureFailure):
+        grade.run_child(infra, 0, ROOT, dict(source='x', pool='search', seeds=[0], permute=True), 'r5')
+
+
+def test_chip_env_is_single_chip():
+    from tpu.science.craftax.grade import chip_env
+    import os
+    os.environ['TPU_WORKER_ID'] = '3'
+    env = chip_env(2, ROOT)
+    assert env['TPU_VISIBLE_CHIPS'] == '2' and env['TPU_PROCESS_BOUNDS'] == '1,1,1'
+    assert 'TPU_WORKER_ID' not in env and 'JAX_COMPILATION_CACHE_DIR' not in env
+
+
+def test_check_reference():
+    from tpu.science.craftax import grade, settings as S
+    base = json.loads(S.BASELINE.read_text())
+    seeds = list(range(8))
+    exact = dict(RESULT, return_pct_per_seed=[base['scores'][f'search:{s}'] for s in seeds])
+    assert grade.check_reference(exact) is None
+    off = dict(exact, return_pct_per_seed=[x + 0.5 for x in exact['return_pct_per_seed']])
+    assert 'differs' in grade.check_reference(off)
+    assert grade.check_reference(dict(off, device_kind='TPU v5p')) is None      # other chip: within 4 points
+    assert 'did not grade ok' in grade.check_reference(dict(status='timeout'))
+
+
+def test_feedback_and_reward():
+    from tpu.science.craftax import feedback as F, settings as S
+    text = F.block(RESULT, 'success')
+    assert 'reward' in text and 'score 58.5' in text and 'frontier' in text and 'per seed:' not in text
+    assert F.reward_of(F.baseline_score('success'), 'success') == 0.5
+    assert F.reward_of(F.baseline_score('return') + 10, 'return') == 1.0
+    assert F.reward_of(None) == 0.0
+    bad = F.block(dict(status='timeout', phase='train', message='projected too slow'))
+    assert 'reward 0' in bad and 'projected too slow' in bad
+
+
+def test_env_grade_code_and_prompt():
+    pytest.importorskip('ttt_discover')
+    from tpu.science.craftax import env as E
+    seed = (CX / 'seed_program.py').read_text()
+    row = E.grade_code(seed, grade=lambda code, key: (RESULT, False))
+    assert row['correctness'] == 1.0 and 0 < row['reward'] <= 1 and row['stdout'].startswith('=== Evaluator')
+    contract = json.loads(row['metrics']['craftax/contract_json'])
+    assert contract['metric'] in ('success', 'return') and contract['per_seed']['seeds'] == list(range(8))
+    rej = E.grade_code('import os\n', grade=lambda *a: pytest.fail('graded a rejected source'))
+    assert rej['reward'] == 0.0 and 'not allowed' in rej['stdout']
+    prompt = E.render_prompt(seed, row['stdout'], 58.5, 57.0)
+    assert '{PARENT_' not in prompt and '{SCORE_DEFINITION}' not in prompt and '+1.5' in prompt
+    assert 'CHANGE:' in prompt and prompt.count('def update(') >= 1
+
+
+def test_farm_validation():
+    from tpu.swarm.ray_train.grading_service import GradingService
+    ok = GradingService.validate_craftax(None, dict(source='x', family_sha256='abc'))
+    assert ok['pool'] == 'search' and ok['seeds'] == list(range(8))
+    for bad in [dict(source=''), dict(source='x', pool='train'), dict(source='x', seeds=[0, 0]),
+                dict(source='x', seeds=list(range(17))), dict(source='x', admission_timeout_s=0)]:
+        with pytest.raises(ValueError):
+            GradingService.validate_craftax(None, bad)
+
+
+def test_registry_and_config_wiring():
+    from tpu.newenvs import registry as R
+    from tpu.swarm.ray_train import config as C
+    assert 'craftax' in C.GRADING_FAMILIES and C.CONSTRUCTION_ENVS['craftax_learner'] == 'craftax'
+    p = R.PROBLEMS['craftax']
+    assert p.ttd_env == 'craftax_learner' and p.grader_family == 'craftax'
+    assert R.craftax_farm_family(8) == {'craftax': {'slots_per_host': 8}}
+    src = (ROOT / 'tpu/run_ttd_ensemble.py').read_text()
+    assert '"craftax_learner": ("tpu.science.craftax.env", "CraftaxEnv")' in src
