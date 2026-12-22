@@ -1,12 +1,21 @@
 {
  "program": "seed_program.py",
- "provisional": true,
- "note": "12-21 pilot ablation (v6e spot, standalone runner, same split): seed 0 frame-32 MAE 0.02932, seed 1 0.02924; replaced by the farm smoke measurement before launch",
+ "provisional": false,
+ "measured": "2026-12-22 18:46Z, v6e-128 9fdf h14 (idle host, ZAPBENCH_CPUS=150-179, 6 CPUs/chip), 4 grades (chips 0-3) of the 0.85-fraction seed program through grade_zapbench_admitted: all 4 BITWISE identical (patience early stop at epoch 38, before the 1020 s training limit)",
  "device_kind": "TPU v6 lite",
  "jax": "0.4.38",
  "seed": 0,
- "mae_h32": 0.02932,
- "mae_h1": 0.0200,
- "steps": 22354,
- "tolerance_h32": 0.0015
+ "n_grades": 4,
+ "mae_h1": 0.019615340191054098,
+ "mae_h4": 0.022827199061326593,
+ "mae_h8": 0.025636136252231826,
+ "mae_h16": 0.028439863583521387,
+ "mae_h32": 0.029547036288609455,
+ "mae_h32_sd": 0.0,
+ "steps": 28804,
+ "steps_sd": 0,
+ "epochs": 38,
+ "forecast_s": [918.7, 920.3, 922.4, 935.0],
+ "grade_seconds": [931.0, 933.3, 935.8, 947.5],
+ "tolerance_h32": 0.0008
 }
