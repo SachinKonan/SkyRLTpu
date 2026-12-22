@@ -95,6 +95,8 @@ def main() -> None:
         "janestreet_online_update": ("tpu.science.janestreet.env", "JaneStreetEnv"),
         # Craftax-Classic model-free RL learner on the craftax (TPU) grading family.
         "craftax_learner": ("tpu.science.craftax.env", "CraftaxEnv"),
+        # ZAPBench whole-brain forecasting (frame-32 MAE) on the zapbench (TPU v6e) grading family.
+        "zapbench_forecast": ("tpu.science.zapbench.env", "ZapbenchEnv"),
     }
     _ENVS.update({name: ("pallas_arena.rl.env", "RecurrentGemmaEnv")
                   for name in ("recurrent_gemma", "recurrentgemma", "pallas_rglru", "rg_lru")})

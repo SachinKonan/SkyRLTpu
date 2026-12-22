@@ -57,8 +57,8 @@ def test_onprem_and_inkling_budgets_differ_as_specified():
 def test_campaign_shape(problem):
     for model in ALL_MODELS:
         env = R.client_env(problem, model)
-        groups = "8" if problem in ("janestreet", "craftax") else "16"     # Jane Street, Craftax: 8 x 32 per step (user)
-        epochs = "20" if problem == "craftax" else "25"     # Craftax: 20 steps (train 0->10, frozen 10->20)
+        groups = "8" if problem in ("janestreet", "craftax", "zapbench") else "16"   # JS, Craftax, ZAPBench: 8 x 32 (user)
+        epochs = "20" if problem in ("craftax", "zapbench") else "25"     # 20 steps (train 0->10, frozen 10->20)
         assert (env["GROUPS_PER_BATCH"], env["GROUP_SIZE"], env["NUM_EPOCHS"]) == (groups, "32", epochs)
         assert env["TTD_LOSS_FN"] == "importance_sampling" and env["TTD_ANSWER_ONLY_CODE"] == "1"
         assert env["TTD_ANSWER_MODEL_FAMILY"] == R.MODELS[model].answer_family
@@ -90,6 +90,12 @@ def test_registry_matches_the_grader_code():
             w = js.WINDOWS["search"]
             assert w["wall_limit_s"] == p.budget_s and w["wall_limit_s"] + js.GRADE_MARGIN_S == p.grade_time_cap_s
             assert js.SOURCE_CAP == p.code_char_cap
+            continue
+        if p.grader_family == "zapbench":
+            # Its cap travels in each request (env.grade_farm time_cap_s) too.
+            from tpu.science.zapbench import settings as zb
+            assert zb.TIME_BUDGET_S == p.budget_s and zb.MAX_SOURCE_CHARS == p.code_char_cap
+            assert zb.deadline_s() + zb.GRADE_MARGIN_S <= p.grade_time_cap_s
             continue
         assert caps[p.grader_family] == p.grade_time_cap_s
     kakeya = (ROOT / "tpu/science/kakeya_env.py").read_text()
