@@ -54,7 +54,8 @@ All four functions must be traceable by `jax.jit` and `jax.vmap` (no Python side
 ## Score and reward
 score = {SCORE_DEFINITION}, over the episodes that end in the last 100,000 steps of training (a seed with none
 scores 0), averaged over 8 training seeds (one seed varies by ~4 points). reward = clip(0.5 + (score - {BASELINE_SCORE})
-/ 20, 0.01, 1), where {BASELINE_SCORE} is the seed program's average over 32 seeds. For scale, on the published metric
+/ 20, 0.01, 1) at or above {BASELINE_SCORE} and clip(0.5 + (score - {BASELINE_SCORE}) / 50, 0.01, 1) below it, where
+{BASELINE_SCORE} is the seed program's average over 32 seeds. For scale, on the published metric
 (episode return / 22 x 100) the seed program scores ~54, the best published model-free agent 55.5, the best
 world-model agents 67-72, human experts ~65.
 

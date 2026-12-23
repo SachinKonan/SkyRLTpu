@@ -34,10 +34,18 @@ def baseline_score(metric=None):
     return float(pooled['success_pct'] if metric == 'success' else pooled['return_pct'])
 
 
+# Reward B (user-approved 2026-12-23): a gentler slope below the baseline, so a program 10-20 points under it still
+# ranks above the 0.01 floor (floor at baseline - 24.5 instead of - 9.8). Kept here, not in settings.py, because
+# settings.py is in the farm family hash and the reward is client-side only. Above the baseline: S.REWARD_SCALE (20).
+REWARD_SCALE_BELOW = 50.0
+
+
 def reward_of(score, metric=None):
+    """clip(0.5 + (score - base) / (20 if score >= base else 50), 0.01, 1); None (an invalid program) -> 0."""
     if score is None:
         return 0.0
-    return round(min(1.0, max(0.01, 0.5 + (score - baseline_score(metric)) / S.REWARD_SCALE)), 4)
+    d = score - baseline_score(metric)
+    return round(min(1.0, max(0.01, 0.5 + d / (S.REWARD_SCALE if d >= 0 else REWARD_SCALE_BELOW))), 4)
 
 
 def verdict(delta, se):

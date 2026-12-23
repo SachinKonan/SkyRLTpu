@@ -5,7 +5,7 @@ source statically (contract.py, no jax), grades it on the ``craftax`` family (TP
 tpu.science.craftax.grade), and turns the farm's raw result into score, reward and the feedback block (feedback.py):
 
     score  = achievement success % (CRAFTAX_SCORE_METRIC=success, default) or episode return / 22 x 100 ('return')
-    reward = clip(0.5 + (score - pooled seed-program score) / 20, 0.01, 1); failures 0
+    reward = clip(0.5 + (score - pooled seed-program score) / k, 0.01, 1); k = 20 at or above it, 50 below; failures 0
 
 The gen-0 parent is the seed program (Dedieu et al. 2025 PPO + IMPALA-CNN + GRU, batch norm), graded once through
 the same farm path. TTD_EVAL_BACKEND must be 'farm' (or 'hybrid'): there is no local grader.

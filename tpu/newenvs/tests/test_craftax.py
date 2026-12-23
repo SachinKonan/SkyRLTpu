@@ -121,6 +121,28 @@ def test_feedback_and_reward():
     assert 'reward 0' in bad and 'projected too slow' in bad
 
 
+def test_reward_b_slopes():
+    """Reward B: slope 1/20 at or above the pooled baseline (58.21), 1/50 below it, clip [0.01, 1], invalid 0."""
+    from tpu.science.craftax import feedback as F
+    base = F.baseline_score('success')
+    assert abs(base - 58.21) < 0.01
+    r = lambda s: F.reward_of(s, 'success')
+    assert r(base) == 0.5
+    assert r(45.0) == pytest.approx(0.5 + (45.0 - base) / 50, abs=1e-4) and abs(r(45.0) - 0.2358) <= 1e-4
+    assert r(38.0) == pytest.approx(0.5 + (38.0 - base) / 50, abs=1e-4) and abs(r(38.0) - 0.0958) <= 1e-4
+    assert r(58.628) == pytest.approx(0.5 + (58.628 - base) / 20, abs=1e-4) and abs(r(58.628) - 0.5209) <= 2e-4
+    floor_at = base - 0.49 * 50                                  # ~33.71
+    assert abs(floor_at - 33.71) < 0.01
+    assert r(floor_at + 0.1) > 0.01 and r(floor_at) == 0.01 and r(floor_at - 5) == 0.01 and r(0.0) == 0.01
+    assert r(base + 10) == 1.0 and r(100.0) == 1.0 and r(base + 9.9) < 1.0
+    assert r(base - 0.01) == 0.4998 and r(base + 0.01) == 0.5005    # continuous and monotone across the baseline
+    assert F.reward_of(None) == 0.0
+    pytest.importorskip('ttt_discover')                         # invalid programs (any non-ok status) stay at 0
+    from tpu.science.craftax import env as E
+    row = E.result_row(dict(status='invalid', phase='static', message='x'), 'block', 'k')
+    assert row['reward'] == 0.0 and row['correctness'] == 0.0
+
+
 def test_env_grade_code_and_prompt():
     pytest.importorskip('ttt_discover')
     from tpu.science.craftax import env as E
